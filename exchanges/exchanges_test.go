@@ -516,3 +516,13 @@ func TestDecredDEXRefreshRaceAndStartWebsocketNil(t *testing.T) {
 	}
 	<-done
 }
+
+func TestBinanceDepthResponseUpdateIDTag(t *testing.T) {
+	var resp BinanceDepthResponse
+	if err := json.Unmarshal([]byte(`{"lastUpdateId":12345,"bids":[],"asks":[]}`), &resp); err != nil {
+		t.Fatalf("unmarshal error: %v", err)
+	}
+	if resp.UpdateID != 12345 {
+		t.Fatalf("expected UpdateID 12345, got %d", resp.UpdateID)
+	}
+}

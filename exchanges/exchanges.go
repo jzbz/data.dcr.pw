@@ -1064,7 +1064,7 @@ func (r CandlestickResponse) translate() Candlesticks {
 
 // BinanceDepthResponse models the response for Binance depth chart data.
 type BinanceDepthResponse struct {
-	UpdateID int64
+	UpdateID int64 `json:"lastUpdateId"`
 	Bids     [][2]string
 	Asks     [][2]string
 }
@@ -1146,11 +1146,13 @@ func (binance *BinanceExchange) refresh(mkt CurrencyPair, requests *requests) {
 
 	// Get the depth chart
 	depthResponse := new(BinanceDepthResponse)
+	var depth *DepthData
 	err = binance.fetch(requests.depth, depthResponse)
 	if err != nil {
 		log.Errorf("Error retrieving depth chart data from Binance(%s): %v", mkt, err)
+	} else {
+		depth = translateDepthPoints(Binance, depthResponse.Asks, depthResponse.Bids)
 	}
-	depth := translateDepthPoints(Binance, depthResponse.Asks, depthResponse.Bids)
 
 	// Grab the current state to check if candlesticks need updating
 	state := binance.state(mkt)
@@ -1879,11 +1881,13 @@ func (mexc *MexcExchange) refresh(pair CurrencyPair, requests *requests) {
 
 	// Get the depth chart
 	depthResponse := new(MexcDepthResponse)
+	var depth *DepthData
 	err = mexc.fetch(requests.depth, depthResponse)
 	if err != nil {
 		log.Errorf("Error retrieving depth chart data from Mexc(%s): %v", pair, err)
+	} else {
+		depth = translateDepthPoints(Mexc, depthResponse.Asks, depthResponse.Bids)
 	}
-	depth := translateDepthPoints(Mexc, depthResponse.Asks, depthResponse.Bids)
 
 	// Grab the current state to check if candlesticks need updating
 	state := mexc.state(pair)
