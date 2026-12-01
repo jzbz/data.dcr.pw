@@ -374,7 +374,7 @@ func (db *StakeDatabase) PopulateLiveTicketCache() error {
 	for _, p := range promisesGetRawTransaction {
 		ticketTx, err0 := p.result.Receive()
 		if err0 != nil {
-			log.Errorf("RPC error: %v", err)
+			log.Errorf("RPC error: %v", err0)
 			err = err0
 			continue
 		}
@@ -1004,8 +1004,8 @@ func (db *StakeDatabase) PoolInfo(hash chainhash.Hash) (*apitypes.TicketPoolInfo
 
 // PoolSize returns the ticket pool size in the best node of the stake database
 func (db *StakeDatabase) PoolSize() int {
-	db.nodeMtx.Lock()
-	defer db.nodeMtx.Unlock()
+	db.nodeMtx.RLock()
+	defer db.nodeMtx.RUnlock()
 	return db.BestNode.PoolSize()
 }
 
