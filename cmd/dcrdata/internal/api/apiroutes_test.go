@@ -294,3 +294,36 @@ func TestGetBlockRangeSteppedSizeOverflow(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
+
+func TestGetBlockRangeSummaryRejectsHighTruncation(t *testing.T) {
+	// On 64-bit hosts, high = (1<<32) + 5 truncates to uint32(5) <= Status.Height(100).
+	const high64 = (int64(1) << 32) + 5
+	if int64(int(high64)) != high64 {
+		t.Skip("requires 64-bit int")
+	}
+
+	app := &appContext{
+		DataSource: &stubDataSource{},
+		Status:     apitypes.NewStatus(100, 0, 0, "", "mainnet"),
+	}
+	mux := chi.NewRouter()
+	mux.With(m.BlockIndex0PathCtx, m.BlockIndexPathCtx).
+		Get("/r/{idx0}/{idx}", app.getBlockRangeSummary)
+	mux.With(m.BlockIndex0PathCtx, m.BlockIndexPathCtx, m.BlockStepPathCtx).
+		Get("/r/{idx0}/{idx}/{step}", app.getBlockRangeSteppedSummary)
+
+	// Without fixing uint32(high), both handlers bypass the height check;
+	// getBlockRangeSteppedSummary with step=high64 even passes maxBlockRangeCount
+	// and calls nil GetSummaryRangeStepped (panicking).
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/r/0/%d/%d", high64, high64), nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("stepped summary status = %d, want 400 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/r/%d/%d", high64-1, high64), nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("summary status = %d, want 400 (body %q)", rec.Code, rec.Body.String())
+	}
+}

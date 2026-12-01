@@ -1475,7 +1475,7 @@ func (c *appContext) getBlockRangeSummary(w http.ResponseWriter, r *http.Request
 	if idx0 > idx1 {
 		low, high = idx1, idx0
 	}
-	if low < 0 || uint32(high) > c.Status.Height() {
+	if low < 0 || int64(high) > int64(c.Status.Height()) {
 		http.Error(w, "invalid block range", http.StatusBadRequest)
 		return
 	}
@@ -1509,7 +1509,7 @@ func (c *appContext) getBlockRangeSteppedSummary(w http.ResponseWriter, r *http.
 	if idx0 > idx1 {
 		low, high = idx1, idx0
 	}
-	if low < 0 || uint32(high) > c.Status.Height() {
+	if low < 0 || int64(high) > int64(c.Status.Height()) {
 		http.Error(w, "invalid block range", http.StatusBadRequest)
 		return
 	}
