@@ -1261,16 +1261,19 @@ func (iapi *InsightApi) getAddressInfo(w http.ResponseWriter, r *http.Request) {
 		apiLog.Errorf("Error in getting unconfirmed transactions")
 	}
 	if addressOuts != nil {
-	FUNDING_TX_DUPLICATE_CHECK:
+		confirmedRecent := make(map[chainhash.Hash]struct{}, len(recentTxs))
+		for _, v := range recentTxs {
+			confirmedRecent[v] = struct{}{}
+		}
+		seenUnconfirmed := make(map[chainhash.Hash]struct{})
+
 		for _, f := range addressOuts.Outpoints {
-			// Confirm it's not already in our recent transactions.
-			for _, v := range recentTxs {
-				if v.IsEqual(&f.Hash) {
-					continue FUNDING_TX_DUPLICATE_CHECK
-				}
+			// Skip if already confirmed in our recent transactions.
+			if _, confirmed := confirmedRecent[f.Hash]; confirmed {
+				continue
 			}
 			fundingTx, ok := addressOuts.TxnsStore[f.Hash]
-			if !ok {
+			if !ok || fundingTx == nil || fundingTx.Tx == nil {
 				apiLog.Errorf("An outpoint's transaction is not available in TxnStore.")
 				continue
 			}
@@ -1278,24 +1281,31 @@ func (iapi *InsightApi) getAddressInfo(w http.ResponseWriter, r *http.Request) {
 				apiLog.Errorf("An outpoint's transaction is unexpectedly confirmed.")
 				continue
 			}
+			if int(f.Index) >= len(fundingTx.Tx.TxOut) {
+				apiLog.Errorf("Outpoint index %d out of range for %s.", f.Index, f.Hash)
+				continue
+			}
 			unconfirmedBalanceSat += fundingTx.Tx.TxOut[f.Index].Value
-			unconfirmedTxs = append(unconfirmedTxs, f.Hash) // Funding tx
-			recentTxs = append(recentTxs, f.Hash)
+			if _, seen := seenUnconfirmed[f.Hash]; !seen {
+				seenUnconfirmed[f.Hash] = struct{}{}
+				unconfirmedTxs = append(unconfirmedTxs, f.Hash) // Funding tx
+			}
 		}
-	SPENDING_TX_DUPLICATE_CHECK:
 		for _, f := range addressOuts.PrevOuts {
-			for _, v := range recentTxs {
-				if v.IsEqual(&f.TxSpending) {
-					continue SPENDING_TX_DUPLICATE_CHECK
-				}
+			if _, confirmed := confirmedRecent[f.TxSpending]; confirmed {
+				continue
 			}
 			spendingTx, ok := addressOuts.TxnsStore[f.TxSpending]
-			if !ok {
+			if !ok || spendingTx == nil || spendingTx.Tx == nil {
 				apiLog.Errorf("An outpoint's transaction is not available in TxnStore.")
 				continue
 			}
 			if spendingTx.Confirmed() {
 				apiLog.Errorf("A transaction spending the outpoint of an unconfirmed transaction is unexpectedly confirmed.")
+				continue
+			}
+			if int(f.InputIndex) >= len(spendingTx.Tx.TxIn) {
+				apiLog.Errorf("Input index %d out of range for %s.", f.InputIndex, f.TxSpending)
 				continue
 			}
 
@@ -1304,10 +1314,17 @@ func (iapi *InsightApi) getAddressInfo(w http.ResponseWriter, r *http.Request) {
 			// TODO(chappjc): dcrd should be OK now. Recheck this.
 			prevhash := spendingTx.Tx.TxIn[f.InputIndex].PreviousOutPoint.Hash
 			previndex := spendingTx.Tx.TxIn[f.InputIndex].PreviousOutPoint.Index
-			valuein := addressOuts.TxnsStore[prevhash].Tx.TxOut[previndex].Value
+			prevTx, ok := addressOuts.TxnsStore[prevhash]
+			if !ok || prevTx == nil || prevTx.Tx == nil || int(previndex) >= len(prevTx.Tx.TxOut) {
+				apiLog.Errorf("Previous transaction %s:%d not available in TxnStore.", prevhash, previndex)
+				continue
+			}
+			valuein := prevTx.Tx.TxOut[previndex].Value
 			unconfirmedBalanceSat -= valuein
-			unconfirmedTxs = append(unconfirmedTxs, f.TxSpending) // Spending tx
-			recentTxs = append(recentTxs, f.TxSpending)
+			if _, seen := seenUnconfirmed[f.TxSpending]; !seen {
+				seenUnconfirmed[f.TxSpending] = struct{}{}
+				unconfirmedTxs = append(unconfirmedTxs, f.TxSpending) // Spending tx
+			}
 		}
 	}
 
