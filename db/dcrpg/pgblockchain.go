@@ -3195,9 +3195,16 @@ func (pgb *ChainDB) privacyParticipation(ctx context.Context, charts *cache.Char
 // half of a pair that make up a cache.ChartUpdater. The Appender half is
 // appendAnonymitySet.
 func (pgb *ChainDB) anonymitySet(ctx context.Context, charts *cache.ChartData) (*sql.Rows, func(), error) {
+	if len(charts.Blocks.Height) == 0 {
+		return nil, func() {}, nil
+	}
+
 	// First check if the necessary data is available in mixSetDiffs.
 	nextDataHeight := uint32(len(charts.Blocks.AnonymitySet))
 	targetDataHeight := uint32(len(charts.Blocks.Height) - 1)
+	if nextDataHeight > targetDataHeight {
+		return nil, func() {}, nil
+	}
 
 	pgb.mixSetDiffsMtx.Lock()
 	defer pgb.mixSetDiffsMtx.Unlock()
@@ -3244,9 +3251,16 @@ func (pgb *ChainDB) appendAnonymitySet(charts *cache.ChartData, rows *sql.Rows) 
 	// 	return appendAnonymitySet(charts, rows)
 	// }
 
+	if len(charts.Blocks.Height) == 0 {
+		return nil
+	}
+
 	// Update with pgb.mixSetDiffs up to the length of charts.Blocks.Height.
 	nextDataHeight := uint32(len(charts.Blocks.AnonymitySet))
 	targetDataHeight := uint32(len(charts.Blocks.Height) - 1)
+	if nextDataHeight > targetDataHeight {
+		return nil
+	}
 
 	pgb.mixSetDiffsMtx.Lock()
 	defer pgb.mixSetDiffsMtx.Unlock()

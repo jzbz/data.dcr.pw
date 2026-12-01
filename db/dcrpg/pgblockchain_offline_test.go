@@ -315,3 +315,40 @@ func TestAddressDataInvalidAddressAndMissingPrevout(t *testing.T) {
 		t.Fatal("expected non-nil AddressInfo")
 	}
 }
+
+func TestAnonymitySetEmptyAndAheadNoUnderflow(t *testing.T) {
+	pgb := &ChainDB{
+		mixSetDiffs: make(map[uint32]int64),
+	}
+
+	// Empty Blocks.Height must return immediately without uint32 underflow.
+	emptyCharts := cache.NewChartData(context.Background(), 0, chaincfg.MainNetParams())
+	rows, cancel, err := pgb.anonymitySet(context.Background(), emptyCharts)
+	if err != nil {
+		t.Fatalf("anonymitySet(empty) returned error: %v", err)
+	}
+	if rows != nil {
+		t.Fatalf("anonymitySet(empty) expected nil rows, got %v", rows)
+	}
+	cancel()
+	if err := pgb.appendAnonymitySet(emptyCharts, nil); err != nil {
+		t.Fatalf("appendAnonymitySet(empty) returned error: %v", err)
+	}
+
+	// AnonymitySet already longer than Blocks.Height must not underflow
+	// targetDataHeight - nextDataHeight + 1 into a huge slice allocation.
+	aheadCharts := cache.NewChartData(context.Background(), 0, chaincfg.MainNetParams())
+	aheadCharts.Blocks.Height = []uint64{0, 1}
+	aheadCharts.Blocks.AnonymitySet = []uint64{10, 20, 30, 40}
+	rows, cancel, err = pgb.anonymitySet(context.Background(), aheadCharts)
+	if err != nil {
+		t.Fatalf("anonymitySet(ahead) returned error: %v", err)
+	}
+	if rows != nil {
+		t.Fatalf("anonymitySet(ahead) expected nil rows, got %v", rows)
+	}
+	cancel()
+	if err := pgb.appendAnonymitySet(aheadCharts, nil); err != nil {
+		t.Fatalf("appendAnonymitySet(ahead) returned error: %v", err)
+	}
+}
