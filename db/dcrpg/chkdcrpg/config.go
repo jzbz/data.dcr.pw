@@ -164,7 +164,7 @@ func loadConfig() (*config, error) {
 	}
 
 	if cfg.LogPath == "" {
-		cfg.LogPath = filepath.Join(cfg.AppDirectory, defaultLogDir)
+		cfg.LogPath = filepath.Join(cfg.AppDirectory, defaultLogDirname)
 	} else {
 		cfg.LogPath = cleanAndExpandPath(cfg.LogPath)
 	}

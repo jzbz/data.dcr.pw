@@ -31,8 +31,11 @@ type logWriter struct{}
 
 // Write writes the data in p to standard out and the log rotator.
 func (logWriter) Write(p []byte) (n int, err error) {
-	os.Stdout.Write(p)
-	return logRotator.Write(p)
+	n, err = os.Stdout.Write(p)
+	if logRotator != nil {
+		return logRotator.Write(p)
+	}
+	return n, err
 }
 
 // initializeLogging initializes the logging rotater to write logs to logFile
