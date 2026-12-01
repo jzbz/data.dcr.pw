@@ -361,3 +361,27 @@ func TestConvertedState(t *testing.T) {
 		t.Errorf("StateBytes not updated: BTC price %f", decoded.BtcPrice)
 	}
 }
+
+func TestDecredDEXHandleCandlesMismatchedLengths(t *testing.T) {
+	enableTestLog()
+	dcr := newTestDex()
+	msg, err := msgjson.NewResponse(1, &msgjson.WireCandles{
+		StartStamps:  []uint64{1000, 2000},
+		EndStamps:    []uint64{87400000},
+		MatchVolumes: []uint64{1},
+		QuoteVolumes: []uint64{2},
+		HighRates:    []uint64{},
+		LowRates:     []uint64{4},
+		StartRates:   []uint64{5},
+		EndRates:     []uint64{6},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewResponse error: %v", err)
+	}
+
+	// Must reject malformed WireCandles without panicking or storing a cache.
+	dcr.handleCandles(candlestickKey("1d"), msg)
+	if len(dcr.candles()) != 0 {
+		t.Fatalf("expected no candle cache stored for malformed response, got %d", len(dcr.candles()))
+	}
+}

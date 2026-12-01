@@ -1543,6 +1543,22 @@ func (dcr *DecredDEX) handleCandles(key candlestickKey, msg *msgjson.Message) {
 		return
 	}
 
+	n := len(wireCandles.StartStamps)
+	if len(wireCandles.EndStamps) != n ||
+		len(wireCandles.MatchVolumes) != n ||
+		len(wireCandles.QuoteVolumes) != n ||
+		len(wireCandles.HighRates) != n ||
+		len(wireCandles.LowRates) != n ||
+		len(wireCandles.StartRates) != n ||
+		len(wireCandles.EndRates) != n {
+		host := dcr.token
+		if dcr.cfg != nil && dcr.cfg.Host != "" {
+			host = dcr.cfg.Host
+		}
+		log.Errorf("mismatched candlestick slice lengths from DEX at %s", host)
+		return
+	}
+
 	binSize := uint64(key.duration().Milliseconds())
 
 	candles := wireCandles.Candles()
