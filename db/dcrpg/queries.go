@@ -2722,7 +2722,8 @@ func insertSpendingAddressRow(tx *sql.Tx, fundingTxHash dbtypes.ChainHash, fundi
 			}
 			// This should be a hard error, but it was never that way before
 			// so just warn about it for now and insert zero values.
-			log.Warnf("Could not locate previous output %v:%d (tree %d) in vouts table!")
+			log.Warnf("Could not locate previous output %v:%d (tree %d) in vouts table!",
+				fundingTxHash, fundingTxVoutIndex, fundingTxTree)
 			spentUtxoData = &dbtypes.UTXOData{}
 		}
 	}
@@ -3659,14 +3660,8 @@ func insertBlock(db *sql.DB, dbBlock *dbtypes.Block, isValid, isMainchain, check
 // insertBlockPrevNext inserts a new row of the block_chain table.
 func insertBlockPrevNext(db *sql.DB, blockDbID uint64,
 	hash, prev, next *dbtypes.ChainHash) error {
-	rows, err := db.Query(internal.InsertBlockPrevNext, blockDbID, prev, hash, next)
-	if err != nil {
-		return err
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	return rows.Close()
+	_, err := db.Exec(internal.InsertBlockPrevNext, blockDbID, prev, hash, next)
+	return err
 }
 
 // insertBlockStats inserts the block stats into the stats table.
@@ -4197,7 +4192,7 @@ func updateLastAddressesValid(db *sql.DB, blockHash dbtypes.ChainHash, isValid b
 	addresses, numAddrSpending, numAddrFunding, err := updateAddressesMainchainByIDs(db,
 		vinDbIDsBlk, voutDbIDsBlk, isValid)
 	if err != nil {
-		log.Errorf("Failed to set addresses rows in block %s as sidechain: %w", blockHash, err)
+		log.Errorf("Failed to set addresses rows in block %s as sidechain: %v", blockHash, err)
 	}
 	addrsUpdated := numAddrSpending + numAddrFunding
 	log.Debugf("Rows of addresses table updated: %d", addrsUpdated)

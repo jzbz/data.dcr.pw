@@ -154,7 +154,8 @@ const (
 
 	UpdateRegularTxnsValidByBlock = `UPDATE transactions
 		SET is_valid=$1
-		WHERE block_hash=$2 AND tree=0;`
+		WHERE block_hash=$2 AND tree=0
+		RETURNING id;`
 
 	UpdateTxnsMainchainByBlock = `UPDATE transactions
 		SET is_mainchain=$1
