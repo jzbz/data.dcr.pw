@@ -96,9 +96,15 @@ func ExtractSwapDataFromInputScript(inputScript []byte, params *chaincfg.Params)
 		// there is no secret push, 3 for redeems).
 		if (tokenIndex == 2 || tokenIndex == 3) && data == nil {
 			switch b := tokenizer.Opcode(); b {
-			case txscript.OP_TRUE: // tokenIndex == 3
+			case txscript.OP_TRUE:
+				if tokenIndex != 3 {
+					return nil, nil, nil, false, nil
+				}
 			case txscript.OP_FALSE:
-				refund = true // tokenIndex == 2
+				if tokenIndex != 2 {
+					return nil, nil, nil, false, nil
+				}
+				refund = true
 			default:
 				// Any other opcode at this position means this is not the
 				// sigScript of an atomic swap redeem or refund, which is not
@@ -492,7 +498,7 @@ func MsgTxAtomicSwapsInfo(msgTx *wire.MsgTx, outputSpenders map[uint32]*OutputSp
 			hash = msgTx.CachedTxHash()
 		}
 		spendingVin := spender.Tx.TxIn[spender.Vin]
-		if spendingVin.PreviousOutPoint.Hash != *hash {
+		if spendingVin.PreviousOutPoint.Hash != *hash || spendingVin.PreviousOutPoint.Index != uint32(i) {
 			return nil, fmt.Errorf("invalid tx spending data, %s:%d not spent by %s",
 				hash, i, spendHash)
 		}
