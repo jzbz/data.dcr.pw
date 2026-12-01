@@ -3,7 +3,6 @@ package stakedb
 import (
 	"crypto/rand"
 	"encoding/binary"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -34,17 +33,10 @@ func randomHashSlice(N int) []chainhash.Hash {
 func TestMain(m *testing.M) {
 	UseLogger(slog.NewBackend(os.Stdout).Logger("EXE"))
 	log.SetLevel(slog.LevelTrace)
-	returnVal := m.Run()
-
-	if err := os.RemoveAll(dbFolder); err != nil && !os.IsNotExist(err) {
-		fmt.Printf("Failed to delete db file: %v\n", err)
-	}
-
-	os.Exit(returnVal)
+	os.Exit(m.Run())
 }
 
 var (
-	dbFolder             = "pooldiffs.bdgr"
 	dbFolderRefV0        = "pooldiffs0.bdgr"
 	dbFolderRefV1        = "pooldiffs1.bdgr"
 	dbFolderFullV0       = "test_ticket_pool.bdgr"
@@ -159,10 +151,7 @@ func testTicketPoolTraverseFull(t *testing.T, dir string) {
 // tests correct use of AppendAndAdvancePool, verifying that tickets are removed
 // from the pool as expected.
 func TestTicketPoolAppendInvalid(t *testing.T) {
-	if err := os.RemoveAll(dbFolder); err != nil && !os.IsNotExist(err) {
-		t.Fatalf("Failed to delete db file: %v", err)
-	}
-	p, err := NewTicketPool(".", dbFolder)
+	p, err := NewTicketPool(t.TempDir(), "pooldiffs.bdgr")
 	if err != nil {
 		t.Fatalf("NewTicketPool failed: %v", err)
 	}
@@ -226,10 +215,7 @@ func TestTicketPoolAppendInvalid(t *testing.T) {
 
 // TestTicketPoolRetreat tests retreat.
 func TestTicketPoolRetreat(t *testing.T) {
-	if err := os.RemoveAll(dbFolder); err != nil && !os.IsNotExist(err) {
-		t.Fatalf("Failed to delete db file: %v", err)
-	}
-	p, err := NewTicketPool(".", dbFolder)
+	p, err := NewTicketPool(t.TempDir(), "pooldiffs.bdgr")
 	if err != nil {
 		t.Fatalf("NewTicketPool failed: %v", err)
 	}
@@ -299,10 +285,7 @@ func TestTicketPoolRetreat(t *testing.T) {
 
 // TestTicketPoolHeight tests Pool(height).
 func TestTicketPoolHeight(t *testing.T) {
-	if err := os.RemoveAll(dbFolder); err != nil && !os.IsNotExist(err) {
-		t.Fatalf("Failed to delete db file: %v", err)
-	}
-	p, err := NewTicketPool(".", dbFolder)
+	p, err := NewTicketPool(t.TempDir(), "pooldiffs.bdgr")
 	if err != nil {
 		t.Fatalf("NewTicketPool failed: %v", err)
 	}
@@ -442,9 +425,14 @@ func TestTicketPoolPersistent(t *testing.T) {
 	t.Logf("Testing newly upgraded v1 DB at %v", tmpDir)
 	testDBDir(tmpDir)
 
-	// Now the reference v1 folder (should not modify it).
-	t.Logf("Testing reference v1 DB at %v", dbFolderRefV1)
-	testDBDir(dbFolderRefV1)
+	// Copy the reference v1 folder into a temporary directory so Badger never
+	// mutates the tracked fixture in place.
+	tmpDirV1 := t.TempDir()
+	if err := copyDir(dbFolderRefV1, tmpDirV1); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Testing reference v1 DB copy at %v", tmpDirV1)
+	testDBDir(tmpDirV1)
 }
 
 // TestTicketPoolCorruptDiffLengths ensures that pool diffs whose length

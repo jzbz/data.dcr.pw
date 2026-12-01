@@ -206,7 +206,10 @@ func TestDefaultAltDNSNames(t *testing.T) {
 	// Parse the -test.* flags before removing them from the command line
 	// arguments list, which we do to allow go-flags to succeed.
 	flag.Parse()
+	origArgs := os.Args
+	t.Cleanup(func() { os.Args = origArgs })
 	os.Args = os.Args[:1]
+	t.Setenv("DCRRATES_APPDIR_PATH", t.TempDir())
 
 	cfg, err := loadConfig()
 	if err != nil {
