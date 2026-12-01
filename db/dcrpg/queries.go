@@ -4499,6 +4499,9 @@ func retrieveBlockSummaryRange(ctx context.Context, db *sql.DB, ind0, ind1 int64
 // retrieveBlockSummaryRangeStepped fetches basic block data for every step'th
 // block in range (ind0, ind1).
 func retrieveBlockSummaryRangeStepped(ctx context.Context, db *sql.DB, ind0, ind1, step int64) ([]*apitypes.BlockDataBasic, error) {
+	if step <= 0 {
+		return nil, fmt.Errorf("invalid step %d", step)
+	}
 	var desc bool
 	stepMod := ind0 % step
 	low, high := ind0, ind1
@@ -4506,7 +4509,10 @@ func retrieveBlockSummaryRangeStepped(ctx context.Context, db *sql.DB, ind0, ind
 		desc = true
 		low, high = ind1, ind0
 	}
-	expCount := high - low + 1
+	if low < 0 {
+		return nil, fmt.Errorf("invalid block range %d-%d", ind0, ind1)
+	}
+	expCount := (high-low)/step + 1
 	if expCount <= 0 {
 		return nil, fmt.Errorf("invalid block range %d-%d", ind0, ind1)
 	}
@@ -4519,7 +4525,7 @@ func retrieveBlockSummaryRangeStepped(ctx context.Context, db *sql.DB, ind0, ind
 	if err != nil {
 		return nil, err
 	}
-	blocks := make([]*apitypes.BlockDataBasic, 0, expCount)
+	blocks := make([]*apitypes.BlockDataBasic, 0, min(expCount, 1024))
 	defer rows.Close()
 	for rows.Next() {
 		bd := apitypes.NewBlockDataBasic()

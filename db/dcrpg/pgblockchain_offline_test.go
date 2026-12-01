@@ -385,3 +385,29 @@ func TestSetTicketsPreservesSQLErrorOnRollback(t *testing.T) {
 		t.Fatal("setSpendingForTickets did not roll back transaction")
 	}
 }
+
+func TestRetrieveBlockSummaryRangeSteppedGuardsStepAndAlloc(t *testing.T) {
+	// step <= 0 must return an error instead of panicking with divide-by-zero.
+	for _, step := range []int64{0, -1} {
+		if _, err := retrieveBlockSummaryRangeStepped(context.Background(), nil, 0, 10, step); err == nil {
+			t.Fatalf("retrieveBlockSummaryRangeStepped(step=%d) expected error, got nil", step)
+		}
+	}
+
+	// Wide range with large step should pre-allocate based on (high-low)/step+1,
+	// not high-low+1.
+	db := sql.OpenDB(&stubConnector{
+		queryFn: func(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+			return &stubRows{cols: []string{}}, nil
+		},
+	})
+	defer db.Close()
+
+	blocks, err := retrieveBlockSummaryRangeStepped(context.Background(), db, 0, 1_000_000, 1000)
+	if err != nil {
+		t.Fatalf("retrieveBlockSummaryRangeStepped returned error: %v", err)
+	}
+	if cap(blocks) > 2000 {
+		t.Fatalf("over-allocated slice cap=%d for range 0..1000000 step 1000, want <= 2000", cap(blocks))
+	}
+}
