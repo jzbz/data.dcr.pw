@@ -5,6 +5,7 @@
 package pubsub
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -147,5 +148,30 @@ func TestWebSocketHandlerAfterHubStopAndNonWS(t *testing.T) {
 	case <-done:
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("WebSocketHandler blocked indefinitely on stopped hub / non-websocket request")
+	}
+}
+
+func TestStoreMPDataPreMarshalsBroadcast(t *testing.T) {
+	psh := &PubSubHub{
+		wsHub: NewWebsocketHub(),
+		state: &State{},
+	}
+	inv := &exptypes.MempoolInfo{
+		MempoolShort: exptypes.MempoolShort{
+			LastBlockHeight: 42,
+			NumAll:          7,
+		},
+	}
+	psh.StoreMPData(nil, nil, inv)
+
+	want, err := json.Marshal(inv.MempoolShort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	psh.invsMtx.RLock()
+	got := psh.invsMsg
+	psh.invsMtx.RUnlock()
+	if string(got) != string(want) {
+		t.Fatalf("cached invsMsg = %s, want %s", got, want)
 	}
 }

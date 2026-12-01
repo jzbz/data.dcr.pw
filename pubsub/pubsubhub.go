@@ -70,6 +70,10 @@ type State struct {
 	// BlockchainInfo contains the result of the getblockchaininfo RPC. It is
 	// updated when Store provides new block details.
 	BlockchainInfo *chainjson.GetBlockChainInfoResult
+
+	// blockMsg caches the JSON-encoded WebsocketBlock payload for sigNewBlock
+	// broadcasts so sendLoop does not re-marshal it once per client.
+	blockMsg json.RawMessage
 }
 
 type connection struct {
@@ -89,6 +93,7 @@ type PubSubHub struct {
 	params     *chaincfg.Params
 	invsMtx    sync.RWMutex
 	invs       *exptypes.MempoolInfo
+	invsMsg    json.RawMessage
 	ver        pstypes.Ver
 }
 
@@ -386,6 +391,11 @@ func (psh *PubSubHub) receiveLoop(ctx context.Context, conn *connection) {
 	} // for {
 }
 
+// maxRetainedSendBufCap caps the bytes.Buffer capacity kept alive per client
+// in sendLoop so a single large burst does not permanently pin hundreds of KiB
+// per idle connection.
+const maxRetainedSendBufCap = 8192
+
 // sendLoop receives signals from WebSocketHub via the connections unique signal
 // channel, and sends the relevant data to the client. sendLoop will return when
 // conn.client.c is closed or when receiveLoop returns. On return, the websocket
@@ -476,6 +486,11 @@ loop:
 				psh.state.mtx.RUnlock()
 				break // from switch to send empty message
 			}
+			if len(psh.state.blockMsg) > 0 {
+				pushMsg.Message = psh.state.blockMsg
+				psh.state.mtx.RUnlock()
+				break
+			}
 			err := enc.Encode(exptypes.WebsocketBlock{
 				Block: psh.state.BlockInfo,
 				Extra: psh.state.GeneralInfo,
@@ -491,7 +506,14 @@ loop:
 			// You probably want the sigNewTxs event. sigMempoolUpdate sends
 			// a summary of mempool contents, and the NumLatestMempoolTxns
 			// latest transactions.
-			inv := psh.MempoolInventory()
+			psh.invsMtx.RLock()
+			invsMsg := psh.invsMsg
+			inv := psh.invs
+			psh.invsMtx.RUnlock()
+			if len(invsMsg) > 0 {
+				pushMsg.Message = invsMsg
+				break
+			}
 			if inv == nil {
 				break // from switch to send empty message
 			}
@@ -556,6 +578,9 @@ loop:
 			// send loop, unregistering the client from the websocket hub.
 			log.Errorf("websocket.JSON.Send of %v type message failed: %v", sig, err)
 			return
+		}
+		if buff.Cap() > maxRetainedSendBufCap {
+			buff = new(bytes.Buffer)
 		}
 	} // for { a.k.a. loop:
 }
@@ -637,9 +662,21 @@ func (psh *PubSubHub) WebSocketHandler(w http.ResponseWriter, r *http.Request) {
 // affecting other MempoolDataSavers. The struct pointed to may be shared, so it
 // should not be modified.
 func (psh *PubSubHub) StoreMPData(_ *mempool.StakeData, _ []exptypes.MempoolTx, inv *exptypes.MempoolInfo) {
+	var invsMsg json.RawMessage
+	if inv != nil {
+		inv.RLock()
+		raw, err := json.Marshal(inv.MempoolShort)
+		inv.RUnlock()
+		if err != nil {
+			log.Warnf("Marshal(MempoolShort) failed: %v", err)
+		} else {
+			invsMsg = raw
+		}
+	}
 	// Get exclusive access to the Mempool field.
 	psh.invsMtx.Lock()
 	psh.invs = inv
+	psh.invsMsg = invsMsg
 	psh.invsMtx.Unlock()
 	log.Debugf("Updated mempool details for the pubsubhub.")
 }
@@ -736,6 +773,16 @@ func (psh *PubSubHub) Store(blockData *blockdata.BlockData, msgBlock *wire.MsgBl
 	p.GeneralInfo.RewardPeriod = fmt.Sprintf("%.2f days", float64(avgSSTxToSSGenMaturity)*
 		psh.params.TargetTimePerBlock.Hours()/24)
 	//p.GeneralInfo.ASR = ASR
+
+	if raw, err := json.Marshal(exptypes.WebsocketBlock{
+		Block: p.BlockInfo,
+		Extra: p.GeneralInfo,
+	}); err != nil {
+		log.Warnf("Marshal(WebsocketBlock) failed: %v", err)
+		p.blockMsg = nil
+	} else {
+		p.blockMsg = raw
+	}
 
 	p.mtx.Unlock()
 
