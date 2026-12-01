@@ -64,6 +64,19 @@ func AllowedHosts(hosts []string) func(http.Handler) http.Handler {
 // X-Forwarded-Scheme, and falls back to the scheme implied by the Request.TLS
 // field. This also sets Request.Host if X-Forwarded-Host was set, but
 // Request.Host is usually already preserved by well-configured reverse proxies.
+// validForwardedScheme returns "http" or "https" if raw names one of those
+// schemes, and "" otherwise.
+func validForwardedScheme(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "http":
+		return "http"
+	case "https":
+		return "https"
+	default:
+		return ""
+	}
+}
+
 func ProxyHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL == nil { // The http.Server should have initialized URL.
@@ -79,10 +92,10 @@ func ProxyHeaders(next http.Handler) http.Handler {
 
 		// Check for X-Forwarded-Proto, then X-Forwarded-Scheme, and fall back
 		// to the scheme impled by the Request.TLS field.
-		if proto := r.Header.Get(xForwardedProto); proto != "" {
-			r.URL.Scheme = strings.ToLower(proto)
-		} else if proto = r.Header.Get(xForwardedScheme); proto != "" {
-			r.URL.Scheme = strings.ToLower(proto)
+		if proto := validForwardedScheme(r.Header.Get(xForwardedProto)); proto != "" {
+			r.URL.Scheme = proto
+		} else if proto = validForwardedScheme(r.Header.Get(xForwardedScheme)); proto != "" {
+			r.URL.Scheme = proto
 		} else if r.TLS != nil {
 			r.URL.Scheme = "https"
 		} else {

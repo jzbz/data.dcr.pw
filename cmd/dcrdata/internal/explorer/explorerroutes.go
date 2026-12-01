@@ -2630,9 +2630,9 @@ func publicBaseURL(r *http.Request, allowedHosts []string) string {
 	}
 	var scheme string
 	if hostTrusted {
-		scheme = strings.ToLower(r.Header.Get(xForwardedProto))
+		scheme = validForwardedScheme(r.Header.Get(xForwardedProto))
 		if scheme == "" {
-			scheme = strings.ToLower(r.Header.Get(xForwardedScheme))
+			scheme = validForwardedScheme(r.Header.Get(xForwardedScheme))
 		}
 	}
 	if scheme == "" {

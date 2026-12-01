@@ -467,3 +467,30 @@ func TestAssembleBlocksPageUint64Wraparound(t *testing.T) {
 			stub.gotStart, stub.gotEnd)
 	}
 }
+
+func TestPublicBaseURLAndProxyHeadersRejectArbitraryScheme(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://data.dcr.pw/blocks", nil)
+	req.Host = "data.dcr.pw"
+	req.Header.Set("X-Forwarded-Proto", "javascript")
+	if got := publicBaseURL(req, []string{"data.dcr.pw"}); got != "https://data.dcr.pw" {
+		t.Fatalf("publicBaseURL accepted invalid X-Forwarded-Proto: got %q, want https://data.dcr.pw", got)
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "http://data.dcr.pw/blocks", nil)
+	req2.Host = "data.dcr.pw"
+	req2.Header.Set("X-Forwarded-Scheme", "https://evil.example#")
+	if got := publicBaseURL(req2, nil); got != "http://data.dcr.pw" {
+		t.Fatalf("publicBaseURL accepted invalid X-Forwarded-Scheme: got %q, want http://data.dcr.pw", got)
+	}
+
+	var gotScheme string
+	h := ProxyHeaders(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		gotScheme = r.URL.Scheme
+	}))
+	req3 := httptest.NewRequest(http.MethodGet, "/blocks", nil)
+	req3.Header.Set("X-Forwarded-Proto", "javascript")
+	h.ServeHTTP(httptest.NewRecorder(), req3)
+	if gotScheme != "http" {
+		t.Fatalf("ProxyHeaders accepted invalid X-Forwarded-Proto: got %q, want http", gotScheme)
+	}
+}
