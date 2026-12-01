@@ -412,3 +412,58 @@ func TestPageNumbers(t *testing.T) {
 // 		}
 // 	}
 // }
+
+type blocksPageDBStub struct {
+	ChainDBStub
+	bestHeight int64
+	gotStart   int
+	gotEnd     int
+}
+
+func (s *blocksPageDBStub) GetHeight(_ context.Context) (int64, error) {
+	return s.bestHeight, nil
+}
+
+func (s *blocksPageDBStub) GetExplorerBlocks(_ context.Context, start, end int) []*types.BlockBasic {
+	s.gotStart = start
+	s.gotEnd = end
+	return []*types.BlockBasic{}
+}
+
+func TestAssembleBlocksPageUint64Wraparound(t *testing.T) {
+	stub := &blocksPageDBStub{bestHeight: 10000}
+	exp := New(&ExplorerConfig{
+		DataSource:  stub,
+		AppVersion:  "test",
+		Viewsfolder: viewsPath,
+		MainnetLink: "/",
+		TestnetLink: "/",
+	})
+
+	// rows = 2^63 must clamp to maxExplorerRows (400), not wrap to MinInt64.
+	req := httptest.NewRequest(http.MethodGet, "/blocks?height=10000&rows=9223372036854775808", nil)
+	rr := httptest.NewRecorder()
+	data, ok := exp.assembleBlocksPage(rr, req, "/blocks")
+	if !ok || data == nil {
+		t.Fatalf("assembleBlocksPage failed for large rows: status=%d", rr.Code)
+	}
+	if data.Rows != maxExplorerRows {
+		t.Fatalf("expected rows clamped to %d, got %d", maxExplorerRows, data.Rows)
+	}
+	if stub.gotStart != 10000 || stub.gotEnd != 10000-maxExplorerRows {
+		t.Fatalf("unexpected GetExplorerBlocks range: got (%d, %d), want (10000, %d)",
+			stub.gotStart, stub.gotEnd, 10000-maxExplorerRows)
+	}
+
+	// height = 2^63 must clamp to bestHeight (10000), not wrap negative.
+	req2 := httptest.NewRequest(http.MethodGet, "/blocks?height=9223372036854775808&rows=20", nil)
+	rr2 := httptest.NewRecorder()
+	data2, ok2 := exp.assembleBlocksPage(rr2, req2, "/blocks")
+	if !ok2 || data2 == nil {
+		t.Fatalf("assembleBlocksPage failed for large height: status=%d", rr2.Code)
+	}
+	if stub.gotStart != 10000 || stub.gotEnd != 9980 {
+		t.Fatalf("unexpected GetExplorerBlocks range for huge height: got (%d, %d), want (10000, 9980)",
+			stub.gotStart, stub.gotEnd)
+	}
+}

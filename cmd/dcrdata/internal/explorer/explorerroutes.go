@@ -597,28 +597,29 @@ func (exp *explorerUI) assembleBlocksPage(w http.ResponseWriter, r *http.Request
 			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 			return nil, false
 		}
-		height = int64(h)
+		if bestBlockHeight < 0 || h > uint64(bestBlockHeight) {
+			height = bestBlockHeight
+		} else {
+			height = int64(h)
+		}
 	} else {
 		height = bestBlockHeight
 	}
 
-	var rows int64
+	var rows int64 = minExplorerRows
 	if rowsStr := r.URL.Query().Get("rows"); rowsStr != "" {
 		h, err := strconv.ParseUint(rowsStr, 10, 64)
 		if err != nil {
 			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 			return nil, false
 		}
-		rows = int64(h)
-	}
-
-	if height > bestBlockHeight {
-		height = bestBlockHeight
-	}
-	if rows == 0 {
-		rows = minExplorerRows
-	} else if rows > maxExplorerRows {
-		rows = maxExplorerRows
+		if h == 0 {
+			rows = minExplorerRows
+		} else if h > maxExplorerRows {
+			rows = maxExplorerRows
+		} else {
+			rows = int64(h)
+		}
 	}
 	var end int
 	oldestBlock := height - rows + 1
