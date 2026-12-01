@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	dexcandles "decred.org/dcrdex/dex/candles"
 	"decred.org/dcrdex/dex/msgjson"
 	"github.com/decred/slog"
 )
@@ -451,4 +452,67 @@ func TestExchangeBotRejectsNonFiniteAndNegative(t *testing.T) {
 	if _, err = bot.ConvertedState("BAD_NEG"); err == nil {
 		t.Errorf("expected error for negative index rate BAD_NEG")
 	}
+}
+
+func TestDecredDEXRefreshRaceAndStartWebsocketNil(t *testing.T) {
+	enableTestLog()
+
+	// 1. startWebsocket with nil ws must not panic.
+	dcr := newTestDex()
+	dcr.startWebsocket()
+	time.Sleep(5 * time.Millisecond)
+
+	// 2. Concurrent EpochReportRoute processing and Refresh must be race-free
+	// on candleCache.Delta and dcr.lastRate.
+	dcr.ws = newDexWS()
+	dcr.wsInitialized()
+	dcr.wsUpdated()
+	binSize := uint64(candlestickKey("1d").duration().Milliseconds())
+	cache := &candleCache{
+		Cache:     dexcandles.NewCache(2, binSize),
+		key:       candlestickKey("1d"),
+		lastStamp: 86400000,
+	}
+	cache.Add(&msgjson.Candle{
+		StartStamp:  1000,
+		EndStamp:    86400000,
+		EndRate:     50000,
+		HighRate:    50000,
+		LowRate:     50000,
+		StartRate:   50000,
+		MatchVolume: 100000000,
+	})
+	dcr.setCandleCache(binSize, cache)
+	dcr.setRate(0.0005)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := uint64(1); i <= 50; i++ {
+			note := &msgjson.EpochReportNote{
+				Candle: msgjson.Candle{
+					StartStamp:  i * 86400000,
+					EndStamp:    (i + 1) * 86400000,
+					EndRate:     50000 + i,
+					HighRate:    50000 + i,
+					LowRate:     50000,
+					StartRate:   50000,
+					MatchVolume: 100000000,
+				},
+			}
+			msg, err := msgjson.NewNotification(msgjson.EpochReportRoute, note)
+			if err == nil {
+				dcr.processWsMessage(mustEncode(msg))
+			}
+		}
+	}()
+
+	for i := 0; i < 50; i++ {
+		dcr.Refresh()
+		select {
+		case <-dcr.channels.exchange:
+		default:
+		}
+	}
+	<-done
 }

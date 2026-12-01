@@ -89,6 +89,7 @@ type ExchangeBot struct {
 	RequestExpiry time.Duration
 	minTick       time.Duration
 	// A gRPC connection
+	masterMtx        sync.Mutex
 	masterConnection *grpc.ClientConn
 	TLSCredentials   credentials.TransportCredentials
 	// Channels requested by the user.
@@ -517,7 +518,7 @@ func (bot *ExchangeBot) Start(ctx context.Context, wg *sync.WaitGroup) {
 			}()
 		}
 	} // End DCRRates master
-	if bot.masterConnection == nil {
+	if !bot.hasMasterConnection() {
 		// Start refresh on all exchanges, and then change the updateTimes to
 		// de-sync the updates.
 		timeBetween := bot.DataExpiry / time.Duration(len(bot.Exchanges))
@@ -560,7 +561,7 @@ out:
 		case <-ctx.Done():
 			break out
 		}
-		if bot.masterConnection == nil {
+		if !bot.hasMasterConnection() {
 			tick = bot.nextTick()
 		}
 	}
@@ -572,21 +573,34 @@ out:
 	for _, ch := range bot.quitChans {
 		close(ch)
 	}
-	if bot.masterConnection != nil {
-		bot.masterConnection.Close()
+	bot.closeMasterConnection()
+}
+
+func (bot *ExchangeBot) hasMasterConnection() bool {
+	bot.masterMtx.Lock()
+	defer bot.masterMtx.Unlock()
+	return bot.masterConnection != nil
+}
+
+func (bot *ExchangeBot) closeMasterConnection() {
+	bot.masterMtx.Lock()
+	conn := bot.masterConnection
+	bot.masterConnection = nil
+	bot.masterMtx.Unlock()
+	if conn != nil {
+		conn.Close()
 	}
 }
 
 // Attempt DCRRates connection after delay.
 func (bot *ExchangeBot) connectMasterBot(ctx context.Context, delay time.Duration) (dcrrates.DCRRates_SubscribeExchangesClient, error) {
-	if bot.masterConnection != nil {
-		bot.masterConnection.Close()
-	}
+	bot.closeMasterConnection()
 	if delay > 0 {
 		expiration := time.NewTimer(delay)
 		select {
 		case <-expiration.C:
 		case <-ctx.Done():
+			expiration.Stop()
 			return nil, fmt.Errorf("Context cancelled before reconnection")
 		}
 	}
@@ -595,15 +609,18 @@ func (bot *ExchangeBot) connectMasterBot(ctx context.Context, delay time.Duratio
 		log.Warnf("gRPC connection error when trying to connect to %s. Falling back to direct connection: %v", bot.config.MasterBot, err)
 		return nil, err
 	}
-	bot.masterConnection = conn
 	grpcClient := dcrrates.NewDCRRatesClient(conn)
 	stream, err := grpcClient.SubscribeExchanges(ctx, &dcrrates.ExchangeSubscription{
 		Index:     bot.Index,
 		Exchanges: bot.subscribedExchanges(),
 	})
 	if err != nil {
+		conn.Close()
 		return nil, err
 	}
+	bot.masterMtx.Lock()
+	bot.masterConnection = conn
+	bot.masterMtx.Unlock()
 	return stream, nil
 }
 

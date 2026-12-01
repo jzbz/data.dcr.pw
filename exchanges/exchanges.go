@@ -621,6 +621,9 @@ func (xc *CommonExchange) connectWebsocket(processor WebsocketProcessor, cfg *so
 // The listen loop for a websocket connection.
 func (xc *CommonExchange) startWebsocket() {
 	ws, processor := xc.websocket()
+	if ws == nil || processor == nil {
+		return
+	}
 	go func() {
 		for {
 			message, err := ws.Read()
@@ -1278,23 +1281,24 @@ func (dcr *DecredDEX) Refresh() {
 				Start:  time.Unix(int64(wc.StartStamps[i]/1000), 0),
 			})
 		}
-		cache.mtx.RUnlock()
-
-		candlesticks[cache.key] = sticks
 		deepEnough := binSize*dexcandles.CacheSize > aDayMS
 		if bestVolDur == 0 || (binSize < bestVolDur && deepEnough) {
 			bestVolDur = binSize
 			change, volume, _, _ = cache.Delta(time.Now().Add(-time.Hour * 24))
 		}
+		cache.mtx.RUnlock()
+
+		candlesticks[cache.key] = sticks
 	}
 
-	if dcr.lastRate == 0 {
+	rate := dcr.rate()
+	if rate == 0 {
 		return // no rate, nothing to do.
 	}
 
 	dcr.Update(CurrencyPairDCRBTC, &ExchangeState{
 		BaseState: BaseState{
-			Price:  dcr.lastRate,
+			Price:  rate,
 			Change: change,
 			Volume: float64(volume) / 1e8,
 			Stamp:  dcr.lastStamp(),
@@ -1302,6 +1306,18 @@ func (dcr *DecredDEX) Refresh() {
 		Candlesticks: candlesticks,
 		Depth:        depth,
 	})
+}
+
+func (dcr *DecredDEX) rate() float64 {
+	dcr.cacheMtx.RLock()
+	defer dcr.cacheMtx.RUnlock()
+	return dcr.lastRate
+}
+
+func (dcr *DecredDEX) setRate(r float64) {
+	dcr.cacheMtx.Lock()
+	dcr.lastRate = r
+	dcr.cacheMtx.Unlock()
 }
 
 // candles gets a copy of the candleCaches map.
@@ -1488,7 +1504,7 @@ func (dcr *DecredDEX) processWsMessage(raw []byte) {
 				return
 			}
 
-			dcr.lastRate = float64(note.Candle.EndRate) / 1e8
+			dcr.setRate(float64(note.Candle.EndRate) / 1e8)
 
 			candle := &note.Candle
 			for binSize, cache := range dcr.candles() {
@@ -1673,17 +1689,19 @@ func (dcr *DecredDEX) setOrderBook(ob *msgjson.OrderBook) {
 
 	depth := dcr.wsDepthSnapshot()
 
-	if dcr.lastRate == 0 {
+	rate := dcr.rate()
+	if rate == 0 {
 		if len(ob.Orders) == 0 {
 			return // don't send rate update if we don't have a valid rate and there are no orders to get a sane midGap.
 		}
 		// Use mid gap as a sane default if the orderbook is not empty.
-		dcr.lastRate = depth.MidGap()
+		rate = depth.MidGap()
+		dcr.setRate(rate)
 	}
 
 	dcr.Update(CurrencyPairDCRBTC, &ExchangeState{
 		BaseState: BaseState{
-			Price: dcr.lastRate,
+			Price: rate,
 			// Change:       priceChange, // With candlesticks
 			Stamp: dcr.stamp,
 		},
