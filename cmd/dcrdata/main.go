@@ -980,12 +980,10 @@ func _main(ctx context.Context) error {
 		},
 	})
 
-	// Block further usage of the barLoad by sending a nil value
+	// Close barLoad so BeginSyncStatusUpdates always finishes and disables the
+	// sync status page even if the channel buffer still holds a prior update.
 	if barLoad != nil {
-		select {
-		case barLoad <- nil:
-		default:
-		}
+		close(barLoad)
 	}
 
 	// Set that newly sync'd blocks should no longer be stored in the explorer.

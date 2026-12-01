@@ -314,8 +314,16 @@ func (exp *explorerUI) VisualBlocks(w http.ResponseWriter, r *http.Request) {
 	inv := exp.MempoolInventory()
 	mempoolInfo := inv.Trim() // Trim internally locks the MempoolInfo.
 
+	commonData := exp.commonData(r)
+
 	exp.pageData.RLock()
-	mempoolInfo.Subsidy = exp.pageData.HomeInfo.NBlockSubsidy
+	var homeInfoCopy *types.HomeInfo
+	if exp.pageData.HomeInfo != nil {
+		cp := *exp.pageData.HomeInfo
+		homeInfoCopy = &cp
+		mempoolInfo.Subsidy = cp.NBlockSubsidy
+	}
+	exp.pageData.RUnlock()
 
 	str, err := exp.templates.exec("visualblocks", struct {
 		*CommonPageData
@@ -323,13 +331,11 @@ func (exp *explorerUI) VisualBlocks(w http.ResponseWriter, r *http.Request) {
 		Mempool *types.TrimmedMempoolInfo
 		Blocks  []*types.TrimmedBlockInfo
 	}{
-		CommonPageData: exp.commonData(r),
-		Info:           exp.pageData.HomeInfo,
+		CommonPageData: commonData,
+		Info:           homeInfoCopy,
 		Mempool:        mempoolInfo,
 		Blocks:         trimmedBlocks,
 	})
-
-	exp.pageData.RUnlock()
 
 	if err != nil {
 		log.Errorf("Template execute failure: %v", err)

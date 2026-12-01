@@ -77,18 +77,22 @@ func (exp *explorerUI) BeginSyncStatusUpdates(barLoad chan *dbtypes.ProgressBarL
 	// Periodically trigger websocket hub to signal a progress update.
 	go func() {
 		timer := time.NewTicker(syncStatusInterval)
+		defer timer.Stop()
 
-	timerLoop:
 		for {
 			select {
 			case <-timer.C:
 				log.Trace("Sending progress bar signal.")
-				exp.wsHub.HubRelay <- pstypes.HubMessage{Signal: sigSyncStatus}
+				select {
+				case exp.wsHub.HubRelay <- pstypes.HubMessage{Signal: sigSyncStatus}:
+				case <-stopTimer:
+					log.Debug("Stopping progress bar signals.")
+					return
+				}
 
 			case <-stopTimer:
 				log.Debug("Stopping progress bar signals.")
-				timer.Stop()
-				break timerLoop
+				return
 			}
 		}
 	}()
@@ -96,11 +100,12 @@ func (exp *explorerUI) BeginSyncStatusUpdates(barLoad chan *dbtypes.ProgressBarL
 	// Update the progress bar data when progress updates are received from the
 	// sync routine of a database backend.
 	go func() {
-		// The receive loop quits when barLoad is closed or a nil *Hash is sent.
-		// In either case, the barLoad channel is set to nil when the goroutine
-		// returns. As a result, the websocket trigger goroutine will return.
+		// The receive loop quits when barLoad is closed or a nil progress bar
+		// is sent. In either case, close stopTimer so the ticker goroutine
+		// always exits cleanly.
 		defer func() {
 			log.Debug("Finished with sync status updates.")
+			close(stopTimer)
 			barLoad = nil
 			// Send the one last signal so that the websocket can send the final
 			// confirmation that syncing is done and home page auto reload should
@@ -112,7 +117,6 @@ func (exp *explorerUI) BeginSyncStatusUpdates(barLoad chan *dbtypes.ProgressBarL
 	barloop:
 		for bar := range barLoad {
 			if bar == nil {
-				stopTimer <- struct{}{}
 				return
 			}
 

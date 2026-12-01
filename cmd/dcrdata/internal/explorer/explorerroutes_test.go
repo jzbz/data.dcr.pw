@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/decred/dcrd/chaincfg/v3"
 	"github.com/decred/dcrdata/db/dcrpg/v8"
+	"github.com/decred/dcrdata/v8/db/dbtypes"
 	"github.com/decred/dcrdata/v8/explorer/types"
 )
 
@@ -524,5 +526,34 @@ func TestExplorerNilGuards(t *testing.T) {
 	exp.AttackCost(rr2, req2)
 	if rr2.Code != http.StatusInternalServerError {
 		t.Fatalf("AttackCost with nil pageData: got status %d, want %d", rr2.Code, http.StatusInternalServerError)
+	}
+}
+
+func TestSyncStatusStopsTickerOnClose(t *testing.T) {
+	var stub ChainDBStub
+	exp := New(&ExplorerConfig{
+		DataSource:  &stub,
+		AppVersion:  "test",
+		Viewsfolder: viewsPath,
+		MainnetLink: "/",
+		TestnetLink: "/",
+	})
+
+	barLoad := make(chan *dbtypes.ProgressBarLoad, 1)
+	exp.BeginSyncStatusUpdates(barLoad)
+	close(barLoad)
+
+	// Drain the final sigSyncStatus signal emitted on exit.
+	select {
+	case <-exp.wsHub.HubRelay:
+	case <-time.After(time.Second):
+		t.Fatal("expected final sync status signal after closing barLoad")
+	}
+
+	// Wait past one ticker interval; no further signals should arrive.
+	select {
+	case msg := <-exp.wsHub.HubRelay:
+		t.Fatalf("sync status ticker leaked after barLoad closed: received %+v", msg)
+	case <-time.After(syncStatusInterval + 150*time.Millisecond):
 	}
 }
