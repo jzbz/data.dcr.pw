@@ -512,7 +512,7 @@ func (wsh *WebsocketHub) Run() {
 			switch hubMsg.Signal {
 			case sigNewBlock:
 				// Do not log when explorer update status is active.
-				if !wsh.Ready() {
+				if wsh.Ready() {
 					log.Infof("Signaling new block to %d websocket clients.", clientsCount)
 				}
 			case sigPingAndUserCount:

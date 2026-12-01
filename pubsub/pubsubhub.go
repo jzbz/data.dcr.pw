@@ -228,7 +228,6 @@ func (psh *PubSubHub) receiveLoop(ctx context.Context, conn *connection) {
 		// Reject messages that exceed the limit.
 		if len(msg.Message) > psh.wsHub.requestLimit {
 			log.Debug("Request size over limit")
-			resp.Message = json.RawMessage(`"Request too large"`) // skip json.Marshal for a string.
 			continue
 		}
 
@@ -830,7 +829,7 @@ func (psh *PubSubHub) Store(blockData *blockdata.BlockData, msgBlock *wire.MsgBl
 					},
 				}:
 				case <-time.After(time.Second * 10):
-					log.Errorf("sigNewBlock send failed: Timeout waiting for WebsocketHub.")
+					log.Errorf("sigAddressTx send failed: Timeout waiting for WebsocketHub.")
 				}
 			}()
 		}
