@@ -226,3 +226,36 @@ func TestChainHashArray2_Value(t *testing.T) {
 		})
 	}
 }
+
+func TestSliceAddressUnspentCreditRowsAndMergeClamp(t *testing.T) {
+	spent := &AddressRow{
+		Address:        "addr1",
+		TxHash:         ChainHash{1},
+		IsFunding:      true,
+		MatchingTxHash: &ChainHash{9}, // non-nil => spent
+	}
+	unspent := &AddressRow{
+		Address:   "addr1",
+		TxHash:    ChainHash{2},
+		IsFunding: true,
+	}
+	got := SliceAddressUnspentCreditRows([]*AddressRow{spent, unspent}, 10, 0)
+	if len(got) != 1 || got[0].TxHash != unspent.TxHash {
+		t.Fatalf("SliceAddressUnspentCreditRows returned spent row: got %+v, want only unspent", got)
+	}
+	gotAllCredits := SliceAddressCreditRows([]*AddressRow{spent, unspent}, 10, 0)
+	if len(gotAllCredits) != 2 {
+		t.Fatalf("SliceAddressCreditRows = %d rows, want 2 (spent + unspent)", len(gotAllCredits))
+	}
+
+	// MergeRowsRange and MergeRowsCompactRange with huge offset/N on 1-row input
+	// must clamp pre-allocation rather than panic/OOM.
+	merged, err := MergeRowsRange([]*AddressRow{unspent}, 1<<30, 1<<30, AddrMergedTxn)
+	if err != nil || len(merged) != 0 {
+		t.Fatalf("MergeRowsRange huge offset = (%v, %v), want empty nil err", merged, err)
+	}
+	mergedC := MergeRowsCompactRange([]*AddressRowCompact{{Address: "addr1", TxHash: ChainHash{2}, IsFunding: true}}, 1<<30, 1<<30, AddrMergedTxn)
+	if len(mergedC) != 0 {
+		t.Fatalf("MergeRowsCompactRange huge offset = %v, want empty", mergedC)
+	}
+}

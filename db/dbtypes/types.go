@@ -1392,7 +1392,7 @@ func SliceAddressCreditRows(rows []*AddressRow, N, offset int) []*AddressRow {
 		N = numCreditRows
 	}
 	if offset >= numCreditRows {
-		return nil
+		return []*AddressRow{}
 	}
 
 	var skipped int
@@ -1430,13 +1430,13 @@ func SliceAddressUnspentCreditRows(rows []*AddressRow, N, offset int) []*Address
 		N = numCreditRows
 	}
 	if offset >= numCreditRows {
-		return nil
+		return []*AddressRow{}
 	}
 
 	var skipped int
 	out := make([]*AddressRow, 0, N)
 	for _, row := range rows {
-		if !row.IsFunding {
+		if !row.IsFunding || row.MatchingTxHash != nil {
 			continue
 		}
 		if skipped < offset {
@@ -1660,17 +1660,21 @@ func MergeRowsRange(rows []*AddressRow, N, offset int, txnView AddrTxnViewType) 
 
 	// Quick return when no data requested or provided. This intercepts
 	// rows==nil.
-	if N == 0 || len(rows) == 0 {
+	if N <= 0 || len(rows) == 0 || offset >= len(rows) {
 		return []*AddressRowMerged{}, nil
+	}
+	if offset < 0 {
+		offset = 0
 	}
 
 	// Skip over the first offset unique tx hashes.
 	var skipped int
-	seen := make(map[ChainHash]struct{}, offset)
+	seen := make(map[ChainHash]struct{}, min(offset, len(rows)))
 
 	// Output has at most N elements, each with a unique hash.
-	hashMap := make(map[ChainHash]*AddressRowMerged, N)
-	mergedRows := make([]*AddressRowMerged, 0, N)
+	outCap := min(N, len(rows))
+	hashMap := make(map[ChainHash]*AddressRowMerged, outCap)
+	mergedRows := make([]*AddressRowMerged, 0, outCap)
 	for _, r := range rows {
 		if wrongDirection(r.IsFunding) {
 			continue
@@ -1816,17 +1820,21 @@ func MergeRowsCompactRange(rows []*AddressRowCompact, N, offset int, txnView Add
 
 	// Quick return when no data requested or provided. This intercepts
 	// rows==nil.
-	if N == 0 || len(rows) == 0 {
+	if N <= 0 || len(rows) == 0 || offset >= len(rows) {
 		return []*AddressRowMerged{}
+	}
+	if offset < 0 {
+		offset = 0
 	}
 
 	// Skip over the first offset unique tx hashes.
 	var skipped int
-	seen := make(map[ChainHash]struct{}, offset)
+	seen := make(map[ChainHash]struct{}, min(offset, len(rows)))
 
 	// Output has at most N elements, each with a unique hash.
-	hashMap := make(map[ChainHash]*AddressRowMerged, N)
-	mergedRows := make([]*AddressRowMerged, 0, N)
+	outCap := min(N, len(rows))
+	hashMap := make(map[ChainHash]*AddressRowMerged, outCap)
+	mergedRows := make([]*AddressRowMerged, 0, outCap)
 	for _, r := range rows {
 		if wrongDirection(r.IsFunding) {
 			continue
