@@ -1,11 +1,16 @@
 package psclient
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	pstypes "github.com/decred/dcrdata/v8/pubsub/types"
+	"golang.org/x/net/websocket"
 )
 
 var msgMempool5Latest = &pstypes.WebSocketMessage{
@@ -847,5 +852,67 @@ func Test_newUnsubscribeMsg(t *testing.T) {
 	if string(b) != expectedMsg {
 		t.Errorf("Wrong message. Got \"%s\", expected \"%s\".",
 			b, expectedMsg)
+	}
+}
+
+func TestReceiverNilBlockDuplicateRespAndDisconnect(t *testing.T) {
+	srv := httptest.NewServer(websocket.Handler(func(ws *websocket.Conn) {
+		var req map[string]interface{}
+		// 0. Answer initial ServerVersion request (request_id 0).
+		if err := websocket.JSON.Receive(ws, &req); err != nil {
+			return
+		}
+		_, _ = ws.Write([]byte(`{"event":"versionResp","message":{"request_event":"version","request_id":0,"success":true,"data":"{\"major\":3,\"minor\":2,\"patch\":0}"}}`))
+
+		// 1. Send a newblock with nil Block (must not panic receiver).
+		_, _ = ws.Write([]byte(`{"event":"newblock","message":{}}`))
+
+		// 2. Read first subscribe request (request_id 1) and send duplicate responses.
+		if err := websocket.JSON.Receive(ws, &req); err != nil {
+			return
+		}
+		_, _ = ws.Write([]byte(`{"event":"subscribeResp","message":{"request_event":"subscribe","request_id":1,"success":true,"data":"newblock"}}`))
+		_, _ = ws.Write([]byte(`{"event":"subscribeResp","message":{"request_event":"subscribe","request_id":1,"success":true,"data":"newblock"}}`))
+
+		// 3. Read second subscribe request (request_id 2) and disconnect immediately.
+		if err := websocket.JSON.Receive(ws, &req); err != nil {
+			return
+		}
+		_ = ws.Close()
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	client, err := New(wsURL, ctx, &Opts{
+		ReadTimeout:  time.Second,
+		WriteTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("psclient.New error: %v", err)
+	}
+	defer client.Stop()
+
+	// First Subscribe receives response; duplicate response must not panic.
+	resp, err := client.Subscribe("newblock")
+	if err != nil || resp == nil || !resp.Success {
+		t.Fatalf("first Subscribe failed: resp=%v, err=%v", resp, err)
+	}
+
+	// Second Subscribe must return an error when server disconnects instead of deadlocking.
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Subscribe("mempool")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error from Subscribe on disconnect, got nil")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Subscribe deadlocked after server disconnect")
 	}
 }

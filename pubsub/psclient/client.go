@@ -233,6 +233,9 @@ func (c *Client) receiver() {
 	// function. In the latter case, it is a no-op.
 	defer c.shutdown()
 
+	// Unblock any callers waiting for request responses on disconnect.
+	defer c.closePendingRequests()
+
 	// This goroutine sends on recvMsgChan, so it is responsible for closing it.
 	defer close(c.recvMsgChan)
 
@@ -260,16 +263,13 @@ func (c *Client) receiver() {
 		case *pstypes.ResponseMessage:
 			log.Debugf("Response to %s request ID=%d received. Success = %v. Data: %v",
 				m.RequestEventId, m.RequestId, m.Success, m.Data)
-			respChan := c.responseChan(m.RequestId)
+			respChan := c.takeResponseChan(m.RequestId)
 			if respChan == nil {
 				log.Errorf("receiver failed to find request ID %d", m.RequestId)
 				continue
 			}
-			go func() {
-				respChan <- m // unbuffered
-				close(respChan)
-				c.deleteRequestID(m.RequestId)
-			}()
+			respChan <- m
+			close(respChan)
 			continue
 		case *pstypes.HangUp:
 			log.Infof("The server is hanging up on us! Shutting down.")
@@ -285,6 +285,10 @@ func (c *Client) receiver() {
 			// e.g. "ping"
 			log.Debugf("Message (%s): %d", resp.EventId, m)
 		case *exptypes.WebsocketBlock:
+			if m.Block == nil {
+				log.Warnf("Message (%s): WebsocketBlock with nil Block", resp.EventId)
+				continue
+			}
 			log.Debugf("Message (%s): WebsocketBlock(hash=%s)", resp.EventId, m.Block.Hash)
 		case *exptypes.MempoolShort:
 			t := time.Unix(m.Time, 0)
@@ -315,17 +319,28 @@ func (c *Client) send(msg []byte) error {
 	return err
 }
 
-func (c *Client) responseChan(reqID int64) chan *pstypes.ResponseMessage {
+func (c *Client) takeResponseChan(reqID int64) chan *pstypes.ResponseMessage {
 	c.reqMtx.Lock()
 	defer c.reqMtx.Unlock()
-	return c.requests[reqID]
+	ch := c.requests[reqID]
+	delete(c.requests, reqID)
+	return ch
+}
+
+func (c *Client) closePendingRequests() {
+	c.reqMtx.Lock()
+	defer c.reqMtx.Unlock()
+	for id, ch := range c.requests {
+		close(ch)
+		delete(c.requests, id)
+	}
 }
 
 func (c *Client) newResponseChan() (chan *pstypes.ResponseMessage, int64) {
 	c.reqMtx.Lock()
 	reqID := c.nextRequestID
 	c.nextRequestID++
-	respChan := make(chan *pstypes.ResponseMessage)
+	respChan := make(chan *pstypes.ResponseMessage, 1)
 	c.requests[reqID] = respChan
 	c.reqMtx.Unlock()
 	return respChan, reqID
@@ -392,7 +407,10 @@ func (c *Client) Unsubscribe(event string) (*pstypes.ResponseMessage, error) {
 	}
 
 	// Wait for a response with the requestID.
-	resp := <-respChan
+	resp, ok := <-respChan
+	if !ok || resp == nil {
+		return nil, fmt.Errorf("Response channel closed.")
+	}
 
 	// Read the response.
 	return resp, nil
@@ -410,7 +428,10 @@ func (c *Client) ServerVersion() (*pstypes.Ver, error) {
 	}
 
 	// Wait for a response with the requestID
-	resp := <-respChan
+	resp, ok := <-respChan
+	if !ok || resp == nil {
+		return nil, fmt.Errorf("Response channel closed.")
+	}
 	if !resp.Success {
 		return nil, fmt.Errorf("failed to obtain server version")
 	}
