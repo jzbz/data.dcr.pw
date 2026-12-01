@@ -232,10 +232,10 @@ func PostAddrsTxsCtxN(n int) func(next http.Handler) http.Handler {
 			to, err := req.To.Int64()
 			if err == nil {
 				ctx = context.WithValue(ctx, ctxTo, int(to))
-			} else {
-				toStr := r.FormValue("to")
-				to, _ := strconv.Atoi(toStr)
-				ctx = context.WithValue(ctx, ctxTo, to)
+			} else if toStr := r.FormValue("to"); toStr != "" {
+				if to, err := strconv.Atoi(toStr); err == nil {
+					ctx = context.WithValue(ctx, ctxTo, to)
+				}
 			}
 
 			// noAsm

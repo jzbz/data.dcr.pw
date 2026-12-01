@@ -559,3 +559,24 @@ func TestGetAddressesTxnOutputReconciliation(t *testing.T) {
 			got[0].TxnID, got[1].TxnID, hashUnconfNew.String(), hashKept.String())
 	}
 }
+
+func TestPostAddrsTxsCtxOmitsMissingTo(t *testing.T) {
+	var gotTo int64
+	var gotHasTo bool
+	handler := PostAddrsTxsCtxN(5)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTo, gotHasTo = GetToCtx(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/addrs/txs",
+		strings.NewReader(`{"addrs":"DsZQaCQES5vh3JmcyyFokJYz3aSw8Sm1dsQ"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rr.Code, rr.Body.String())
+	}
+	if gotHasTo {
+		t.Fatalf("expected ctxTo to be unset when omitted in POST /addrs/txs, got to=%d ok=true", gotTo)
+	}
+}
