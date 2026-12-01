@@ -4,6 +4,7 @@
 package dcrpg
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/decred/dcrdata/db/dcrpg/v8/internal"
+	"github.com/lib/pq"
 )
 
 // parseUnit is used to separate a "unit" from pg_settings such as "8kB" into a
@@ -241,28 +243,34 @@ func CheckCurrentTimeZone(db *sql.DB) (currentTZ string, err error) {
 // value that would be observed if postgres were restarted using its current
 // configuration. The currently set time zone is also returned.
 func CheckDefaultTimeZone(db *sql.DB) (defaultTZ, currentTZ string, err error) {
-	// Remember the current time zone before switching to default.
-	currentTZ, err = CheckCurrentTimeZone(db)
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
 	if err != nil {
+		return "", "", fmt.Errorf("unable to acquire connection to check default time zone: %w", err)
+	}
+	defer conn.Close()
+
+	// Remember the current time zone before switching to default.
+	if err = conn.QueryRowContext(ctx, `SHOW TIME ZONE`).Scan(&currentTZ); err != nil {
+		err = fmt.Errorf("unable to query current time zone: %v", err)
 		return
 	}
 
-	// Switch to DEFAULT/LOCAL.
-	_, err = db.Exec(`SET TIME ZONE DEFAULT`)
-	if err != nil {
-		err = fmt.Errorf("failed to set time zone to UTC: %v", err)
+	// Switch to DEFAULT/LOCAL on the pinned connection.
+	if _, err = conn.ExecContext(ctx, `SET TIME ZONE DEFAULT`); err != nil {
+		err = fmt.Errorf("failed to set time zone to DEFAULT: %v", err)
 		return
 	}
 
 	// Get the default time zone now that it is current.
-	defaultTZ, err = CheckCurrentTimeZone(db)
-	if err != nil {
+	if err = conn.QueryRowContext(ctx, `SHOW TIME ZONE`).Scan(&defaultTZ); err != nil {
+		_, _ = conn.ExecContext(ctx, fmt.Sprintf(`SET TIME ZONE %s`, pq.QuoteLiteral(currentTZ)))
+		err = fmt.Errorf("unable to query default time zone: %v", err)
 		return
 	}
 
-	// Switch back to initial time zone.
-	_, err = db.Exec(fmt.Sprintf(`SET TIME ZONE %s`, currentTZ))
-	if err != nil {
+	// Switch back to initial time zone on the same pinned connection.
+	if _, err = conn.ExecContext(ctx, fmt.Sprintf(`SET TIME ZONE %s`, pq.QuoteLiteral(currentTZ))); err != nil {
 		err = fmt.Errorf("failed to set time zone back to %s: %v", currentTZ, err)
 	}
 	return

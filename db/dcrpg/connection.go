@@ -21,7 +21,9 @@ func quoteConnValue(v string) string {
 	return "'" + v + "'"
 }
 
-// connString builds a key=value connection string for lib/pq. When sslFromEnv
+// connString builds a key=value connection string for lib/pq. It includes
+// TimeZone=UTC and synchronous_commit=off as startup runtime parameters so
+// every connection opened by the *sql.DB pool receives them. When sslFromEnv
 // is false, sslmode=disable is set explicitly. When it is true, sslmode is
 // omitted so that lib/pq takes it, along with the related settings such as
 // PGSSLROOTCERT, from the standard libpq environment variables.
@@ -43,6 +45,10 @@ func connString(host, port, user, pass, dbname string, sslFromEnv bool) string {
 	if !strings.HasPrefix(host, "/") {
 		opts = append(opts, "port="+quoteConnValue(port))
 	}
+
+	// Apply session-level settings as PostgreSQL startup parameters so they
+	// take effect on every connection created by the pool.
+	opts = append(opts, "TimeZone=UTC", "synchronous_commit=off")
 
 	return strings.Join(opts, " ")
 }

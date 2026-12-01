@@ -67,3 +67,17 @@ func TestConnString(t *testing.T) {
 		})
 	}
 }
+
+func TestConnStringRuntimeParams(t *testing.T) {
+	dsn := connString("127.0.0.1", "5432", "dcrdata", "secret", "dcrdata", false)
+	cfg, err := pq.NewConfig(dsn)
+	if err != nil {
+		t.Fatalf("NewConfig(%q): %v", dsn, err)
+	}
+	if got := cfg.Runtime["TimeZone"]; got != "UTC" {
+		t.Errorf("Runtime[TimeZone] = %q, want %q", got, "UTC")
+	}
+	if got := cfg.Runtime["synchronous_commit"]; got != "off" {
+		t.Errorf("Runtime[synchronous_commit] = %q, want %q", got, "off")
+	}
+}
