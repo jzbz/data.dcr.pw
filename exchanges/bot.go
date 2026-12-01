@@ -736,6 +736,9 @@ func (bot *ExchangeBot) Rates() *ExchangeRates {
 	bot.mtx.RLock()
 	defer bot.mtx.RUnlock()
 	s := bot.stateCopy
+	if s == nil {
+		return nil
+	}
 
 	xcMarkets := make(map[string]map[CurrencyPair]BaseState, len(s.DCRExchanges))
 	for token, xcStates := range s.DCRExchanges {

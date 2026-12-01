@@ -526,3 +526,10 @@ func TestBinanceDepthResponseUpdateIDTag(t *testing.T) {
 		t.Fatalf("expected UpdateID 12345, got %d", resp.UpdateID)
 	}
 }
+
+func TestExchangeBotRatesNilStateNoPanic(t *testing.T) {
+	bot := &ExchangeBot{}
+	if got := bot.Rates(); got != nil {
+		t.Fatalf("expected nil Rates() before first update, got %+v", got)
+	}
+}
