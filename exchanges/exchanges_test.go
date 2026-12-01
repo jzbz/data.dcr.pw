@@ -581,3 +581,26 @@ func TestQuickSticksAndQuickDepthConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestIndicesForCodePreservesAllCurrencyPairs(t *testing.T) {
+	bot := &ExchangeBot{
+		indexMap: map[string]map[CurrencyPair]FiatIndices{
+			Coinbase: {
+				BTCIndex:  {"USD": 60000},
+				USDTIndex: {"USD": 1.0},
+			},
+		},
+	}
+
+	got := bot.indicesForCode("USD")
+	pairs := got[Coinbase]
+	if len(pairs) != 2 {
+		t.Fatalf("expected 2 currency pairs (BTCIndex and USDTIndex) for Coinbase, got %d: %+v", len(pairs), pairs)
+	}
+	if pairs[BTCIndex] == nil || pairs[BTCIndex].Price != 60000 {
+		t.Errorf("BTCIndex = %+v, want Price 60000", pairs[BTCIndex])
+	}
+	if pairs[USDTIndex] == nil || pairs[USDTIndex].Price != 1.0 {
+		t.Errorf("USDTIndex = %+v, want Price 1.0", pairs[USDTIndex])
+	}
+}

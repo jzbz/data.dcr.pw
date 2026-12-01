@@ -688,13 +688,14 @@ func (bot *ExchangeBot) indicesForCode(code string) map[string]map[CurrencyPair]
 	fiatIndices := make(map[string]map[CurrencyPair]*ExchangeState)
 	for token, indices := range bot.indexMap {
 		for currencyPair, indice := range indices {
-			for symbol, price := range indice {
-				if symbol == code {
-					fiatIndices[token] = map[CurrencyPair]*ExchangeState{
-						currencyPair: {BaseState: BaseState{Price: price}},
-					}
-				}
+			price, ok := indice[code]
+			if !ok {
+				continue
 			}
+			if fiatIndices[token] == nil {
+				fiatIndices[token] = make(map[CurrencyPair]*ExchangeState)
+			}
+			fiatIndices[token][currencyPair] = &ExchangeState{BaseState: BaseState{Price: price}}
 		}
 	}
 	return fiatIndices
