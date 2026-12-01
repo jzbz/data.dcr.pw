@@ -1436,8 +1436,15 @@ func (exp *explorerUI) TreasuryPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	exp.pageData.RLock()
-	treasuryBalance := exp.pageData.HomeInfo.TreasuryBalance
+	var treasuryBalance *dbtypes.TreasuryBalance
+	if exp.pageData.HomeInfo != nil {
+		treasuryBalance = exp.pageData.HomeInfo.TreasuryBalance
+	}
 	exp.pageData.RUnlock()
+	if treasuryBalance == nil {
+		exp.StatusPage(w, defaultErrorCode, defaultErrorMessage, "", ExpStatusError)
+		return
+	}
 
 	typeCount := treasuryTypeCount(treasuryBalance, txType)
 
@@ -2088,6 +2095,9 @@ func (exp *explorerUI) Search(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tryProp := func() bool {
+		if exp.proposals == nil {
+			return false
+		}
 		// Try proposal token.
 		proposalInfo, err := exp.proposals.ProposalByToken(searchStr)
 		if err == nil {
@@ -2410,6 +2420,14 @@ func (exp *explorerUI) ProposalPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	commonData := exp.commonData(r)
+	if commonData == nil || commonData.Tip == nil {
+		exp.StatusPage(w, defaultErrorCode, defaultErrorMessage, "", ExpStatusError)
+		return
+	}
+	shortToken := prop.Token
+	if len(shortToken) > 7 {
+		shortToken = shortToken[:7]
+	}
 	str, err := exp.templates.exec("proposal", struct {
 		*CommonPageData
 		Data        *pitypes.ProposalRecord
@@ -2420,7 +2438,7 @@ func (exp *explorerUI) ProposalPage(w http.ResponseWriter, r *http.Request) {
 		CommonPageData: commonData,
 		Data:           prop,
 		PoliteiaURL:    exp.politeiaURL,
-		ShortToken:     prop.Token[0:7],
+		ShortToken:     shortToken,
 		Metadata:       prop.Metadata(int64(commonData.Tip.Height), int64(exp.ChainParams.TargetTimePerBlock/time.Second)),
 	})
 
@@ -2666,12 +2684,17 @@ func (exp *explorerUI) commonData(r *http.Request) *CommonPageData {
 
 	baseURL := publicBaseURL(r, exp.allowedHosts)
 
+	var devAddr string
+	if exp.pageData != nil && exp.pageData.HomeInfo != nil {
+		devAddr = exp.pageData.HomeInfo.DevAddress
+	}
+
 	cpd := &CommonPageData{
 		Tip:           tip,
 		Version:       exp.Version,
 		ChainParams:   exp.ChainParams,
 		BlockTimeUnix: int64(exp.ChainParams.TargetTimePerBlock.Seconds()),
-		DevAddress:    exp.pageData.HomeInfo.DevAddress,
+		DevAddress:    devAddr,
 		NetName:       exp.NetName,
 		Links:         explorerLinks,
 		Cookies: Cookies{
@@ -2820,6 +2843,11 @@ func (exp *explorerUI) AttackCost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	exp.pageData.RLock()
+	if exp.pageData.BlockInfo == nil || exp.pageData.HomeInfo == nil {
+		exp.pageData.RUnlock()
+		exp.StatusPage(w, defaultErrorCode, defaultErrorMessage, "", ExpStatusError)
+		return
+	}
 
 	height := exp.pageData.BlockInfo.Height
 	ticketPoolValue := exp.pageData.HomeInfo.PoolInfo.Value

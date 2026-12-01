@@ -494,3 +494,35 @@ func TestPublicBaseURLAndProxyHeadersRejectArbitraryScheme(t *testing.T) {
 		t.Fatalf("ProxyHeaders accepted invalid X-Forwarded-Proto: got %q, want http", gotScheme)
 	}
 }
+
+func TestExplorerNilGuards(t *testing.T) {
+	var stub ChainDBStub
+	exp := New(&ExplorerConfig{
+		DataSource:  &stub,
+		AppVersion:  "test",
+		Viewsfolder: viewsPath,
+		Proposals:   nil,
+		MainnetLink: "/",
+		TestnetLink: "/",
+	})
+
+	// 1. Search with nil exp.proposals must return 404 status page, not panic.
+	req := httptest.NewRequest(http.MethodGet, "/search?search=notahashoraddr", nil)
+	rr := httptest.NewRecorder()
+	exp.Search(rr, req)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("Search with nil proposals: got status %d, want %d", rr.Code, http.StatusNotFound)
+	}
+
+	// 2. AttackCost with nil BlockInfo/HomeInfo must return 500 status page, not panic.
+	exp.pageData.Lock()
+	exp.pageData.BlockInfo = nil
+	exp.pageData.HomeInfo = nil
+	exp.pageData.Unlock()
+	req2 := httptest.NewRequest(http.MethodGet, "/attackcost", nil)
+	rr2 := httptest.NewRecorder()
+	exp.AttackCost(rr2, req2)
+	if rr2.Code != http.StatusInternalServerError {
+		t.Fatalf("AttackCost with nil pageData: got status %d, want %d", rr2.Code, http.StatusInternalServerError)
+	}
+}
