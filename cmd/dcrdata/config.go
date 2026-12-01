@@ -613,7 +613,7 @@ func loadConfig() (*config, error) {
 	}
 
 	// Ensure HTTP profiler is mounted with a valid path prefix.
-	if cfg.HTTPProfile && (cfg.HTTPProfPath == "/" || len(defaultHTTPProfPath) == 0) {
+	if cfg.HTTPProfile && (cfg.HTTPProfPath == "/" || len(cfg.HTTPProfPath) == 0) {
 		return loadConfigError(fmt.Errorf("httpprofprefix must not be \"\" or \"/\""))
 	}
 

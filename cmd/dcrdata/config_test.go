@@ -332,3 +332,12 @@ func TestRateCertificateEnvTag(t *testing.T) {
 		t.Errorf("RateCertificate = %q, want %q", cfg.RateCertificate, "/tmp/rates.cert")
 	}
 }
+
+func TestHTTPProfPrefixRejectsEmpty(t *testing.T) {
+	origArgs := os.Args
+	t.Cleanup(func() { os.Args = origArgs })
+	os.Args = []string{"dcrdata", "--httpprof", "--httpprofprefix="}
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected error when --httpprof is set with empty --httpprofprefix, got nil")
+	}
+}
