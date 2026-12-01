@@ -485,6 +485,7 @@ To sit dcrdata behind Cloudflare in production:
 
    ```caddyfile
    reverse_proxy 127.0.0.1:7777 {
+   	header_up -True-Client-IP
    	header_up X-Real-IP {http.request.header.Cf-Connecting-Ip}
    }
    ```
