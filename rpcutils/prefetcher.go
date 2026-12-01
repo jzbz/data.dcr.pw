@@ -49,6 +49,7 @@ type BlockPrefetchClient struct {
 	// The next block data is protected by a Mutex so the fetcher goroutine and
 	// the exported methods may safely access the data concurrently.
 	sync.Mutex
+	stopped bool
 	current *blockData
 	next    *blockData
 	hits    uint64
@@ -77,7 +78,10 @@ func NewBlockPrefetchClient(f BlockFetcher) *BlockPrefetchClient {
 // used after this.
 func (p *BlockPrefetchClient) Stop() {
 	p.Lock()
-	close(p.retargetChan)
+	if !p.stopped {
+		p.stopped = true
+		close(p.retargetChan)
+	}
 	p.Unlock()
 }
 
@@ -107,18 +111,13 @@ func (p *BlockPrefetchClient) GetBestBlock(ctx context.Context) (*chainhash.Hash
 // retrieved immediately and stored following retargeting.
 func (p *BlockPrefetchClient) GetBlockData(ctx context.Context, hash *chainhash.Hash) (*wire.MsgBlock, *chainjson.GetBlockHeaderVerboseResult, error) {
 	p.Lock()
-
-	retargetAndUnlock := func(nextHash string) {
-		p.retarget(nextHash)
-		p.Unlock()
-	}
+	defer p.Unlock()
 
 	// If the block is already fetched, and the current block, return it. Do not
 	// retarget.
 	if p.current.hash == *hash /*p.haveBlockHash(*hash)*/ {
 		p.hits++
 		// Return the requested block.
-		defer p.Unlock()
 		return p.current.msgBlock, p.current.headerResult, nil
 	}
 
@@ -128,8 +127,8 @@ func (p *BlockPrefetchClient) GetBlockData(ctx context.Context, hash *chainhash.
 		// Grab the result before retarget() changes p.next (via fetcher ->
 		// RetrieveAndStoreNext -> storeNext).
 		msgBlock, headerResult := p.next.msgBlock, p.next.headerResult
-		go retargetAndUnlock(p.next.headerResult.NextHash)
 		p.hits++
+		p.retarget(headerResult.NextHash)
 		// Return the requested block.
 		return msgBlock, headerResult, nil
 	}
@@ -140,16 +139,12 @@ func (p *BlockPrefetchClient) GetBlockData(ctx context.Context, hash *chainhash.
 	// blocked by the Mutex.
 	msgBlock, headerResult, err := p.retrieveBlockAndHeaderResult(ctx, hash)
 	if err != nil {
-		p.Unlock()
 		return nil, nil, err
 	}
 
-	// Leaving the mutex locked, fire off a goroutine to retarget to the next
-	// block. The fetcher goroutine and other locking methods will stay blocked
-	// until the mutex unlocks, but the msgBlock can be returned right away.
-	go retargetAndUnlock(headerResult.NextHash)
+	p.retarget(headerResult.NextHash)
 
-	return msgBlock, headerResult, err
+	return msgBlock, headerResult, nil
 }
 
 // GetBlock retrieves the wire.MsgBlock for the block with the specified hash.
@@ -280,7 +275,7 @@ func (p *BlockPrefetchClient) HaveBlockHash(hash chainhash.Hash) bool {
 // }
 
 func (p *BlockPrefetchClient) retarget(hash string) {
-	if hash == "" {
+	if p.stopped || hash == "" {
 		return
 	}
 
@@ -298,5 +293,9 @@ func (p *BlockPrefetchClient) retarget(hash string) {
 		return
 	}
 
-	p.retargetChan <- h
+	// Non-blocking send avoids AB-BA deadlock when fetcher is waiting on p.Lock().
+	select {
+	case p.retargetChan <- h:
+	default:
+	}
 }
