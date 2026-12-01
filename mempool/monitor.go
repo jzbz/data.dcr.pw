@@ -45,6 +45,8 @@ type MempoolAddressStore struct {
 // in mempool.
 type MempoolMonitor struct {
 	mtx        sync.RWMutex
+	collectMtx sync.Mutex
+	storeMtx   sync.Mutex
 	ctx        context.Context
 	mpoolInfo  MempoolInfo
 	inventory  *exptypes.MempoolInfo
@@ -434,6 +436,9 @@ func (p *MempoolMonitor) Refresh() (*StakeData, []exptypes.MempoolTx, *exptypes.
 // CollectAndStore collects mempool data, resets counters ticket counters and
 // the timer, and dispatches the storers.
 func (p *MempoolMonitor) CollectAndStore() error {
+	p.collectMtx.Lock()
+	defer p.collectMtx.Unlock()
+
 	log.Trace("Gathering new mempool data.")
 	stakeData, txs, inv, err := p.Refresh()
 	if err != nil {
@@ -443,17 +448,30 @@ func (p *MempoolMonitor) CollectAndStore() error {
 	}
 
 	// Store mempool stakeData with each registered saver.
+	p.dispatchSavers(stakeData, txs, inv)
+
+	return nil
+}
+
+func (p *MempoolMonitor) dispatchSavers(stakeData *StakeData, txs []exptypes.MempoolTx, inv *exptypes.MempoolInfo) {
+	p.storeMtx.Lock()
+	defer p.storeMtx.Unlock()
+
+	var wg sync.WaitGroup
 	for _, s := range p.dataSavers {
 		if s != nil {
 			log.Trace("Saving MP data.")
 			// Save data to wherever the saver wants to put it.
 			// Deep copy the txs slice so each saver can modify it.
 			txsCopy := exptypes.CopyMempoolTxSlice(txs)
-			go s.StoreMPData(stakeData, txsCopy, inv)
+			wg.Add(1)
+			go func(saver MempoolDataSaver) {
+				defer wg.Done()
+				saver.StoreMPData(stakeData, txsCopy, inv)
+			}(s)
 		}
 	}
-
-	return nil
+	wg.Wait()
 }
 
 // UnconfirmedTxnsForAddress indexes (1) outpoints in mempool that pay to the

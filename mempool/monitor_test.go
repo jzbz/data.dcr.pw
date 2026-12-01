@@ -6,10 +6,12 @@ package mempool
 import (
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/decred/dcrd/chaincfg/chainhash"
 	"github.com/decred/dcrd/wire"
 
+	exptypes "github.com/decred/dcrdata/v8/explorer/types"
 	"github.com/decred/dcrdata/v8/txhelpers"
 )
 
@@ -113,4 +115,38 @@ func TestUnconfirmedTxnsForAddressConcurrent(t *testing.T) {
 		}
 	}
 	wg.Wait()
+}
+
+type slowFirstSaver struct {
+	mtx        sync.Mutex
+	lastHeight int64
+	done       chan struct{}
+}
+
+func (s *slowFirstSaver) StoreMPData(_ *StakeData, _ []exptypes.MempoolTx, inv *exptypes.MempoolInfo) {
+	if inv.LastBlockHeight == 1 {
+		time.Sleep(40 * time.Millisecond)
+	}
+	s.mtx.Lock()
+	s.lastHeight = inv.LastBlockHeight
+	s.mtx.Unlock()
+	if inv.LastBlockHeight == 1 {
+		close(s.done)
+	}
+}
+
+func TestDispatchSaversDoesNotOverwriteNewerSnapshot(t *testing.T) {
+	saver := &slowFirstSaver{done: make(chan struct{})}
+	p := &MempoolMonitor{dataSavers: []MempoolDataSaver{saver}}
+
+	p.dispatchSavers(nil, nil, &exptypes.MempoolInfo{MempoolShort: exptypes.MempoolShort{LastBlockHeight: 1}})
+	p.dispatchSavers(nil, nil, &exptypes.MempoolInfo{MempoolShort: exptypes.MempoolShort{LastBlockHeight: 2}})
+
+	<-saver.done
+	saver.mtx.Lock()
+	got := saver.lastHeight
+	saver.mtx.Unlock()
+	if got != 2 {
+		t.Fatalf("stale snapshot overwrote newer snapshot: lastHeight = %d, want 2", got)
+	}
 }
