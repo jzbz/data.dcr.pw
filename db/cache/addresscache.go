@@ -164,7 +164,7 @@ func creditAddressRows(rows []*dbtypes.AddressRowCompact, N, offset int) []*dbty
 		N = numCreditRows
 	}
 	if offset >= numCreditRows {
-		return nil
+		return []*dbtypes.AddressRowCompact{}
 	}
 
 	var skipped int
@@ -200,7 +200,7 @@ func creditAddressRowsMerged(rows []*dbtypes.AddressRowMerged, N, offset int) []
 		N = numCreditRows
 	}
 	if offset >= numCreditRows {
-		return nil
+		return []*dbtypes.AddressRowMerged{}
 	}
 
 	var skipped int
@@ -317,7 +317,7 @@ func unspentCreditAddressRows(rows []*dbtypes.AddressRowCompact, N, offset int) 
 		N = numUnspentCreditRows
 	}
 	if offset >= numUnspentCreditRows {
-		return nil
+		return []*dbtypes.AddressRowCompact{}
 	}
 
 	var skipped int

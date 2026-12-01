@@ -225,3 +225,23 @@ func TestAddressCacheNoSelfEvictAndNegativeGrouping(t *testing.T) {
 		t.Fatal("HistoryChart returned non-nil for negative grouping")
 	}
 }
+
+func TestCreditAndUnspentRowsOutOfRangeOffsetNonNil(t *testing.T) {
+	rows := []*dbtypes.AddressRowCompact{
+		{Address: "addr1", IsFunding: true},
+		{Address: "addr1", IsFunding: false},
+	}
+	if got := creditAddressRows(rows, 10, 1); got == nil {
+		t.Error("creditAddressRows returned nil on out-of-range offset, want non-nil empty slice")
+	}
+	if got := unspentCreditAddressRows(rows, 10, 1); got == nil {
+		t.Error("unspentCreditAddressRows returned nil on out-of-range offset, want non-nil empty slice")
+	}
+	merged := []*dbtypes.AddressRowMerged{
+		{Address: "addr1", AtomsCredit: 100},
+		{Address: "addr1", AtomsDebit: 100},
+	}
+	if got := creditAddressRowsMerged(merged, 10, 1); got == nil {
+		t.Error("creditAddressRowsMerged returned nil on out-of-range offset, want non-nil empty slice")
+	}
+}
