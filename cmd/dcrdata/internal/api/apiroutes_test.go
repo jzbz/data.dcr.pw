@@ -327,3 +327,14 @@ func TestGetBlockRangeSummaryRejectsHighTruncation(t *testing.T) {
 		t.Fatalf("summary status = %d, want 400 (body %q)", rec.Code, rec.Body.String())
 	}
 }
+
+func TestGetVoteVersionQueryRejectsNegativeAndOverflow(t *testing.T) {
+	// -4294967291 == -(1<<32) + 5 truncates to int32(5) if parsed as 64-bit without ver < 0 check.
+	for _, raw := range []string{"-1", "-4294967291"} {
+		req := httptest.NewRequest(http.MethodGet, "/?version="+raw, nil)
+		ver, _, err := getVoteVersionQuery(req)
+		if err == nil {
+			t.Fatalf("getVoteVersionQuery(version=%s) returned ver=%d, err=nil; want error", raw, ver)
+		}
+	}
+}

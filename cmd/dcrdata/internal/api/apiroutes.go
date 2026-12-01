@@ -309,9 +309,12 @@ func getVoteVersionQuery(r *http.Request) (int32, string, error) {
 		return int32(verLatest), voteVersion, nil
 	}
 
-	ver, err := strconv.ParseInt(voteVersion, 10, 0)
+	ver, err := strconv.ParseInt(voteVersion, 10, 32)
 	if err != nil {
 		return -1, voteVersion, err
+	}
+	if ver < 0 {
+		return -1, voteVersion, fmt.Errorf("negative vote version %d", ver)
 	}
 	if ver > verLatest {
 		ver = verLatest
