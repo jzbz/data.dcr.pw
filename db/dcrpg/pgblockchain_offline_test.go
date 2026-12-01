@@ -492,3 +492,31 @@ func TestBlockAndTreasuryQueriesFilterMainchain(t *testing.T) {
 		}
 	}
 }
+
+func TestTicketSanityChecksScanSQLNull(t *testing.T) {
+	db := sql.OpenDB(&stubConnector{
+		queryFn: func(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+			return &stubRows{
+				cols: []string{"id", "spend_height", "spend_tx_db_id"},
+				data: [][]driver.Value{{int64(42), nil, nil}},
+			}, nil
+		},
+	})
+	defer db.Close()
+
+	ids, heights, txIDs, err := CheckUnspentTicketsWithSpendInfo(context.Background(), db)
+	if err != nil {
+		t.Fatalf("CheckUnspentTicketsWithSpendInfo failed on NULL columns: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != 42 || heights[0] != 0 || txIDs[0] != 0 {
+		t.Fatalf("unexpected unspent scan result: ids=%v heights=%v txIDs=%v", ids, heights, txIDs)
+	}
+
+	ids, heights, txIDs, err = CheckSpentTicketsWithoutSpendInfo(context.Background(), db)
+	if err != nil {
+		t.Fatalf("CheckSpentTicketsWithoutSpendInfo failed on NULL columns: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != 42 || heights[0] != 0 || txIDs[0] != 0 {
+		t.Fatalf("unexpected spent scan result: ids=%v heights=%v txIDs=%v", ids, heights, txIDs)
+	}
+}

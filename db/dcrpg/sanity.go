@@ -105,14 +105,22 @@ func CheckUnspentTicketsWithSpendInfo(ctx context.Context, db *sql.DB) (ids, spe
 	defer closeRows(rows)
 
 	for rows.Next() {
-		var id, height, txID uint64
+		var id uint64
+		var height, txID sql.NullInt64
 		err = rows.Scan(&id, &height, &txID)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		ids = append(ids, id)
-		spendHeights = append(spendHeights, height)
-		spendTxDbIDs = append(spendTxDbIDs, txID)
+		var h, t uint64
+		if height.Valid && height.Int64 > 0 {
+			h = uint64(height.Int64)
+		}
+		if txID.Valid && txID.Int64 > 0 {
+			t = uint64(txID.Int64)
+		}
+		spendHeights = append(spendHeights, h)
+		spendTxDbIDs = append(spendTxDbIDs, t)
 	}
 	if err = rows.Err(); err != nil {
 		return nil, nil, nil, err
@@ -132,14 +140,22 @@ func CheckSpentTicketsWithoutSpendInfo(ctx context.Context, db *sql.DB) (ids, sp
 	defer closeRows(rows)
 
 	for rows.Next() {
-		var id, height, txID uint64
+		var id uint64
+		var height, txID sql.NullInt64
 		err = rows.Scan(&id, &height, &txID)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		ids = append(ids, id)
-		spendHeights = append(spendHeights, height)
-		spendTxDbIDs = append(spendTxDbIDs, txID)
+		var h, t uint64
+		if height.Valid && height.Int64 > 0 {
+			h = uint64(height.Int64)
+		}
+		if txID.Valid && txID.Int64 > 0 {
+			t = uint64(txID.Int64)
+		}
+		spendHeights = append(spendHeights, h)
+		spendTxDbIDs = append(spendTxDbIDs, t)
 	}
 	if err = rows.Err(); err != nil {
 		return nil, nil, nil, err

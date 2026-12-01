@@ -514,8 +514,8 @@ func (pgb *ChainDB) SyncChainDB(ctx context.Context, client rpcutils.BlockFetche
 		return nodeHeight, fmt.Errorf("GetBestBlock failed: %w", err)
 	}
 	if nodeHeight > endHeight {
-		log.Infof("Catching up with network at block height %d from %d...", nodeHeight, endHeight)
-		if endHeight, err = importBlocks(endHeight); err != nil {
+		log.Infof("Catching up with network at block height %d from %d...", nodeHeight, endHeight+1)
+		if endHeight, err = importBlocks(endHeight + 1); err != nil {
 			return endHeight, err
 		}
 	}
