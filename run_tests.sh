@@ -13,10 +13,9 @@ set -ex
 GV=$(go version | sed "s/^.*go\([0-9.]*\).*/\1/")
 echo "Go version: $GV"
 
+TAG_ARGS=()
 if [[ -n "${TESTTAGS}" ]]; then
-  TESTTAGS="-tags \"${TESTTAGS}\""
-else
-  TESTTAGS=
+  TAG_ARGS=(-tags "${TESTTAGS}")
 fi
 
 # Check tests
@@ -52,7 +51,7 @@ for MODPATH in $MODPATHS; do
   module=$(dirname "$MODPATH")
   echo "==> ${module}"
   (cd "${module}"
-    go test $TESTTAGS ./...
+    go test "${TAG_ARGS[@]}" ./...
     golangci-lint run -c ${ROOT}/.golangci.yml
     if [[ "$GV" =~ ^1.27 ]]; then
       MOD_STATUS=$(git status --porcelain go.mod go.sum)
