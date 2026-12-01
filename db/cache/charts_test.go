@@ -341,3 +341,28 @@ func TestChartReorg(t *testing.T) {
 	resetCharts()
 	testReorg(2, 2, 1, 1, 2)
 }
+
+func TestHashrateNonIncreasingTimeNoPanic(t *testing.T) {
+	n := HashrateAvgLength + 3
+	times := make(ChartUints, n)
+	work := make(ChartUints, n)
+	for i := range n {
+		times[i] = uint64(1000 + i*300)
+		work[i] = uint64(i * 10)
+	}
+	// Equal timestamp across HashrateAvgLength triggers divide-by-zero;
+	// reversed timestamp triggers uint64 underflow.
+	times[HashrateAvgLength] = times[0]
+	times[HashrateAvgLength+1] = times[1] - 10
+
+	gotT, gotY := hashrate(times, work)
+	if len(gotT) != 3 || len(gotY) != 3 {
+		t.Fatalf("unexpected lengths: len(t)=%d len(y)=%d, want 3", len(gotT), len(gotY))
+	}
+	if gotY[0] != 0 || gotY[1] != 0 {
+		t.Fatalf("expected 0 hashrate for non-increasing timestamps, got %v", gotY)
+	}
+	if gotY[2] == 0 {
+		t.Fatalf("expected positive hashrate for normal timestamp delta, got 0")
+	}
+}

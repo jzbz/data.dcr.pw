@@ -1302,8 +1302,12 @@ func hashrate(time, chainwork ChartUints) (ChartUints, ChartUints) {
 			lastTime := time[i-HashrateAvgLength]
 			thisTime := time[i]
 			t = append(t, thisTime)
-			// 1e6: exahash -> terahash/s
-			y = append(y, (work-lastWork)*1e6/(thisTime-lastTime))
+			var rate uint64
+			if thisTime > lastTime && work > lastWork {
+				// 1e6: exahash -> terahash/s
+				rate = (work - lastWork) * 1e6 / (thisTime - lastTime)
+			}
+			y = append(y, rate)
 		}
 	}
 	return t, y
