@@ -429,19 +429,30 @@ func (tracker *VoteTracker) newVoteSummary() *VoteSummary {
 		if agendaSummary.VoteCount+agendaSummary.Abstain > 0 {
 			agendaSummary.AbstainRate = float32(agendaSummary.Abstain) / float32(agendaSummary.VoteCount+agendaSummary.Abstain)
 		}
-		agendaSummary.QuorumProgress = float32(agendaSummary.VoteCount) / float32(agendaSummary.Quorum)
+		if agendaSummary.Quorum > 0 {
+			agendaSummary.QuorumProgress = float32(agendaSummary.VoteCount) / float32(agendaSummary.Quorum)
+		}
 		agendaSummary.FailThreshold = 1 - agendaSummary.PassThreshold
 
 		// Get the number of votes that locks in approval, considering missed votes.
-		missedVotes := summary.RCIMined*uint32(tracker.params.TicketsPerBlock) - agendaSummary.VoteCount - agendaSummary.Abstain
-		agendaSummary.LockCount = uint32(float32(tracker.rciVotes-missedVotes) * tracker.passThreshold)
+		expectedVotes := summary.RCIMined * uint32(tracker.params.TicketsPerBlock)
+		totalVotesCast := agendaSummary.VoteCount + agendaSummary.Abstain
+		var missedVotes uint32
+		if expectedVotes > totalVotesCast {
+			missedVotes = expectedVotes - totalVotesCast
+		}
+		var remainingVotes uint32
+		if tracker.rciVotes > missedVotes {
+			remainingVotes = tracker.rciVotes - missedVotes
+		}
+		agendaSummary.LockCount = uint32(float32(remainingVotes) * tracker.passThreshold)
 
 		agendaSummary.QuorumAchieved = agendaSummary.VoteCount > agendaSummary.Quorum
 		if agendaSummary.QuorumProgress >= 1 {
 			agendaSummary.QuorumProgress = 1
 			agendaSummary.QuorumAchieved = true
 		}
-		if agendaSummary.Aye >= agendaSummary.LockCount {
+		if agendaSummary.IsVoting && agendaSummary.LockCount > 0 && agendaSummary.Aye >= agendaSummary.LockCount {
 			agendaSummary.IsLocked = true
 		}
 		if agendaSummary.Approval >= agendaSummary.PassThreshold {
@@ -476,10 +487,14 @@ func (tracker *VoteTracker) newVoteSummary() *VoteSummary {
 		}
 	}
 	summary.VoterCount = summary.OldVoters + summary.NewVoters
-	summary.VoterProgress = float32(summary.NewVoters) / float32(summary.VoterCount)
+	if summary.VoterCount > 0 {
+		summary.VoterProgress = float32(summary.NewVoters) / float32(summary.VoterCount)
+	}
 
 	summary.SVIMined = sviMined
-	summary.SVIProgress = float32(summary.SVIMined) / float32(summary.SVIBlocks)
+	if summary.SVIBlocks > 0 {
+		summary.SVIProgress = float32(summary.SVIMined) / float32(summary.SVIBlocks)
+	}
 
 	summary.TilNextRCI = int64(summary.RCIBlocks-summary.RCIMined) * tracker.blockTime
 

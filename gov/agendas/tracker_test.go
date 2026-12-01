@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"sync"
 	"testing"
@@ -246,4 +247,50 @@ func TestVoteTrackerConcurrentRefreshRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestVoteSummaryGuardsUnderflowFailedLockAndZeroVoters(t *testing.T) {
+	params := chaincfg.MainNetParams()
+	tracker := &VoteTracker{
+		params:        params,
+		version:       6,
+		rciBlocks:     params.RuleChangeActivationInterval,
+		sviBlocks:     uint32(params.StakeVersionInterval),
+		passThreshold: float32(params.RuleChangeActivationMultiplier) / float32(params.RuleChangeActivationDivisor),
+		rciVotes:      uint32(params.TicketsPerBlock) * params.RuleChangeActivationInterval,
+		blockRing:     []int32{6},
+		voteInfo: &chainjson.GetVoteInfoResult{
+			CurrentHeight: 100,
+			StartHeight:   100, // RCIMined = 1 -> expectedVotes = 5
+			EndHeight:     200,
+			VoteVersion:   6,
+			Agendas: []chainjson.Agenda{
+				{
+					ID:     "failed-agenda",
+					Status: statusFailed,
+					Choices: []chainjson.Choice{
+						// Total votes > expectedVotes (5) triggers uint32 underflow in missedVotes.
+						{ID: choiceYes, Count: 100},
+						{ID: choiceNo, Count: 200, IsNo: true},
+						{ID: "abstain", Count: 50, IsAbstain: true},
+					},
+				},
+			},
+		},
+		stakeInfo: &chainjson.GetStakeVersionInfoResult{
+			Intervals: []chainjson.VersionInterval{{StartHeight: 100}},
+		},
+	}
+
+	summary := tracker.newVoteSummary()
+	if math.IsNaN(float64(summary.VoterProgress)) {
+		t.Fatalf("VoterProgress is NaN when VoterCount == 0")
+	}
+	ag := summary.Agendas[0]
+	if ag.IsLocked {
+		t.Fatalf("failed agenda falsely marked IsLocked=true (LockCount=%d, Aye=%d)", ag.LockCount, ag.Aye)
+	}
+	if ag.LockCount > tracker.rciVotes {
+		t.Fatalf("LockCount underflowed/overflowed: got %d > rciVotes %d", ag.LockCount, tracker.rciVotes)
+	}
 }
