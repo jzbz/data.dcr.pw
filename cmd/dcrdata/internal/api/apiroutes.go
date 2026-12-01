@@ -795,9 +795,10 @@ func (c *appContext) getTxSwapsInfo(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, http.StatusText(422), 422)
 			return
 		}
+		fetched := make(map[string]*wire.MsgTx)
 		for i, voutIndex := range voutInds {
 			if int(voutIndex) >= len(msgTx.TxOut) {
-				apiLog.Errorf("Invalid spending transactions data for %s: %v", txid)
+				apiLog.Errorf("Invalid spending transactions data for %s: vout index %d out of range", txid, voutIndex)
 				http.Error(w, http.StatusText(422), 422)
 				return
 			}
@@ -806,18 +807,25 @@ func (c *appContext) getTxSwapsInfo(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			spendingTxHash, spendingInputIndex := spendingTxHashes[i], spendingTxVinInds[i]
-			txhash, err := chainhash.NewHashFromStr(spendingTxHash)
-			if err != nil {
-				return
-			}
-			spendingTx, err := c.nodeClient.GetRawTransaction(ctx, txhash)
-			if err != nil {
-				apiLog.Errorf("Unable to get transaction %s: %v", spendingTxHash, err)
-				http.Error(w, http.StatusText(422), 422)
-				return
+			spendingMsgTx, ok := fetched[spendingTxHash]
+			if !ok {
+				txhash, err := chainhash.NewHashFromStr(spendingTxHash)
+				if err != nil {
+					apiLog.Errorf("Invalid spending transaction hash %s for %s: %v", spendingTxHash, txid, err)
+					http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+					return
+				}
+				spendingTx, err := c.nodeClient.GetRawTransaction(ctx, txhash)
+				if err != nil {
+					apiLog.Errorf("Unable to get transaction %s: %v", spendingTxHash, err)
+					http.Error(w, http.StatusText(422), 422)
+					return
+				}
+				spendingMsgTx = spendingTx.MsgTx()
+				fetched[spendingTxHash] = spendingMsgTx
 			}
 			outputSpenders[voutIndex] = &txhelpers.OutputSpenderTxOut{
-				Tx:  spendingTx.MsgTx(),
+				Tx:  spendingMsgTx,
 				Vin: spendingInputIndex,
 			}
 		}
