@@ -83,6 +83,7 @@ const (
 		SUM(CASE WHEN (tx_type=4 OR tx_type=6) THEN value ELSE 0 END) as received,
 		SUM(CASE WHEN tx_type=5 THEN -value ELSE 0 END) as sent
 		FROM treasury
+		WHERE is_mainchain
 		GROUP BY timestamp
 		ORDER BY timestamp;`
 

@@ -117,6 +117,7 @@ const (
 	SelectBlocksTicketsPrice = `SELECT sbits, time, difficulty, height, fresh_stake
 		FROM blocks
 		WHERE height > $1
+			AND is_mainchain
 		ORDER BY height;`
 
 	SelectWindowsByLimit = `SELECT (height/$1)*$1 AS window_start,
@@ -146,6 +147,7 @@ const (
 		MIN(time) AS start_time,
 		MAX(time) AS end_time
 		FROM blocks
+		WHERE is_mainchain
 		GROUP BY index_value
 		ORDER BY index_value DESC
 		LIMIT $2 OFFSET $3;`
@@ -297,7 +299,8 @@ const (
 
 	SelectSBitsRange = `SELECT sbits
 		FROM blocks
-		WHERE height BETWEEN $1 AND $2;`
+		WHERE is_mainchain
+			AND height BETWEEN $1 AND $2;`
 
 	SelectDiffByTime = `SELECT difficulty
 		FROM blocks

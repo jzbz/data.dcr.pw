@@ -478,3 +478,17 @@ func TestSelectAddressUnspentWithTxnFiltersMainchain(t *testing.T) {
 			internal.SelectAddressUnspentWithTxn)
 	}
 }
+
+func TestBlockAndTreasuryQueriesFilterMainchain(t *testing.T) {
+	queries := map[string]string{
+		"SelectBlocksTicketsPrice":       internal.SelectBlocksTicketsPrice,
+		"SelectBlocksTimeListingByLimit": internal.SelectBlocksTimeListingByLimit,
+		"SelectSBitsRange":               internal.SelectSBitsRange,
+		"MakeSelectTreasuryIOStatement":  internal.MakeSelectTreasuryIOStatement("day"),
+	}
+	for name, sqlStr := range queries {
+		if !strings.Contains(strings.ToLower(sqlStr), "is_mainchain") {
+			t.Errorf("%s missing is_mainchain predicate:\n%s", name, sqlStr)
+		}
+	}
+}
