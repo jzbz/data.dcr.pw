@@ -336,8 +336,24 @@ func (vi *VoteInfo) DeepCopy() *VoteInfo {
 		return nil
 	}
 	out := *vi
-	out.Choices = make([]*txhelpers.VoteChoice, len(vi.Choices))
-	copy(out.Choices, vi.Choices)
+	if vi.Choices != nil {
+		out.Choices = make([]*txhelpers.VoteChoice, len(vi.Choices))
+		for i, c := range vi.Choices {
+			if c != nil {
+				cc := *c
+				out.Choices[i] = &cc
+			}
+		}
+	}
+	if vi.TSpends != nil {
+		out.TSpends = make([]*TSpendVote, len(vi.TSpends))
+		for i, ts := range vi.TSpends {
+			if ts != nil {
+				tc := *ts
+				out.TSpends[i] = &tc
+			}
+		}
+	}
 	return &out
 }
 
@@ -562,6 +578,7 @@ func (mpi *MempoolInfo) DeepCopy() *MempoolInfo {
 	out.Revocations = CopyMempoolTxSlice(mpi.Revocations)
 	out.TSpends = CopyMempoolTxSlice(mpi.TSpends)
 	out.TAdds = CopyMempoolTxSlice(mpi.TAdds)
+	out.Ident = mpi.Ident
 
 	mps := mpi.MempoolShort.DeepCopy()
 	out.MempoolShort = *mps
@@ -835,9 +852,18 @@ func (mps *MempoolShort) DeepCopy() *MempoolShort {
 
 	out.VotingInfo.VoteTallys = make(map[string]*VoteTally, len(mps.VotingInfo.VoteTallys))
 	for hash, tally := range mps.VotingInfo.VoteTallys {
+		if tally == nil {
+			out.VotingInfo.VoteTallys[hash] = nil
+			continue
+		}
+		var marks []bool
+		if tally.Marks != nil {
+			marks = make([]bool, len(tally.Marks))
+			copy(marks, tally.Marks)
+		}
 		out.VotingInfo.VoteTallys[hash] = &VoteTally{
 			TicketsPerBlock: tally.TicketsPerBlock,
-			Marks:           tally.Marks,
+			Marks:           marks,
 		}
 	}
 

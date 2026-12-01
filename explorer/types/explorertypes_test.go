@@ -394,3 +394,35 @@ func TestTrimMempoolTxFeeRate(t *testing.T) {
 		}
 	}
 }
+
+func TestDeepCopyNoSliceAliasingAndPreservesIdent(t *testing.T) {
+	// 1. MempoolInfo.DeepCopy must preserve Ident and not alias VoteTally.Marks.
+	orig := &MempoolInfo{
+		Ident: 77,
+		MempoolShort: MempoolShort{
+			VotingInfo: VotingInfo{
+				VoteTallys: map[string]*VoteTally{
+					"blk1": {TicketsPerBlock: 5, Marks: []bool{true, false}},
+				},
+			},
+		},
+	}
+	cp := orig.DeepCopy()
+	if cp.Ident != 77 {
+		t.Errorf("MempoolInfo.DeepCopy dropped Ident: got %d, want 77", cp.Ident)
+	}
+	cp.VotingInfo.VoteTallys["blk1"].Marks[0] = false
+	if !orig.VotingInfo.VoteTallys["blk1"].Marks[0] {
+		t.Errorf("MempoolShort.DeepCopy aliased VoteTally.Marks slice")
+	}
+
+	// 2. VoteInfo.DeepCopy must not alias TSpends slice or elements.
+	vi := &VoteInfo{
+		TSpends: []*TSpendVote{{TSpend: "tx1", Choice: "yes"}},
+	}
+	vicp := vi.DeepCopy()
+	vicp.TSpends[0].Choice = "no"
+	if vi.TSpends[0].Choice != "yes" {
+		t.Errorf("VoteInfo.DeepCopy aliased TSpends: orig Choice became %q", vi.TSpends[0].Choice)
+	}
+}
