@@ -50,6 +50,17 @@ import (
 	"github.com/google/gops/agent"
 )
 
+func estimateExpectedHeight(nodeHeight int64, blockTime time.Time, targetTimePerBlock time.Duration, now time.Time) int64 {
+	if targetTimePerBlock <= 0 {
+		return nodeHeight
+	}
+	age := now.Sub(blockTime)
+	if age <= 0 {
+		return nodeHeight
+	}
+	return nodeHeight + int64(age/targetTimePerBlock)
+}
+
 func main() {
 	// Create a context that is cancelled when a shutdown request is received
 	// via requestShutdown.
@@ -361,12 +372,9 @@ func _main(ctx context.Context) error {
 		return fmt.Errorf("unable to fetch the block from the node: %v", err)
 	}
 
-	// bestBlockAge is the time since the dcrd best block was mined.
-	bestBlockAge := time.Since(block.Timestamp).Minutes()
-
-	// Since mining a block take approximately ChainParams.TargetTimePerBlock then the
-	// expected height of the best block from dcrd now should be this.
-	expectedHeight := int64(bestBlockAge/float64(activeChain.TargetTimePerBlock)) + nodeHeight
+	// Since mining a block takes approximately ChainParams.TargetTimePerBlock,
+	// estimate the expected height of the best block from dcrd now.
+	expectedHeight := estimateExpectedHeight(nodeHeight, block.Timestamp, activeChain.TargetTimePerBlock, time.Now())
 
 	// Estimate how far chainDB is behind the node.
 	blocksBehind := expectedHeight - lastBlockPG

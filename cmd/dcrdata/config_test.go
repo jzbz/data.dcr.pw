@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/decred/dcrd/dcrutil/v4"
 )
@@ -339,5 +340,19 @@ func TestHTTPProfPrefixRejectsEmpty(t *testing.T) {
 	os.Args = []string{"dcrdata", "--httpprof", "--httpprofprefix="}
 	if _, err := loadConfig(); err == nil {
 		t.Fatal("expected error when --httpprof is set with empty --httpprofprefix, got nil")
+	}
+}
+
+func TestEstimateExpectedHeight(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	target := 5 * time.Minute
+
+	// 10 hours behind at 5 min/block => +120 blocks.
+	if got := estimateExpectedHeight(1000, now.Add(-10*time.Hour), target, now); got != 1120 {
+		t.Errorf("estimateExpectedHeight(10h behind) = %d, want 1120", got)
+	}
+	// Block timestamp slightly ahead of local wall clock must clamp to nodeHeight.
+	if got := estimateExpectedHeight(1000, now.Add(15*time.Minute), target, now); got != 1000 {
+		t.Errorf("estimateExpectedHeight(15m ahead) = %d, want 1000", got)
 	}
 }
