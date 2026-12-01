@@ -11,6 +11,7 @@ import (
 	chainjson "github.com/decred/dcrd/rpc/jsonrpc/types/v4"
 	"github.com/decred/dcrd/wire"
 
+	"github.com/decred/dcrdata/v8/stakedb"
 	"github.com/decred/dcrdata/v8/txhelpers"
 )
 
@@ -65,5 +66,58 @@ func TestReorgHandlerCollectErrorDoesNotPanicNilWG(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error from ReorgHandler on collect failure, got nil")
+	}
+}
+
+func TestCollectorNilChainInfoAndNonFatalConnCount(t *testing.T) {
+	params := chaincfg.MainNetParams()
+	sdb, _, err := stakedb.NewStakeDatabase(nil, params, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStakeDatabase error: %v", err)
+	}
+	defer sdb.Close()
+
+	blk := params.GenesisBlock
+	blkHash := params.GenesisHash
+	hdr := &chainjson.GetBlockHeaderVerboseResult{
+		Hash:   blkHash.String(),
+		Height: 0,
+	}
+
+	// 1. CollectHash when GetBlockChainInfo fails must not panic on nil chainInfo
+	// and must not leak the non-fatal warning error as a return error.
+	stub1 := &stubNodeClient{
+		block:        blk,
+		header:       hdr,
+		blockSubsidy: &chainjson.GetBlockSubsidyResult{PoW: 1, PoS: 1, Developer: 1, Total: 3},
+		chainInfo:    nil,
+		chainInfoErr: errors.New("temporary chaininfo failure"),
+	}
+	col1 := NewCollector(stub1, params, sdb)
+	bd, _, err := col1.CollectHash(&blkHash)
+	if err != nil {
+		t.Fatalf("CollectHash returned non-fatal GetBlockChainInfo error: %v", err)
+	}
+	if bd == nil || bd.BlockchainInfo != nil {
+		t.Fatalf("expected non-nil BlockData with nil BlockchainInfo, got %+v", bd)
+	}
+
+	// 2. Collect when GetConnectionCount fails must log warning and return nil error.
+	stub2 := &stubNodeClient{
+		block:        blk,
+		header:       hdr,
+		blockSubsidy: &chainjson.GetBlockSubsidyResult{PoW: 1, PoS: 1, Developer: 1, Total: 3},
+		chainInfo:    &chainjson.GetBlockChainInfoResult{BestBlockHash: blkHash.String()},
+		stakeDiff:    &chainjson.GetStakeDifficultyResult{CurrentStakeDifficulty: 10},
+		estStakeDiff: &chainjson.EstimateStakeDiffResult{},
+		connCountErr: errors.New("temporary getconnectioncount failure"),
+	}
+	col2 := NewCollector(stub2, params, sdb)
+	bd2, _, err := col2.Collect()
+	if err != nil {
+		t.Fatalf("Collect returned non-fatal GetConnectionCount error: %v", err)
+	}
+	if bd2 == nil {
+		t.Fatal("expected non-nil BlockData from Collect")
 	}
 }

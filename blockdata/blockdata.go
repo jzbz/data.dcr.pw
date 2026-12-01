@@ -275,7 +275,7 @@ func (t *Collector) CollectHash(hash *chainhash.Hash) (*BlockData, *wire.MsgBloc
 		log.Warn("Unable to get blockchain info: ", err)
 	}
 	// GetBlockChainInfo is only valid for for chain tip.
-	if chainInfo.BestBlockHash != hash.String() {
+	if chainInfo != nil && chainInfo.BestBlockHash != hash.String() {
 		chainInfo = nil
 	}
 
@@ -295,7 +295,7 @@ func (t *Collector) CollectHash(hash *chainhash.Hash) (*BlockData, *wire.MsgBloc
 		IdxBlockInWindow: int(height%winSize) + 1,
 	}
 
-	return blockdata, msgBlock, err
+	return blockdata, msgBlock, nil
 }
 
 // Collect collects chain data at the current best block.
@@ -370,5 +370,5 @@ func (t *Collector) Collect() (*BlockData, *wire.MsgBlock, error) {
 		IdxBlockInWindow: int(height%winSize) + 1,
 	}
 
-	return blockdata, msgBlock, err
+	return blockdata, msgBlock, nil
 }
