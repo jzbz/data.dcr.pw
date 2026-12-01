@@ -123,3 +123,42 @@ func TestBlockPriorityQueueRemoveBlock(t *testing.T) {
 	}
 	checkMinMax(math.MaxUint32, -1)
 }
+
+func TestAPICachePointerSyncAndRemove(t *testing.T) {
+	apic := NewAPICache(4)
+	defer apic.Close()
+	apic.Enable()
+
+	hashStr := "0000000000000000000000000000000000000000000000000000000000000001"
+	if err := apic.StoreBlockSummary(&BlockDataBasic{Height: 10, Hash: hashStr}); err != nil {
+		t.Fatalf("StoreBlockSummary: %v", err)
+	}
+	if apic.UtilizationBlocks() != 1 || apic.expireQueue.Len() != 1 {
+		t.Fatalf("expected 1 block in cache and queue, got cache=%d queue=%d",
+			apic.UtilizationBlocks(), apic.expireQueue.Len())
+	}
+
+	// Concurrent reads of stats and lookups must be race-free.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			_ = apic.UtilizationBlocks()
+			_ = apic.Hits()
+			_ = apic.Misses()
+		}
+	}()
+	for range 100 {
+		_ = apic.GetCachedBlockByHashStr(hashStr)
+	}
+	<-done
+
+	// Removing by height must remove from BOTH blockCache and expireQueue.
+	apic.RemoveCachedBlockByHeight(10)
+	if apic.UtilizationBlocks() != 0 {
+		t.Fatalf("expected 0 blocks in blockCache after remove, got %d", apic.UtilizationBlocks())
+	}
+	if apic.expireQueue.Len() != 0 {
+		t.Fatalf("expireQueue desynchronized from blockCache: Len = %d, want 0", apic.expireQueue.Len())
+	}
+}

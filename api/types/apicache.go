@@ -40,12 +40,22 @@ type blockCache map[chainhash.Hash]*CachedBlock
 // WatchPriorityQueue is a hack since the priority of a CachedBlock is modified
 // (if access or access time is in the LessFn) without triggering a reheap.
 func WatchPriorityQueue(bpq *BlockPriorityQueue) {
+	watchPriorityQueue(bpq, nil)
+}
+
+func watchPriorityQueue(bpq *BlockPriorityQueue, stopCh <-chan struct{}) {
 	ticker := time.NewTicker(250 * time.Millisecond)
-	for range ticker.C {
-		if bpq.doesNeedReheap() {
-			start := time.Now()
-			bpq.Reheap()
-			fmt.Printf("Triggered REHEAP completed in %v\n", time.Since(start))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			if bpq.doesNeedReheap() {
+				start := time.Now()
+				bpq.Reheap()
+				fmt.Printf("Triggered REHEAP completed in %v\n", time.Since(start))
+			}
 		}
 	}
 }
@@ -61,6 +71,8 @@ type APICache struct {
 	expireQueue     *BlockPriorityQueue
 	hits            uint64
 	misses          uint64
+	stopCh          chan struct{}
+	stopOnce        sync.Once
 }
 
 // NewAPICache creates an APICache with the specified capacity.
@@ -70,11 +82,22 @@ func NewAPICache(capacity uint32) *APICache {
 		blockCache:      make(blockCache),
 		MainchainBlocks: make(map[int64]chainhash.Hash, capacity),
 		expireQueue:     NewBlockPriorityQueue(capacity),
+		stopCh:          make(chan struct{}),
 	}
 
-	go WatchPriorityQueue(apic.expireQueue)
+	go watchPriorityQueue(apic.expireQueue, apic.stopCh)
 
 	return apic
+}
+
+// Close stops the background priority queue watcher goroutine.
+func (apic *APICache) Close() {
+	if apic == nil || apic.stopCh == nil {
+		return
+	}
+	apic.stopOnce.Do(func() {
+		close(apic.stopCh)
+	})
 }
 
 // SetLessFn sets the comparator used by the priority queue. For information on
@@ -98,7 +121,11 @@ var _ BlockSummarySaver = (*APICache)(nil)
 func (apic *APICache) Capacity() uint32 { return apic.capacity }
 
 // UtilizationBlocks returns the number of blocks stored in the cache
-func (apic *APICache) UtilizationBlocks() int64 { return int64(len(apic.blockCache)) }
+func (apic *APICache) UtilizationBlocks() int64 {
+	apic.mtx.RLock()
+	defer apic.mtx.RUnlock()
+	return int64(len(apic.blockCache))
+}
 
 // Utilization returns the percent utilization of the cache
 func (apic *APICache) Utilization() float64 {
@@ -108,10 +135,18 @@ func (apic *APICache) Utilization() float64 {
 }
 
 // Hits returns the hit count of the APICache
-func (apic *APICache) Hits() uint64 { return apic.hits }
+func (apic *APICache) Hits() uint64 {
+	apic.mtx.RLock()
+	defer apic.mtx.RUnlock()
+	return apic.hits
+}
 
 // Misses returns the miss count of the APICache
-func (apic *APICache) Misses() uint64 { return apic.misses }
+func (apic *APICache) Misses() uint64 {
+	apic.mtx.RLock()
+	defer apic.mtx.RUnlock()
+	return apic.misses
+}
 
 // StoreBlockSummary caches the input BlockDataBasic, if the priority queue
 // indicates that the block should be added.
@@ -143,19 +178,16 @@ func (apic *APICache) StoreBlockSummary(blockSummary *BlockDataBasic) error {
 		return nil
 	}
 
-	// insert into the cache and queue
-	cachedBlock := newCachedBlock(blockSummary, nil)
-	cachedBlock.Access()
-
 	// Insert into queue and delete any cached block that was removed.
-	wasAdded, removedBlock, removedHeight := apic.expireQueue.Insert(blockSummary, nil)
+	cachedBlock, removedBlock, removedHeight := apic.expireQueue.insertBlock(blockSummary, nil)
 	if removedBlock != nil {
 		delete(apic.blockCache, *removedBlock)
 		delete(apic.MainchainBlocks, removedHeight)
 	}
 
-	// Add new block to to the block cache, if it went into the queue.
-	if wasAdded {
+	// Add new block to the block cache using the exact *CachedBlock tracked by
+	// expireQueue so heap indices and access stats stay synchronized.
+	if cachedBlock != nil {
 		apic.blockCache[*hash] = cachedBlock
 		apic.MainchainBlocks[int64(height)] = *hash
 	}
@@ -201,19 +233,16 @@ func (apic *APICache) StoreStakeInfo(stakeInfo *StakeInfoExtended) error {
 		return nil
 	}
 
-	// Insert into the cache and expire queue.
-	cachedBlock := newCachedBlock(nil, stakeInfo)
-	cachedBlock.Access()
-
 	// Insert into queue and delete any cached block that was removed.
-	wasAdded, removedBlock, removedHeight := apic.expireQueue.Insert(nil, stakeInfo)
+	cachedBlock, removedBlock, removedHeight := apic.expireQueue.insertBlock(nil, stakeInfo)
 	if removedBlock != nil {
 		delete(apic.blockCache, *removedBlock)
 		delete(apic.MainchainBlocks, removedHeight)
 	}
 
-	// Add new block to to the block cache, if it went into the queue.
-	if wasAdded {
+	// Add new block to the block cache using the exact *CachedBlock tracked by
+	// expireQueue so heap indices and access stats stay synchronized.
+	if cachedBlock != nil {
 		apic.blockCache[*hash] = cachedBlock
 		apic.MainchainBlocks[int64(height)] = *hash
 	}
@@ -394,9 +423,7 @@ func (apic *APICache) GetCachedBlockByHash(hash chainhash.Hash) *CachedBlock {
 func (apic *APICache) getCachedBlockByHash(hash chainhash.Hash) *CachedBlock {
 	cachedBlock, ok := apic.blockCache[hash]
 	if ok {
-		cachedBlock.Access()
-		apic.expireQueue.setNeedsReheap(true)
-		apic.expireQueue.setAccessTime(time.Now())
+		apic.expireQueue.accessBlock(cachedBlock)
 		apic.hits++
 		return cachedBlock
 	}
@@ -572,15 +599,26 @@ func MakeLessByAccessTimeThenCount(millisecondsBinned int64) func(bi, bj *Cached
 	}
 }
 
-// Push a *cachedBlockData. Use heap.Push, not this directly.
+// Push a *cachedBlockData or *CachedBlock. Use heap.Push, not this directly.
 func (pq *BlockPriorityQueue) Push(blockData interface{}) {
-	data, ok := blockData.(*cachedBlockData)
-	if !ok || data == nil {
-		fmt.Printf("Failed to push a cachedBlockData: %v", data)
+	var b *CachedBlock
+	switch data := blockData.(type) {
+	case *CachedBlock:
+		if data == nil {
+			return
+		}
+		b = data
+	case *cachedBlockData:
+		if data == nil {
+			fmt.Printf("Failed to push a cachedBlockData: %v", data)
+			return
+		}
+		b = newCachedBlock(data.blockSummary, data.stakeInfo)
+	default:
+		fmt.Printf("Failed to push a cachedBlockData: %v", blockData)
 		return
 	}
 
-	b := newCachedBlock(data.blockSummary, data.stakeInfo)
 	b.Access()
 	b.heapIdx = len(pq.bh)
 
@@ -643,21 +681,29 @@ func (pq *BlockPriorityQueue) Reheap() {
 // else (not at capacity)
 //   - heap.Push, which is pq.Push (append at bottom) then heapup
 func (pq *BlockPriorityQueue) Insert(summary *BlockDataBasic, stakeInfo *StakeInfoExtended) (bool, *chainhash.Hash, int64) {
+	inserted, removedHash, removedHeight := pq.insertBlock(summary, stakeInfo)
+	return inserted != nil, removedHash, removedHeight
+}
+
+func (pq *BlockPriorityQueue) insertBlock(summary *BlockDataBasic, stakeInfo *StakeInfoExtended) (*CachedBlock, *chainhash.Hash, int64) {
 	pq.mtx.Lock()
 	defer pq.mtx.Unlock()
 
 	if pq.capacity == 0 {
-		return false, nil, -1
+		return nil, nil, -1
 	}
 
 	if summary == nil && stakeInfo == nil {
-		return false, nil, -1
+		return nil, nil, -1
 	}
 
 	// At capacity
 	if int(pq.capacity) <= pq.Len() {
 		// Create a CachedBlock just to use the priority queue's lessFn.
 		cachedBlock := newCachedBlock(summary, stakeInfo)
+		if cachedBlock == nil {
+			return nil, nil, -1
+		}
 		cachedBlock.Access()
 		cachedBlock.heapIdx = 0 // if block used, will replace top
 
@@ -665,33 +711,38 @@ func (pq *BlockPriorityQueue) Insert(summary *BlockDataBasic, stakeInfo *StakeIn
 		// queue and fix up the heap. Usually you don't replace if equal, but
 		// new one is necessarily more recently accessed, so we replace.
 		if pq.lessFn(pq.bh[0], cachedBlock) {
-			removedBlockHashStr := pq.bh[0].hash
+			top := pq.bh[0]
+			removedBlockHashStr := top.hash
 			removedBlockHash, _ := chainhash.NewHashFromStr(removedBlockHashStr)
-			removedBlockHeight := pq.bh[0].height
-			pq.UpdateBlock(pq.bh[0], summary, stakeInfo)
+			removedBlockHeight := top.height
+			pq.UpdateBlock(top, summary, stakeInfo)
 			if removedBlockHash != nil {
 				pq.lastAccess = time.Now()
 			}
-			return true, removedBlockHash, int64(removedBlockHeight)
+			return top, removedBlockHash, int64(removedBlockHeight)
 		}
 		// otherwise this block is too low priority to add to queue
-		return false, nil, -1
+		return nil, nil, -1
 	}
 
 	// With room to grow, append at bottom and bubble up.
-	data := &cachedBlockData{
-		blockSummary: summary,
-		stakeInfo:    stakeInfo,
-	}
-	height, _, mismatch := checkBlockHeightHash(data)
-	if mismatch {
-		return false, nil, -1
+	cachedBlock := newCachedBlock(summary, stakeInfo)
+	if cachedBlock == nil {
+		return nil, nil, -1
 	}
 
-	heap.Push(pq, data)
-	pq.RescanMinMaxForAdd(height) // no rescan, just set min/max
+	heap.Push(pq, cachedBlock)
+	pq.RescanMinMaxForAdd(cachedBlock.height) // no rescan, just set min/max
 	pq.lastAccess = time.Now()
-	return true, nil, -1
+	return cachedBlock, nil, -1
+}
+
+func (pq *BlockPriorityQueue) accessBlock(b *CachedBlock) {
+	pq.mtx.Lock()
+	defer pq.mtx.Unlock()
+	b.Access()
+	pq.needsReheap = true
+	pq.lastAccess = time.Now()
 }
 
 func checkBlockHeightHash(b *cachedBlockData) (height uint32, hash string, mismatch bool) {
@@ -746,23 +797,11 @@ func (pq *BlockPriorityQueue) UpdateBlock(b *CachedBlock, summary *BlockDataBasi
 	}
 }
 
-func (pq *BlockPriorityQueue) setAccessTime(t time.Time) {
-	pq.mtx.Lock()
-	defer pq.mtx.Unlock()
-	pq.lastAccess = t
-}
-
 func (pq *BlockPriorityQueue) doesNeedReheap() bool {
 	pq.mtx.RLock()
 	defer pq.mtx.RUnlock()
 	return pq.needsReheap &&
 		time.Since(pq.lastAccess) > 7*time.Second
-}
-
-func (pq *BlockPriorityQueue) setNeedsReheap(needReheap bool) {
-	pq.mtx.Lock()
-	defer pq.mtx.Unlock()
-	pq.needsReheap = needReheap
 }
 
 // min/max blockheight may be updated as follows, Given:
