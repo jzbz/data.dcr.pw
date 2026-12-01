@@ -317,3 +317,18 @@ func TestDefaultRateLimits(t *testing.T) {
 		t.Errorf("insight-limit-rps = %v, want %v", cfg.InsightReqRateLimit, defaultInsightReqRateLimit)
 	}
 }
+
+func TestRateCertificateEnvTag(t *testing.T) {
+	t.Setenv("DCRDATA_RATE_MASTER", "rates.example.org:7778")
+	t.Setenv("DCRDATA_RATE_CERT", "/tmp/rates.cert")
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("Failed to load dcrdata config: %v", err)
+	}
+	if cfg.RateMaster != "rates.example.org:7778" {
+		t.Errorf("RateMaster = %q, want %q", cfg.RateMaster, "rates.example.org:7778")
+	}
+	if cfg.RateCertificate != "/tmp/rates.cert" {
+		t.Errorf("RateCertificate = %q, want %q", cfg.RateCertificate, "/tmp/rates.cert")
+	}
+}
