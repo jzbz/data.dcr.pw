@@ -84,24 +84,57 @@ func TestRawTxMemo(t *testing.T) {
 }
 
 type stubConnector struct {
-	queryFn func(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error)
+	queryFn   func(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error)
+	prepareFn func(query string) (driver.Stmt, error)
+	beginFn   func() (driver.Tx, error)
 }
 
 func (c *stubConnector) Connect(context.Context) (driver.Conn, error) {
-	return &stubConn{queryFn: c.queryFn}, nil
+	return &stubConn{queryFn: c.queryFn, prepareFn: c.prepareFn, beginFn: c.beginFn}, nil
 }
 func (c *stubConnector) Driver() driver.Driver { return nil }
 
 type stubConn struct {
-	queryFn func(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error)
+	queryFn   func(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error)
+	prepareFn func(query string) (driver.Stmt, error)
+	beginFn   func() (driver.Tx, error)
 }
 
-func (c *stubConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unimplemented") }
-func (c *stubConn) Close() error                        { return nil }
-func (c *stubConn) Begin() (driver.Tx, error)           { return nil, errors.New("unimplemented") }
+func (c *stubConn) Prepare(query string) (driver.Stmt, error) {
+	if c.prepareFn != nil {
+		return c.prepareFn(query)
+	}
+	return nil, errors.New("unimplemented")
+}
+func (c *stubConn) Close() error { return nil }
+func (c *stubConn) Begin() (driver.Tx, error) {
+	if c.beginFn != nil {
+		return c.beginFn()
+	}
+	return nil, errors.New("unimplemented")
+}
 func (c *stubConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	return c.queryFn(ctx, query, args)
 }
+
+type stubStmt struct{}
+
+func (s *stubStmt) Close() error  { return nil }
+func (s *stubStmt) NumInput() int { return -1 }
+func (s *stubStmt) Exec([]driver.Value) (driver.Result, error) {
+	return nil, errors.New("unimplemented")
+}
+func (s *stubStmt) Query([]driver.Value) (driver.Rows, error) {
+	return nil, errors.New("unimplemented")
+}
+
+type stubTx struct {
+	committed  bool
+	rolledBack bool
+}
+
+func (t *stubTx) Commit() error   { t.committed = true; return nil }
+func (t *stubTx) Rollback() error { t.rolledBack = true; return nil }
 
 type stubRows struct {
 	cols []string
@@ -195,5 +228,32 @@ func TestAddressBalanceSkipsStaleCacheStoreOnTipChange(t *testing.T) {
 	}
 	if bal.TotalUnspent != 9000 {
 		t.Fatalf("expected returned balance 9000, got %+v", bal)
+	}
+}
+
+func TestStoreTxnsRollsBackOnInsertTxnsError(t *testing.T) {
+	tx := &stubTx{}
+	prepares := 0
+	db := sql.OpenDB(&stubConnector{
+		beginFn: func() (driver.Tx, error) {
+			return tx, nil
+		},
+		prepareFn: func(_ string) (driver.Stmt, error) {
+			prepares++
+			if prepares <= 2 {
+				return &stubStmt{}, nil
+			}
+			return nil, errors.New("simulated insertTxnsDbTxn prepare failure")
+		},
+	})
+	defer db.Close()
+
+	pgb := &ChainDB{db: db}
+	_, _, _, _, _, err := pgb.storeTxns(nil, nil, nil, false)
+	if err == nil {
+		t.Fatal("expected error from storeTxns when insertTxnsDbTxn fails")
+	}
+	if !tx.rolledBack {
+		t.Fatal("expected dbTx.Rollback() to be called when insertTxnsDbTxn fails, but transaction was leaked open")
 	}
 }

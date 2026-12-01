@@ -3948,6 +3948,7 @@ func (pgb *ChainDB) storeTxns(txns []*dbtypes.Tx, vouts [][]*dbtypes.Vout, vins 
 	// Get the tx PK IDs for storage in the blocks, tickets, and votes table.
 	txDbIDs, err = insertTxnsDbTxn(dbTx, txns, pgb.dupChecks, updateExistingRecords)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		_ = dbTx.Rollback()
 		err = fmt.Errorf("failure in InsertTxnsDbTxn: %w", err)
 		return
 	}
@@ -4072,16 +4073,6 @@ txns:
 	go processAddressRows()
 	go updateUTXOCache()
 
-	// For a side chain block, set Validators to an empty slice so that there
-	// will be no misses even if there are less than 5 votes. Any Validators
-	// that do not match a spent ticket hash in insertVotes are considered
-	// misses. By listing no required validators, there are no misses. For side
-	// chain blocks, this is acceptable and necessary because the misses table
-	// does not record the block hash or main/side chain status.
-	if !isMainchain {
-		msgBlock.Validators = []dbtypes.ChainHash{}
-	}
-
 	// If processing stake transactions, insert tickets, votes, and misses. Also
 	// update pool status and spending information in tickets table pertaining
 	// to the new votes, revokes, misses, and expires.
@@ -4105,11 +4096,24 @@ txns:
 		// called). Return the ticket hash of all misses, which may include
 		// revokes at this point. Unrevoked misses are identified when updating
 		// ticket spend info below.
+		//
+		// For a side chain block, use a shallow copy with an empty Validators
+		// slice (without mutating the shared msgBlock accessed concurrently by
+		// regular and stake goroutines) so that there will be no misses even if
+		// there are less than 5 votes. Any Validators that do not match a spent
+		// ticket hash in insertVotes are considered misses. By listing no
+		// required validators, there are no misses. For side chain blocks, this
+		// is acceptable and necessary because the misses table does not record
+		// the block hash or main/side chain status.
+		voteBlock := *msgBlock
+		if !isMainchain {
+			voteBlock.Validators = []dbtypes.ChainHash{}
+		}
 
 		// voteDbIDs, voteTxns, spentTicketHashes, ticketDbIDs, missDbIDs, err := ...
 		var missesHashIDs map[dbtypes.ChainHash]uint64
 		_, _, _, _, missesHashIDs, err = insertVotes(pgb.db, dbTransactions, txDbIDs,
-			pgb.unspentTicketCache, msgBlock, pgb.dupChecks, updateExistingRecords,
+			pgb.unspentTicketCache, &voteBlock, pgb.dupChecks, updateExistingRecords,
 			pgb.chainParams, pgb.ChainInfo())
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			log.Error("insertVotes:", err)
