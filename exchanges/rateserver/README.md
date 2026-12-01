@@ -9,12 +9,12 @@ load balancer, though certainly not restricted to that application.
 For a module-enabled version of Go, getting started should be as simple as
 
 ```
-cd path/to/dcrdata/dcrrates/rateserver
+cd path/to/dcrdata/exchanges/rateserver
 go build
 ./rateserver
 ```
 
-See [DCRData's notes on Go](https://github.com/decred/dcrdata#building-dcrdata-with-go-111)
+See [DCRData's notes on Go](https://github.com/decred/dcrdata#building-dcrdata-with-go)
 for additional configuration details.
 
 ### TLS
@@ -37,7 +37,7 @@ configuration.
 ### Options
 ```
 -c, --config=            Path to a custom configuration file.
-    --appdir=            Path to application home directory. (~/.dcrrates)
+    --appdir=            Path to application home directory. (~/.rateserver)
 -l, --listen=            gRPC listen address. (default: :7778)
     --logpath=           Directory to log output. ([appdir]/logs/)
     --loglevel=          Logging level {trace, debug, info, warn, error, critical}

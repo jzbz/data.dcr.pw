@@ -60,7 +60,7 @@ Only submit a PR once the intended edits are either done or nearing completion. 
 - Go - the [latest release](https://golang.org/doc/install) or the one immediately prior (e.g. 1.27 or 1.26).
 - git client with command line support. [download](https://git-scm.com/downloads)
 - [GitHub](https://github.com/) account
-- Visual Studio Code with Go extension plus `gometalinter`
+- Visual Studio Code with Go extension plus `golangci-lint`
 - Coffee, preferably black.
 
 ### Git Workflow
@@ -212,7 +212,7 @@ As soon as you push, your changes will be ready for review. There is typically n
 
 ## Go Development Tips
 
-Use code linters. `gometalinter` is suggested to run the whole lot.
+Use code linters. `golangci-lint` (via `./lint.sh`) is suggested to run the whole lot.
 
 Always `go fmt` your code before committing.
 
@@ -227,7 +227,7 @@ If you update a gRPC protocol buffer file (.proto file extension), make sure to
 recompile the go type definitions.
 
 You can use the script at
-`dcdrrates/runprotoc.sh` to recompile `dcrrates.pb.go`.
+`exchanges/ratesproto/runprotoc.sh` to recompile `dcrrates.pb.go`.
 
 ### Further reading
 

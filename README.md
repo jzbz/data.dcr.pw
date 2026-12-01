@@ -20,7 +20,6 @@ native ES modules — no bundler, no Node.js — served directly from disk.
   - [Docker Support](#docker-support)
   - [Building](#building)
     - [Preparation](#preparation)
-    - [Package the Static Web Assets](#package-the-static-web-assets)
     - [Building dcrdata with Go](#building-dcrdata-with-go)
     - [Setting build version flags](#setting-build-version-flags)
     - [Runtime Resources](#runtime-resources)
@@ -31,11 +30,8 @@ native ES modules — no bundler, no Node.js — served directly from disk.
   - [Getting Started](#getting-started)
     - [Configuring PostgreSQL (**IMPORTANT!** Seriously, read this.)](#configuring-postgresql-important-seriously-read-this)
     - [Creating the dcrdata Configuration File](#creating-the-dcrdata-configuration-file)
-    - [Using Environment Variables for Configuration](#using-environment-variables-for-configuration)
     - [Indexing the Blockchain](#indexing-the-blockchain)
     - [Starting dcrdata](#starting-dcrdata)
-    - [Hiding the PostgreSQL Settings Table](#hiding-the-postgresql-settings-table)
-    - [Running the Web Interface During Synchronization](#running-the-web-interface-during-synchronization)
   - [System Hardware Requirements](#system-hardware-requirements)
     - [dcrdata only (PostgreSQL on other host)](#dcrdata-only-postgresql-on-other-host)
     - [dcrdata and PostgreSQL on same host](#dcrdata-and-postgresql-on-same-host)
@@ -46,11 +42,8 @@ native ES modules — no bundler, no Node.js — served directly from disk.
     - [dcrdata API](#dcrdata-api)
       - [Endpoint List](#endpoint-list)
   - [Important Note About Mempool](#important-note-about-mempool)
-  - [Command Line Utilities](#command-line-utilities)
-    - [rebuilddb2](#rebuilddb2)
-    - [scanblocks](#scanblocks)
   - [Front End Development](#front-end-development)
-    - [CSS Guidelines](#css-guidelines)
+    - [CSS](#css)
     - [HTML](#html)
     - [Javascript](#javascript)
     - [Web Performance](#web-performance)
@@ -78,13 +71,14 @@ Always run the Current release or on the Current stable branch. Do not use `mast
 |                           storage hub, and chain monitor.
 ├── cmd
 │   └── dcrdata           MODULE for the dcrdata explorer executable.
-│       ├── api           dcrdata's own HTTP API
-│       │   └── insight   The Insight API
-│       ├── explorer      Powers the block explorer pages.
-│       ├── middleware    HTTP router middleware used by the explorer
-│       ├── notification  Manages dcrd notifications synchronous data collection.
-│       ├── public        Public resources for block explorer (css, js, etc.)
-│       └── views         HTML templates for block explorer
+│       ├── internal
+│       │   ├── api       dcrdata's own HTTP API
+│       │   │   └── insight   The Insight API
+│       │   ├── explorer  Powers the block explorer pages.
+│       │   ├── middleware HTTP router middleware used by the explorer
+│       │   └── notification Manages dcrd notifications synchronous data collection.
+│       ├── public        Public resources for block explorer (css, js, etc.)
+│       └── views_v2      HTML templates for block explorer
 ├── db
 │   ├── cache             Package cache provides a caching layer that is used by dcrpg.
 │   ├── dbtypes           Package dbtypes with common data types.
@@ -471,7 +465,7 @@ the `/api` path prefix.
 | Hash                  | `/block/X/hash`       | `string`                              |
 | Raw Block (hex)       | `/block/X/raw`        | `string`                              |
 | Size                  | `/block/X/size`       | `int32`                               |
-| Subsidy               | `/block/best/subsidy` | `types.BlockSubsidies`                |
+| Subsidy               | `/block/X/subsidy`    | `types.BlockSubsidies`                |
 | Transactions          | `/block/X/tx`         | `types.BlockTransactions`             |
 | Transactions Count    | `/block/X/tx/count`   | `types.BlockTransactionCounts`        |
 | Verbose block result  | `/block/X/verbose`    | `dcrjson.GetBlockVerboseResult`       |
@@ -485,7 +479,7 @@ the `/api` path prefix.
 | Height               | `/block/hash/H/height`     | `int`                                 |
 | Raw Block (hex)      | `/block/hash/H/raw`        | `string`                              |
 | Size                 | `/block/hash/H/size`       | `int32`                               |
-| Subsidy              | `/block/best/subsidy`      | `types.BlockSubsidies`                |
+| Subsidy              | `/block/hash/H/subsidy`    | `types.BlockSubsidies`                |
 | Transactions         | `/block/hash/H/tx`         | `types.BlockTransactions`             |
 | Transactions count   | `/block/hash/H/tx/count`   | `types.BlockTransactionCounts`        |
 | Verbose block result | `/block/hash/H/verbose`    | `dcrjson.GetBlockVerboseResult`       |
