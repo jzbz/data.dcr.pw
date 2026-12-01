@@ -355,22 +355,17 @@ func loadAllPoolDiffsV0(db *badger.DB) ([]PoolDiff, []uint64, error) {
 			item := it.Item()
 			height := binary.BigEndian.Uint64(item.Key())
 
-			// Don't waste time with a copy since we are going to read the data in
-			// this transaction.
-			var hashReader bytes.Reader
+			var poolDiff PoolDiff
 			errTx := item.Value(func(v []byte) error {
-				hashReader.Reset(v)
+				if err := gob.NewDecoder(bytes.NewReader(v)).Decode(&poolDiff); err != nil {
+					log.Errorf("failed to decode PoolDiff[%d]: %v", height, err)
+					return err
+				}
 				return nil
 			})
 			if errTx != nil {
 				return fmt.Errorf("key [%x / %d]. Error while fetching value [%v]",
 					item.Key(), height, errTx)
-			}
-
-			var poolDiff PoolDiff
-			if errTx = gob.NewDecoder(&hashReader).Decode(&poolDiff); errTx != nil {
-				log.Errorf("failed to decode PoolDiff[%d]: %v", height, errTx)
-				return errTx
 			}
 
 			poolDiffs = append(poolDiffs, poolDiff)
@@ -416,88 +411,87 @@ func loadAllPoolDiffsV1(db *badger.DB) ([]PoolDiff, []uint64, error) {
 			key := item.Key()
 			height := binary.BigEndian.Uint64(key)
 
-			var hashReader bytes.Reader
+			var poolDiff PoolDiff
 			errTx := item.Value(func(v []byte) error {
-				hashReader.Reset(v)
+				hashReader := bytes.NewReader(v)
+
+				// The value is an 8-byte In count, the In hashes, an 8-byte Out
+				// count, and the Out hashes. Bound both counts by the value size
+				// before using them as an offset or an allocation size.
+				valLen := uint64(hashReader.Len())
+				if valLen < 16 || (valLen-16)%chainhash.HashSize != 0 {
+					return fmt.Errorf("pool diff at height %d has invalid length %d", height, valLen)
+				}
+				numHashes := (valLen - 16) / chainhash.HashSize
+
+				// Number of hashes in.
+				var inLenBytes [8]byte
+				n, err := hashReader.Read(inLenBytes[:])
+				if err != nil {
+					return fmt.Errorf("failed to read In length: %w", err)
+				}
+				if n != 8 {
+					return fmt.Errorf("failed to read 8-bytes of In length, got %d", n)
+				}
+				inLen := binary.BigEndian.Uint64(inLenBytes[:])
+				if inLen > numHashes {
+					return fmt.Errorf("pool diff at height %d has In length %d, but only %d hashes fit",
+						height, inLen, numHashes)
+				}
+
+				// Number of hashes out, skipping over the input hashes themselves.
+				var outLenBytes [8]byte
+				n, err = hashReader.ReadAt(outLenBytes[:], 8+int64(inLen)*chainhash.HashSize)
+				if err != nil {
+					return fmt.Errorf("failed to read Out length: %w", err)
+				}
+				if n != 8 {
+					return fmt.Errorf("failed to read 8-bytes of Out length, got %d", n)
+				}
+				outLen := binary.BigEndian.Uint64(outLenBytes[:])
+				if outLen != numHashes-inLen {
+					return fmt.Errorf("pool diff at height %d has Out length %d, expected %d",
+						height, outLen, numHashes-inLen)
+				}
+
+				poolDiff = PoolDiff{
+					In:  make([]chainhash.Hash, inLen),
+					Out: make([]chainhash.Hash, outLen),
+				}
+
+				for i := range poolDiff.In {
+					n, err = hashReader.Read(poolDiff.In[i][:])
+					if err != nil {
+						return fmt.Errorf("failed to read In[%d] Hash: %w", i, err)
+					}
+					if n != chainhash.HashSize {
+						return fmt.Errorf("failed to read %d bytes of In Hash, got %d", chainhash.HashSize, n)
+					}
+				}
+
+				_, err = hashReader.Seek(8, io.SeekCurrent) // skip over outLenBytes
+				if err != nil {
+					return err
+				}
+				for i := range poolDiff.Out {
+					n, err = hashReader.Read(poolDiff.Out[i][:])
+					if err != nil {
+						return fmt.Errorf("failed to read Out[%d] Hash: %w", i, err)
+					}
+					if n != chainhash.HashSize {
+						return fmt.Errorf("failed to read %d bytes of Out Hash, got %d", chainhash.HashSize, n)
+					}
+				}
+
+				remaining := hashReader.Len()
+				if remaining != 0 {
+					return fmt.Errorf("not at the end of the value; %d left", remaining)
+				}
 				return nil
 			})
 			if errTx != nil {
 				return fmt.Errorf("key [%x / %d]. Error while fetching value [%v]",
 					key, height, errTx)
-			}
-
-			// The value is an 8-byte In count, the In hashes, an 8-byte Out
-			// count, and the Out hashes. Bound both counts by the value size
-			// before using them as an offset or an allocation size.
-			valLen := uint64(hashReader.Len())
-			if valLen < 16 || (valLen-16)%chainhash.HashSize != 0 {
-				return fmt.Errorf("pool diff at height %d has invalid length %d", height, valLen)
-			}
-			numHashes := (valLen - 16) / chainhash.HashSize
-
-			// Number of hashes in.
-			var inLenBytes [8]byte
-			n, err := hashReader.Read(inLenBytes[:])
-			if err != nil {
-				return fmt.Errorf("failed to ready In length: %w", err)
-			}
-			if n != 8 {
-				return fmt.Errorf("failed to ready 8-bytes of In length, got %d", n)
-			}
-			inLen := binary.BigEndian.Uint64(inLenBytes[:])
-			if inLen > numHashes {
-				return fmt.Errorf("pool diff at height %d has In length %d, but only %d hashes fit",
-					height, inLen, numHashes)
-			}
-
-			// Number of hashes out, skipping over the input hashes themselves.
-			var outLenBytes [8]byte
-			n, err = hashReader.ReadAt(outLenBytes[:], 8+int64(inLen)*chainhash.HashSize)
-			if err != nil {
-				return fmt.Errorf("failed to ready Out length: %w", err)
-			}
-			if n != 8 {
-				return fmt.Errorf("failed to ready 8-bytes of Out length, got %d", n)
-			}
-			outLen := binary.BigEndian.Uint64(outLenBytes[:])
-			if outLen != numHashes-inLen {
-				return fmt.Errorf("pool diff at height %d has Out length %d, expected %d",
-					height, outLen, numHashes-inLen)
-			}
-
-			poolDiff := PoolDiff{
-				In:  make([]chainhash.Hash, inLen),
-				Out: make([]chainhash.Hash, outLen),
-			}
-
-			for i := range poolDiff.In {
-				n, err = hashReader.Read(poolDiff.In[i][:])
-				if err != nil {
-					return fmt.Errorf("failed to ready In[%d] Hash: %w", i, err)
-				}
-				if n != chainhash.HashSize {
-					return fmt.Errorf("failed to read %d bytes of In Hash, got %d", chainhash.HashSize, n)
-				}
-			}
-
-			// hashReader.Read(outLenBytes[:]) // read and discard outLen again
-			_, err = hashReader.Seek(8, io.SeekCurrent) // skip over outLenBytes
-			if err != nil {
-				return err
-			}
-			for i := range poolDiff.Out {
-				n, err = hashReader.Read(poolDiff.Out[i][:])
-				if err != nil {
-					return fmt.Errorf("failed to ready Out[%d] Hash: %w", i, err)
-				}
-				if n != chainhash.HashSize {
-					return fmt.Errorf("failed to read %d bytes of Out Hash, got %d", chainhash.HashSize, n)
-				}
-			}
-
-			remaining := hashReader.Len()
-			if remaining != 0 {
-				return fmt.Errorf("not at the end of the value; %d left", remaining)
 			}
 
 			poolDiffs = append(poolDiffs, poolDiff)
