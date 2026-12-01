@@ -1031,8 +1031,7 @@ type SyncResult struct {
 	Error  error
 }
 
-// JSONB is used to implement the sql.Scanner and driver.Valuer interfaces
-// required for the type to make a postgresql compatible JSONB type.
+// JSONB represents a generic JSON object map.
 type JSONB map[string]interface{}
 
 // DeletionSummary provides the number of rows removed from the tables when a

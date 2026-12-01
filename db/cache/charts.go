@@ -291,8 +291,7 @@ func (set *zoomSet) Snip(length int) {
 	set.AnonymitySet = set.AnonymitySet.snip(length)
 }
 
-// Constructor for a sized zoomSet for blocks, which has has no Height slice
-// since the height is implicit for block-binned data.
+// Constructor for a sized zoomSet for block-binned data.
 func newBlockSet(size int) *zoomSet {
 	return &zoomSet{
 		Height:       newChartUints(size),
@@ -311,9 +310,7 @@ func newBlockSet(size int) *zoomSet {
 
 // Constructor for a sized zoomSet for day-binned data.
 func newDaySet(size int) *zoomSet {
-	set := newBlockSet(size)
-	set.Height = newChartUints(size)
-	return set
+	return newBlockSet(size)
 }
 
 // windowSet is for data that only changes at the difficulty change interval,
@@ -1340,7 +1337,7 @@ func dailyHashrate(time, chainwork ChartUints) (ChartUints, ChartUints) {
 		times = append(times, t)
 	}
 	if dupes > 0 {
-		log.Warnf("charts: dailyHashrate: %d duplicate timestamp(s) found")
+		log.Warnf("charts: dailyHashrate: %d duplicate timestamp(s) found", dupes)
 	}
 	return times, rates
 }
