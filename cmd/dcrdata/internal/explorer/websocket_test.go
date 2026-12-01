@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/decred/dcrdata/v8/explorer/types"
 	pstypes "github.com/decred/dcrdata/v8/pubsub/types"
 )
 
@@ -87,4 +88,30 @@ func TestWebsocketHubSlowExchangeClient(t *testing.T) {
 	case <-time.After(timeout):
 		t.Fatal("UnregisterClient blocked")
 	}
+}
+
+func TestWebsocketHubStopDoesNotCloseBufferTickerChan(t *testing.T) {
+	wsh := NewWebsocketHub()
+	runDone := make(chan struct{})
+	go func() {
+		wsh.run()
+		close(runDone)
+	}()
+
+	wsh.Stop()
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WebsocketHub.run did not exit after Stop")
+	}
+
+	// Give periodicBufferSend a moment to process shutdown.
+	time.Sleep(20 * time.Millisecond)
+
+	// Calling maybeSendTxns up to newTxBufferSize after Stop must not panic
+	// with send on closed bufferTickerChan.
+	for i := 0; i < newTxBufferSize; i++ {
+		wsh.maybeSendTxns(&types.MempoolTx{})
+	}
+	time.Sleep(20 * time.Millisecond)
 }

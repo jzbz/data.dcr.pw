@@ -187,7 +187,11 @@ func (wsh *WebsocketHub) pingClients() chan<- struct{} {
 		for {
 			select {
 			case <-ticker.C:
-				wsh.HubRelay <- pstypes.HubMessage{Signal: sigPingAndUserCount}
+				select {
+				case wsh.HubRelay <- pstypes.HubMessage{Signal: sigPingAndUserCount}:
+				case <-stopPing:
+					return
+				}
 			case <-stopPing:
 				return
 			}
@@ -281,10 +285,6 @@ func (wsh *WebsocketHub) run() {
 			wsh.unregisterClient(c)
 
 		case <-wsh.quitWSHandler:
-
-			// End the buffer interval send loop.
-			wsh.bufferTickerChan <- tickerSigStop
-
 			return
 
 		case <-wsh.sendBufferChan:
@@ -346,8 +346,15 @@ func (wsh *WebsocketHub) maybeSendTxns(tx *types.MempoolTx) {
 		// This is called from the event loop, so these sends channel may not be
 		// blocking.
 		go func() {
-			wsh.bufferTickerChan <- tickerSigReset
-			wsh.sendBufferChan <- bufferSend
+			select {
+			case wsh.bufferTickerChan <- tickerSigReset:
+			case <-wsh.quitWSHandler:
+				return
+			}
+			select {
+			case wsh.sendBufferChan <- bufferSend:
+			case <-wsh.quitWSHandler:
+			}
 		}()
 	}
 }
@@ -365,17 +372,22 @@ func (wsh *WebsocketHub) addTxToBuffer(tx *types.MempoolTx) bool {
 // periodicBufferSend initiates a buffer send every bufferTickerInterval seconds
 func (wsh *WebsocketHub) periodicBufferSend() {
 	ticker := time.NewTicker(bufferTickerInterval * time.Second)
+	defer ticker.Stop()
 	for {
 		select {
+		case <-wsh.quitWSHandler:
+			return
 		case <-ticker.C:
-			wsh.sendBufferChan <- bufferSend
+			select {
+			case wsh.sendBufferChan <- bufferSend:
+			case <-wsh.quitWSHandler:
+				return
+			}
 		case sig := <-wsh.bufferTickerChan:
 			switch sig {
 			case tickerSigReset:
-				ticker.Stop()
-				ticker = time.NewTicker(bufferTickerInterval * time.Second)
+				ticker.Reset(bufferTickerInterval * time.Second)
 			case tickerSigStop:
-				close(wsh.bufferTickerChan)
 				return
 			}
 		}
