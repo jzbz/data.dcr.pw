@@ -4,11 +4,20 @@
 package insight
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/decred/dcrd/chaincfg/v3"
+	"github.com/go-chi/chi/v5"
+
+	m "github.com/decred/dcrdata/cmd/dcrdata/internal/middleware"
 	apitypes "github.com/decred/dcrdata/v8/api/types"
+	"github.com/decred/dcrdata/v8/db/dbtypes"
+	"github.com/decred/dcrdata/v8/txhelpers"
 )
 
 func Test_dateFromStr(t *testing.T) {
@@ -252,5 +261,66 @@ func Test_removeSliceElements(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type insightBlockDataStub struct {
+	BlockDataSource
+	height int64
+	utxoFn func(ctx context.Context, addr string) ([]*dbtypes.AddressTxnOutput, bool, error)
+}
+
+func (s *insightBlockDataStub) Height() int64 { return s.height }
+func (s *insightBlockDataStub) AddressUTXO(ctx context.Context, addr string) ([]*dbtypes.AddressTxnOutput, bool, error) {
+	return s.utxoFn(ctx, addr)
+}
+
+type insightMempoolStub struct {
+	fn func(addr string) (*txhelpers.AddressOutpoints, int64, error)
+}
+
+func (s *insightMempoolStub) UnconfirmedTxnsForAddress(addr string) (*txhelpers.AddressOutpoints, int64, error) {
+	return s.fn(addr)
+}
+
+func TestGetAddressesTxnOutputPanicUnlockAndNilUnconfirmed(t *testing.T) {
+	const addr = "DsZQaCQES5vh3JmcyyFokJYz3aSw8Sm1dsQ"
+
+	// 1. Panic inside AddressUTXO must release inflightLimiter instead of deadlocking.
+	panicBlockData := &insightBlockDataStub{
+		height: 100,
+		utxoFn: func(context.Context, string) ([]*dbtypes.AddressTxnOutput, bool, error) {
+			panic("simulated AddressUTXO panic")
+		},
+	}
+	iapi := NewInsightAPI(nil, panicBlockData, chaincfg.MainNetParams(), &insightMempoolStub{
+		fn: func(string) (*txhelpers.AddressOutpoints, int64, error) { return nil, 0, nil },
+	}, "", nil)
+
+	mux := chi.NewRouter()
+	mux.With(m.AddressPathCtxN(1)).Get("/addr/{address}/utxo", iapi.getAddressesTxnOutput)
+
+	func() {
+		defer func() { _ = recover() }()
+		mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/addr/"+addr+"/utxo", nil))
+	}()
+
+	if !iapi.inflightLimiter.TryLock() {
+		t.Fatal("inflightLimiter remained locked after panic in AddressUTXO")
+	}
+	iapi.inflightLimiter.Unlock()
+
+	// 2. Nil unconfirmedTxnOutputs from mempool must not panic at PrevOuts loop.
+	okBlockData := &insightBlockDataStub{
+		height: 100,
+		utxoFn: func(context.Context, string) ([]*dbtypes.AddressTxnOutput, bool, error) {
+			return []*dbtypes.AddressTxnOutput{}, false, nil
+		},
+	}
+	iapi.BlockData = okBlockData
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/addr/"+addr+"/utxo", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK with nil unconfirmedTxnOutputs, got %d: %s", rr.Code, rr.Body.String())
 	}
 }

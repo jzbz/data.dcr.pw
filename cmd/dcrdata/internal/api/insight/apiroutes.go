@@ -380,10 +380,13 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 	// unlock prior to decrementing the in-flight UTXO count.
 	var inflightUTXOs int64
 	var priority bool
+	var locked bool
 	defer func() {
-		if priority {
+		if locked {
 			iapi.inflightLimiter.Unlock()
-			apiLog.Info("Relinquishing prioritized goroutine status.")
+			if priority {
+				apiLog.Info("Relinquishing prioritized goroutine status.")
+			}
 		}
 		final := atomic.AddInt64(&iapi.inflightUTXOs, -inflightUTXOs)
 		apiLog.Tracef("Removing %d inflight UTXOs. New total = %d.", inflightUTXOs, final)
@@ -402,6 +405,7 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 		// simultaneous requests from exceeding the inflight UTXO limit.
 		if !priority {
 			iapi.inflightLimiter.Lock()
+			locked = true
 		}
 
 		tStart := time.Now()
@@ -431,6 +435,7 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 			} else {
 				// Otherwise, unlock now that the query and iapi.inflightUTXOs
 				// has been updated.
+				locked = false
 				iapi.inflightLimiter.Unlock()
 			}
 		}
@@ -526,27 +531,29 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 
 		// Search for items in mempool that spend one of these UTXOs and remove
 		// them from the set.
-		for _, f := range unconfirmedTxnOutputs.PrevOuts {
-			spendingTx, ok := unconfirmedTxnOutputs.TxnsStore[f.TxSpending]
-			if !ok {
-				apiLog.Errorf("An outpoint's transaction is not available in TxnStore.")
-				continue
-			}
-			if spendingTx.Confirmed() {
-				apiLog.Errorf("A transaction spending the outpoint of an unconfirmed transaction is unexpectedly confirmed.")
-				continue
-			}
-
-			var garbage []int
-			for g, utxo := range txnOutputs {
-				if utxo.Vout == f.PreviousOutpoint.Index && utxo.TxnID == f.PreviousOutpoint.Hash.String() {
-					apiLog.Trace("Removing an unconfirmed spent UTXO.")
-					garbage = append(garbage, g)
+		if unconfirmedTxnOutputs != nil {
+			for _, f := range unconfirmedTxnOutputs.PrevOuts {
+				spendingTx, ok := unconfirmedTxnOutputs.TxnsStore[f.TxSpending]
+				if !ok {
+					apiLog.Errorf("An outpoint's transaction is not available in TxnStore.")
+					continue
 				}
-			}
+				if spendingTx.Confirmed() {
+					apiLog.Errorf("A transaction spending the outpoint of an unconfirmed transaction is unexpectedly confirmed.")
+					continue
+				}
 
-			// Remove entries from the end to the beginning of the slice.
-			txnOutputs = removeSliceElements(txnOutputs, garbage)
+				var garbage []int
+				for g, utxo := range txnOutputs {
+					if utxo.Vout == f.PreviousOutpoint.Index && utxo.TxnID == f.PreviousOutpoint.Hash.String() {
+						apiLog.Trace("Removing an unconfirmed spent UTXO.")
+						garbage = append(garbage, g)
+					}
+				}
+
+				// Remove entries from the end to the beginning of the slice.
+				txnOutputs = removeSliceElements(txnOutputs, garbage)
+			}
 		}
 	}
 
