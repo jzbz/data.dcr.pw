@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -532,4 +533,51 @@ func TestExchangeBotRatesNilStateNoPanic(t *testing.T) {
 	if got := bot.Rates(); got != nil {
 		t.Fatalf("expected nil Rates() before first update, got %+v", got)
 	}
+}
+
+func TestQuickSticksAndQuickDepthConcurrent(t *testing.T) {
+	enableTestLog()
+	bot := &ExchangeBot{
+		Index:           "USD",
+		config:          &ExchangeBotConfig{},
+		RequestExpiry:   time.Hour,
+		versionedCharts: make(map[string]*versionedChart),
+		chartVersions:   make(map[string]int),
+		currentState: ExchangeBotState{
+			Price: 25.0,
+			DCRExchanges: map[string]map[CurrencyPair]*ExchangeState{
+				Binance: {
+					CurrencyPairDCRBTC: {
+						Candlesticks: map[candlestickKey]Candlesticks{
+							candlestickKey("1d"): {{Start: time.Unix(1_700_000_000, 0), Close: 0.0005}},
+						},
+						Depth: &DepthData{
+							Time: 1_700_000_000,
+							Bids: []DepthPoint{{Quantity: 10, Price: 0.0005}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			b, err := bot.QuickSticks(Binance, CurrencyPairDCRBTC, "1d")
+			if err != nil || len(b) == 0 {
+				t.Errorf("QuickSticks failed: err=%v len=%d", err, len(b))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			b, err := bot.QuickDepth(Binance, CurrencyPairDCRBTC)
+			if err != nil || len(b) == 0 {
+				t.Errorf("QuickDepth failed: err=%v len=%d", err, len(b))
+			}
+		}()
+	}
+	wg.Wait()
 }

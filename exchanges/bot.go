@@ -1124,21 +1124,6 @@ func (bot *ExchangeBot) Conversion(dcrVal float64) *Conversion {
 	return &Conversion{Value: 0, Index: DefaultCurrency}
 }
 
-// Fetch the pre-encoded JSON chart data from the cache, if it exists and is not
-// expired. Data is considered expired only when newer data has been received,
-// but not necessarily requested/encoded yet. Boolean `hit` indicates success.
-func (bot *ExchangeBot) fetchFromCache(chartID string) (data []byte, bestVersion int, hit bool) {
-	bot.mtx.RLock()
-	defer bot.mtx.RUnlock()
-	bestVersion = bot.cachedChartVersion(chartID)
-	cache, found := bot.versionedCharts[chartID]
-	if found && cache.dataID == bestVersion {
-		data = cache.chart
-		hit = true
-	}
-	return
-}
-
 // QuickSticks returns the up-to-date candlestick data for the specified
 // exchange and bin width, pulling from the cache if appropriate.
 func (bot *ExchangeBot) QuickSticks(token string, market CurrencyPair, rawBin string) ([]byte, error) {
@@ -1148,55 +1133,67 @@ func (bot *ExchangeBot) QuickSticks(token string, market CurrencyPair, rawBin st
 
 	chartID := genCacheID(string(market), token, rawBin)
 	bin := candlestickKey(rawBin)
-	data, bestVersion, isGood := bot.fetchFromCache(chartID)
-	if isGood {
+
+	bot.mtx.RLock()
+	bestVersion := bot.cachedChartVersion(chartID)
+	if cached, found := bot.versionedCharts[chartID]; found && cached.dataID == bestVersion {
+		data := cached.chart
+		bot.mtx.RUnlock()
 		return data, nil
 	}
 
-	// No hit on cache. Re-encode.
-
-	bot.mtx.Lock()
-	defer bot.mtx.Unlock()
 	xcStates, found := bot.currentState.DCRExchanges[token]
 	if !found {
+		bot.mtx.RUnlock()
 		return nil, fmt.Errorf("Failed to find DCR exchange state for %s", token)
 	}
 
 	state, found := xcStates[market]
 	if !found {
+		bot.mtx.RUnlock()
 		return nil, fmt.Errorf("Failed to find DCR exchange state for %s (Currency Pair: %s)", token, market)
 	}
 	if state.Candlesticks == nil {
+		bot.mtx.RUnlock()
 		return nil, fmt.Errorf("Failed to find candlesticks for %s", token)
 	}
 
 	sticks, found := state.Candlesticks[bin]
 	if !found {
+		bot.mtx.RUnlock()
 		return nil, fmt.Errorf("Failed to find candlesticks for %s and bin %s", token, rawBin)
 	}
 	if len(sticks) == 0 {
+		bot.mtx.RUnlock()
 		return nil, fmt.Errorf("Empty candlesticks for %s and bin %s", token, rawBin)
 	}
 
-	expiration := sticks[len(sticks)-1].Start.Add(2 * bin.duration())
+	sticksCopy := append(Candlesticks(nil), sticks...)
+	index := bot.Index
+	price := bot.currentState.Price
+	bot.mtx.RUnlock()
+
+	expiration := sticksCopy[len(sticksCopy)-1].Start.Add(2 * bin.duration())
 	chart, err := bot.encodeJSON(&candlestickResponse{
-		Index:      bot.Index,
-		Price:      bot.currentState.Price,
-		Sticks:     sticks,
+		Index:      index,
+		Price:      price,
+		Sticks:     sticksCopy,
 		Expiration: expiration.Unix(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("JSON encode error for %s and bin %s", token, rawBin)
 	}
 
-	vChart := &versionedChart{
-		chartID: chartID,
-		dataID:  bestVersion,
-		chart:   chart,
+	bot.mtx.Lock()
+	if bot.cachedChartVersion(chartID) == bestVersion {
+		bot.versionedCharts[chartID] = &versionedChart{
+			chartID: chartID,
+			dataID:  bestVersion,
+			chart:   chart,
+		}
 	}
-
-	bot.versionedCharts[chartID] = vChart
-	return vChart.chart, nil
+	bot.mtx.Unlock()
+	return chart, nil
 }
 
 // QuickDepth returns the up-to-date depth chart data for the specified exchange
@@ -1207,39 +1204,51 @@ func (bot *ExchangeBot) QuickDepth(token string, market CurrencyPair) (chart []b
 	}
 
 	chartID := genCacheID(string(market), token, orderbookKey)
-	data, bestVersion, isGood := bot.fetchFromCache(chartID)
-	if isGood {
+
+	bot.mtx.RLock()
+	bestVersion := bot.cachedChartVersion(chartID)
+	if cached, found := bot.versionedCharts[chartID]; found && cached.dataID == bestVersion {
+		data := cached.chart
+		bot.mtx.RUnlock()
 		return data, nil
 	}
 
-	bot.mtx.Lock()
-	defer bot.mtx.Unlock()
 	xcStates, found := bot.currentState.DCRExchanges[token]
 	if !found {
+		bot.mtx.RUnlock()
 		return nil, fmt.Errorf("Failed to find DCR exchange state for %s (Currency Pair: %s)", token, market)
 	}
 
 	state, ok := xcStates[market]
 	if !ok || state.Depth == nil {
+		bot.mtx.RUnlock()
 		return nil, fmt.Errorf("Failed to find depth for %s (Currency Pair: %s)", token, market)
 	}
 
+	depth := state.Depth
+	index := bot.Index
+	price := bot.currentState.Price
+	reqExpiry := bot.RequestExpiry
+	bot.mtx.RUnlock()
+
 	chart, err = bot.encodeJSON(&depthResponse{
-		BtcIndex:   bot.Index,
-		Price:      bot.currentState.Price,
-		Data:       state.Depth,
-		Expiration: state.Depth.Time + int64(bot.RequestExpiry.Seconds()),
+		BtcIndex:   index,
+		Price:      price,
+		Data:       depth,
+		Expiration: depth.Time + int64(reqExpiry.Seconds()),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("JSON encode error for %s depth chart", token)
 	}
 
-	vChart := &versionedChart{
-		chartID: chartID,
-		dataID:  bestVersion,
-		chart:   chart,
+	bot.mtx.Lock()
+	if bot.cachedChartVersion(chartID) == bestVersion {
+		bot.versionedCharts[chartID] = &versionedChart{
+			chartID: chartID,
+			dataID:  bestVersion,
+			chart:   chart,
+		}
 	}
-
-	bot.versionedCharts[chartID] = vChart
-	return vChart.chart, nil
+	bot.mtx.Unlock()
+	return chart, nil
 }
