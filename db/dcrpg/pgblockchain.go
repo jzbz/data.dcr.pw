@@ -2359,8 +2359,8 @@ func (pgb *ChainDB) AddressHistory(ctx context.Context, address string, N, offse
 func (pgb *ChainDB) AddressData(ctx context.Context, address string, limitN, offsetAddrOuts int64,
 	txnType dbtypes.AddrTxnViewType) (addrData *dbtypes.AddressInfo, err error) {
 	_, addrType, addrErr := txhelpers.AddressValidation(address, pgb.chainParams)
-	if addrErr != nil && !errors.Is(err, txhelpers.AddressErrorNoError) {
-		return nil, err
+	if addrErr != nil && !errors.Is(addrErr, txhelpers.AddressErrorNoError) {
+		return nil, addrErr
 	}
 
 	merged, err := txnType.IsMerged()
@@ -2542,11 +2542,21 @@ SPENDING_TX_DUPLICATE_CHECK:
 			continue
 		}
 
+		if spendingTx.Tx == nil || f.InputIndex < 0 || f.InputIndex >= len(spendingTx.Tx.TxIn) {
+			log.Errorf("A previous outpoint's spending transaction input index %d is out of range.", f.InputIndex)
+			continue
+		}
+
 		// The total send amount must be looked up from the previous
 		// outpoint because vin:i valuein is not reliable from dcrd.
 		prevhash := spendingTx.Tx.TxIn[f.InputIndex].PreviousOutPoint.Hash
 		previndex := spendingTx.Tx.TxIn[f.InputIndex].PreviousOutPoint.Index
-		valuein := addressUTXOs.TxnsStore[prevhash].Tx.TxOut[previndex].Value
+		prevTx, ok := addressUTXOs.TxnsStore[prevhash]
+		if !ok || prevTx == nil || prevTx.Tx == nil || int(previndex) >= len(prevTx.Tx.TxOut) {
+			log.Errorf("A previous outpoint's funding transaction %v:%d is not available in TxnStore.", prevhash, previndex)
+			continue
+		}
+		valuein := prevTx.Tx.TxOut[previndex].Value
 
 		// Look through old transactions and set the spending transactions'
 		// matching transaction fields.

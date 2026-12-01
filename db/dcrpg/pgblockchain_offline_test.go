@@ -15,6 +15,7 @@ import (
 	"github.com/decred/dcrd/wire"
 	"github.com/decred/dcrdata/v8/db/cache"
 	"github.com/decred/dcrdata/v8/db/dbtypes"
+	"github.com/decred/dcrdata/v8/txhelpers"
 )
 
 func TestIsRetryError(t *testing.T) {
@@ -255,5 +256,62 @@ func TestStoreTxnsRollsBackOnInsertTxnsError(t *testing.T) {
 	}
 	if !tx.rolledBack {
 		t.Fatal("expected dbTx.Rollback() to be called when insertTxnsDbTxn fails, but transaction was leaked open")
+	}
+}
+
+type stubMempoolChecker struct {
+	outpoints *txhelpers.AddressOutpoints
+	num       int64
+}
+
+func (s *stubMempoolChecker) UnconfirmedTxnsForAddress(string) (*txhelpers.AddressOutpoints, int64, error) {
+	return s.outpoints, s.num, nil
+}
+
+func TestAddressDataInvalidAddressAndMissingPrevout(t *testing.T) {
+	pgb := &ChainDB{chainParams: chaincfg.MainNetParams()}
+	_, err := pgb.AddressData(context.Background(), "not-a-valid-address", 10, 0, dbtypes.AddrTxnAll)
+	if !errors.Is(err, txhelpers.AddressErrorDecodeFailed) {
+		t.Fatalf("expected txhelpers.AddressErrorDecodeFailed, got %v", err)
+	}
+
+	// Valid address with cached empty rows/balance and a mempool spend whose
+	// prevout transaction is absent from TxnsStore must not panic.
+	const testAddr = "DsUZxxoHJSty8DCfwfartwTYbuhmVct7tJu"
+	h1 := dbtypes.ChainHash{1}
+	addrCache := cache.NewAddressCache(1000, 100, 10000)
+	blockID := cache.NewBlockID((*chainhash.Hash)(&h1), 100)
+	addrCache.StoreRows(testAddr, []*dbtypes.AddressRow{}, blockID)
+	addrCache.StoreBalance(testAddr, &dbtypes.AddressBalance{Address: testAddr}, blockID)
+
+	spendTx := wire.NewMsgTx()
+	spendTx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{9}, Index: 0}, 0, nil))
+	spendHash := spendTx.TxHash()
+
+	pgb = &ChainDB{
+		chainParams:  chaincfg.MainNetParams(),
+		bestBlock:    &BestBlock{hash: h1, height: 100},
+		AddressCache: addrCache,
+		mp: &stubMempoolChecker{
+			outpoints: &txhelpers.AddressOutpoints{
+				Address: testAddr,
+				PrevOuts: []txhelpers.PrevOut{{
+					TxSpending: spendHash,
+					InputIndex: 0,
+				}},
+				TxnsStore: map[chainhash.Hash]*txhelpers.TxWithBlockData{
+					spendHash: {Tx: spendTx},
+				},
+			},
+			num: 1,
+		},
+	}
+
+	info, err := pgb.AddressData(context.Background(), testAddr, 10, 0, dbtypes.AddrTxnAll)
+	if err != nil {
+		t.Fatalf("AddressData with missing prevout returned unexpected error: %v", err)
+	}
+	if info == nil {
+		t.Fatal("expected non-nil AddressInfo")
 	}
 }
