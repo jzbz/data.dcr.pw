@@ -624,3 +624,25 @@ func TestTicketPoolTrimDeletesOnDisk(t *testing.T) {
 		t.Fatalf("reopened TicketPool Tip() = %d, want 1 (trimmed diff was not deleted from Badger)", got)
 	}
 }
+
+func TestTicketPoolNegativeHeightDoesNotRewind(t *testing.T) {
+	p, err := NewTicketPool(t.TempDir(), "tp")
+	if err != nil {
+		t.Fatalf("NewTicketPool failed: %v", err)
+	}
+	defer p.Close()
+
+	if err := p.AppendAndAdvancePool(&PoolDiff{In: randomHashSlice(2)}, 1); err != nil {
+		t.Fatalf("append 1 failed: %v", err)
+	}
+	if err := p.AppendAndAdvancePool(&PoolDiff{In: randomHashSlice(2)}, 2); err != nil {
+		t.Fatalf("append 2 failed: %v", err)
+	}
+
+	if _, err := p.Pool(-1); err == nil {
+		t.Fatal("expected error for negative height -1, got nil")
+	}
+	if got := p.Cursor(); got != 2 {
+		t.Fatalf("Pool(-1) rewound cursor to %d, want cursor unchanged at 2", got)
+	}
+}

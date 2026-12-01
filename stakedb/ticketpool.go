@@ -734,6 +734,9 @@ func (tp *TicketPool) Pool(height int64) ([]chainhash.Hash, error) {
 	tp.mtx.Lock()
 	defer tp.mtx.Unlock()
 
+	if height < 0 {
+		return nil, fmt.Errorf("invalid negative block height %d", height)
+	}
 	if height > tp.tip {
 		return nil, fmt.Errorf("block height %d is not connected yet, tip is %d", height, tp.tip)
 	}

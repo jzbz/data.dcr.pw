@@ -542,6 +542,9 @@ func (db *StakeDatabase) ConnectBlock(block *dcrutil.Block) error {
 	var vals []int64
 	if maturingHeight >= 0 {
 		maturingBlock, wasCached := db.block(maturingHeight)
+		if maturingBlock == nil {
+			return fmt.Errorf("failed to retrieve maturing block at height %d", maturingHeight)
+		}
 		if wasCached {
 			db.ForgetBlock(maturingHeight)
 		}
