@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -48,6 +49,15 @@ func (s *stubDataSource) GetPoolValAndSizeRange(_ context.Context, idx0, idx1 in
 
 func (s *stubDataSource) AddressRowsCompact(context.Context, string) ([]*dbtypes.AddressRowCompact, error) {
 	return s.addrRows, nil
+}
+
+func (s *stubDataSource) GetBlockSizeRange(_ context.Context, idx0, idx1 int) ([]int32, error) {
+	n := idx1 - idx0 + 1
+	sizes := make([]int32, n)
+	for i := range sizes {
+		sizes[i] = int32(idx0 + i + 100)
+	}
+	return sizes, nil
 }
 
 func TestExistsMaskToBools(t *testing.T) {
@@ -245,5 +255,42 @@ func TestBatchTxnsConcurrencyLimit(t *testing.T) {
 	}
 	if n := len(batchTxnsSem); n != 0 {
 		t.Fatalf("%d batch slots still held after the request", n)
+	}
+}
+
+func TestGetBlockRangeSteppedSizeOverflow(t *testing.T) {
+	app := &appContext{DataSource: &stubDataSource{}}
+	mux := chi.NewRouter()
+	mux.With(m.BlockIndex0PathCtx, m.BlockIndexPathCtx, m.BlockStepPathCtx).
+		Get("/r/{idx0}/{idx}/{step}/size", app.getBlockRangeSteppedSize)
+
+	// step == math.MaxInt overflows i += step into math.MinInt on iteration 2.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/r/1/10/%d/size", math.MaxInt), nil)
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	var got []int32
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if len(got) != 1 || got[0] != 101 {
+		t.Fatalf("got %v, want [101]", got)
+	}
+
+	// Normal step=3 over 1..10 returns indices 0, 3, 6, 9 -> [101, 104, 107, 110].
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/r/1/10/3/size", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	got = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	want := []int32{101, 104, 107, 110}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }

@@ -1427,7 +1427,7 @@ func (c *appContext) getBlockRangeSteppedSize(w http.ResponseWriter, r *http.Req
 	}
 
 	idx := m.GetBlockIndexCtx(r)
-	if idx < 0 || idx < idx0 {
+	if idx0 < 0 || idx < idx0 {
 		http.Error(w, http.StatusText(422), 422)
 		return
 	}
@@ -1447,13 +1447,19 @@ func (c *appContext) getBlockRangeSteppedSize(w http.ResponseWriter, r *http.Req
 	var blockSizes []int32
 	if step == 1 {
 		blockSizes = blockSizesFull
-	} else {
-		numValues := (idx - idx0 + 1) / step
+	} else if len(blockSizesFull) > 0 {
+		numValues := (len(blockSizesFull)-1)/step + 1
 		blockSizes = make([]int32, 0, numValues)
-		for i := idx0; i <= idx; i += step {
-			blockSizes = append(blockSizes, blockSizesFull[i-idx0])
+		for offset := 0; offset < len(blockSizesFull); {
+			blockSizes = append(blockSizes, blockSizesFull[offset])
+			if step >= len(blockSizesFull)-offset {
+				break
+			}
+			offset += step
 		}
-		// it's the client's problem if i doesn't go all the way to idx
+		// it's the client's problem if offset doesn't go all the way to idx
+	} else {
+		blockSizes = []int32{}
 	}
 
 	writeJSON(w, blockSizes, "")
