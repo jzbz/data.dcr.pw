@@ -1122,6 +1122,18 @@ func (pgb *ChainDB) BestBlock() (*chainhash.Hash, int64) {
 	return &hash, pgb.bestBlock.height
 }
 
+// isBestBlock reports whether hash and height still match the current best
+// block. Callers that snapshot BestBlock before running a DB query check this
+// before storing into AddressCache so a concurrent block or reorg invalidation
+// is not overwritten by stale query results.
+func (pgb *ChainDB) isBestBlock(hash *chainhash.Hash, height int64) bool {
+	if hash == nil {
+		return false
+	}
+	curHash, curHeight := pgb.BestBlock()
+	return curHeight == height && *curHash == *hash
+}
+
 func (pgb *ChainDB) BestBlockStr() (string, int64) {
 	pgb.bestBlock.mtx.RLock()
 	defer pgb.bestBlock.mtx.RUnlock()
@@ -2029,9 +2041,12 @@ func (pgb *ChainDB) AddressBalance(ctx context.Context, address string) (bal *db
 		return
 	}
 
-	// Update the address cache.
-	cacheUpdated = pgb.AddressCache.StoreBalance(address, bal,
-		cache.NewBlockID(bestHash, height)) // stores a copy of bal
+	// Update the address cache only if the best block has not changed while
+	// the DB query was in flight.
+	if pgb.isBestBlock(bestHash, height) {
+		cacheUpdated = pgb.AddressCache.StoreBalance(address, bal,
+			cache.NewBlockID(bestHash, height)) // stores a copy of bal
+	}
 	return
 }
 
@@ -2065,8 +2080,11 @@ func (pgb *ChainDB) updateAddressRows(ctx context.Context, address string) (rows
 		return
 	}
 
-	// Update address rows cache.
-	pgb.AddressCache.StoreRows(address, rows, blockID)
+	// Update address rows cache only if the best block has not changed while
+	// the DB query was in flight.
+	if pgb.isBestBlock(hash, height) {
+		pgb.AddressCache.StoreRows(address, rows, blockID)
+	}
 	return
 }
 
@@ -2314,9 +2332,11 @@ func (pgb *ChainDB) AddressHistory(ctx context.Context, address string, N, offse
 				ToStake:      toStake,
 			}
 		}
-		// Update balance cache.
-		blockID := cache.NewBlockID(hash, height)
-		pgb.AddressCache.StoreBalance(address, balance, blockID) // a copy of balance is stored
+		// Update balance cache only if the best block has not changed.
+		if pgb.isBestBlock(hash, height) {
+			blockID := cache.NewBlockID(hash, height)
+			pgb.AddressCache.StoreBalance(address, balance, blockID) // a copy of balance is stored
+		}
 	} else {
 		// Count spent/unspent amounts and transactions.
 		log.Debugf("AddressHistory: Obtaining balance via DB query.")
@@ -3040,9 +3060,12 @@ func (pgb *ChainDB) TxHistoryData(ctx context.Context, address string, addrChart
 		return
 	}
 
-	// Update cache.
-	_ = pgb.AddressCache.StoreHistoryChart(address, addrChart, chartGroupings,
-		cd, cache.NewBlockID(bestHash, height))
+	// Update cache only if the best block has not changed while the DB query
+	// was in flight.
+	if pgb.isBestBlock(bestHash, height) {
+		_ = pgb.AddressCache.StoreHistoryChart(address, addrChart, chartGroupings,
+			cd, cache.NewBlockID(bestHash, height))
+	}
 	return
 }
 

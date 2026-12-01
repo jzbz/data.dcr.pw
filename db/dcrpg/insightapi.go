@@ -304,9 +304,13 @@ func (pgb *ChainDB) AddressUTXO(ctx context.Context, address string) ([]*dbtypes
 		}
 	}
 
-	// Update the address cache.
-	cacheUpdated := pgb.AddressCache.StoreUTXOs(address, txnOutputs,
-		cache.NewBlockID(bestHash, height))
+	// Update the address cache only if the best block has not changed while
+	// the DB query and node lookups were in flight.
+	var cacheUpdated bool
+	if pgb.isBestBlock(bestHash, height) {
+		cacheUpdated = pgb.AddressCache.StoreUTXOs(address, txnOutputs,
+			cache.NewBlockID(bestHash, height))
+	}
 	return txnOutputs, cacheUpdated, nil
 }
 

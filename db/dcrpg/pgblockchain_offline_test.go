@@ -2,12 +2,19 @@ package dcrpg
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/decred/dcrd/chaincfg/chainhash"
+	"github.com/decred/dcrd/chaincfg/v3"
 	"github.com/decred/dcrd/dcrutil/v4"
 	"github.com/decred/dcrd/wire"
+	"github.com/decred/dcrdata/v8/db/cache"
+	"github.com/decred/dcrdata/v8/db/dbtypes"
 )
 
 func TestIsRetryError(t *testing.T) {
@@ -73,5 +80,120 @@ func TestRawTxMemo(t *testing.T) {
 	}
 	if g.calls[h1] != 2 {
 		t.Errorf("expected failed lookups to be retried, got %d calls", g.calls[h1])
+	}
+}
+
+type stubConnector struct {
+	queryFn func(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error)
+}
+
+func (c *stubConnector) Connect(context.Context) (driver.Conn, error) {
+	return &stubConn{queryFn: c.queryFn}, nil
+}
+func (c *stubConnector) Driver() driver.Driver { return nil }
+
+type stubConn struct {
+	queryFn func(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error)
+}
+
+func (c *stubConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unimplemented") }
+func (c *stubConn) Close() error                        { return nil }
+func (c *stubConn) Begin() (driver.Tx, error)           { return nil, errors.New("unimplemented") }
+func (c *stubConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	return c.queryFn(ctx, query, args)
+}
+
+type stubRows struct {
+	cols []string
+	data [][]driver.Value
+	idx  int
+}
+
+func (r *stubRows) Columns() []string { return r.cols }
+func (r *stubRows) Close() error      { return nil }
+func (r *stubRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestAddressBalanceSkipsStaleCacheStoreOnTipChange(t *testing.T) {
+	const testAddr = "DsUZxxoHJSty8DCfwfartwTYbuhmVct7tJu"
+	h1 := dbtypes.ChainHash{1}
+	h2 := dbtypes.ChainHash{2}
+
+	var pgb *ChainDB
+	db := sql.OpenDB(&stubConnector{
+		queryFn: func(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+			// Simulate a new block landing and clearing AddressCache while the
+			// SQL query for tip h1 is still in flight.
+			pgb.bestBlock.mtx.Lock()
+			pgb.bestBlock.hash = h2
+			pgb.bestBlock.height = 101
+			pgb.bestBlock.mtx.Unlock()
+			pgb.AddressCache.Clear([]string{testAddr})
+			return &stubRows{
+				cols: []string{"is_regular", "count", "total", "is_funding", "no_matching"},
+				data: [][]driver.Value{{true, int64(1), int64(5000), true, true}},
+			}, nil
+		},
+	})
+	defer db.Close()
+
+	pgb = &ChainDB{
+		db:           db,
+		chainParams:  chaincfg.MainNetParams(),
+		queryTimeout: 5 * time.Second,
+		bestBlock:    &BestBlock{hash: h1, height: 100},
+		AddressCache: cache.NewAddressCache(1000, 100, 10000),
+		CacheLocks: cacheLocks{
+			bal:        cache.NewCacheLock(),
+			rows:       cache.NewCacheLock(),
+			rowsMerged: cache.NewCacheLock(),
+			utxo:       cache.NewCacheLock(),
+		},
+	}
+
+	bal, cacheUpdated, err := pgb.AddressBalance(context.Background(), testAddr)
+	if err != nil {
+		t.Fatalf("AddressBalance returned error: %v", err)
+	}
+	if bal == nil || bal.TotalUnspent != 5000 {
+		t.Fatalf("unexpected balance returned to caller: %+v", bal)
+	}
+	if cacheUpdated {
+		t.Fatalf("expected cacheUpdated=false when best block advanced during query, got true")
+	}
+	if cached, _ := pgb.AddressCache.Balance(testAddr); cached != nil {
+		t.Fatalf("AddressCache was poisoned with stale balance %+v after tip advanced", cached)
+	}
+
+	// Verify caching still succeeds when the tip remains unchanged during query.
+	sameTipDB := sql.OpenDB(&stubConnector{
+		queryFn: func(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+			return &stubRows{
+				cols: []string{"is_regular", "count", "total", "is_funding", "no_matching"},
+				data: [][]driver.Value{{true, int64(1), int64(9000), true, true}},
+			}, nil
+		},
+	})
+	defer sameTipDB.Close()
+	pgb.db = sameTipDB
+
+	bal, cacheUpdated, err = pgb.AddressBalance(context.Background(), testAddr)
+	if err != nil {
+		t.Fatalf("AddressBalance (same tip) returned error: %v", err)
+	}
+	if !cacheUpdated {
+		t.Fatalf("expected cacheUpdated=true when tip did not change")
+	}
+	if cached, _ := pgb.AddressCache.Balance(testAddr); cached == nil || cached.TotalUnspent != 9000 {
+		t.Fatalf("expected cached balance 9000, got %+v", cached)
+	}
+	if bal.TotalUnspent != 9000 {
+		t.Fatalf("expected returned balance 9000, got %+v", bal)
 	}
 }
