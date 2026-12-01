@@ -88,17 +88,19 @@ func TestRawTxMemo(t *testing.T) {
 
 type stubConnector struct {
 	queryFn   func(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error)
+	execFn    func(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error)
 	prepareFn func(query string) (driver.Stmt, error)
 	beginFn   func() (driver.Tx, error)
 }
 
 func (c *stubConnector) Connect(context.Context) (driver.Conn, error) {
-	return &stubConn{queryFn: c.queryFn, prepareFn: c.prepareFn, beginFn: c.beginFn}, nil
+	return &stubConn{queryFn: c.queryFn, execFn: c.execFn, prepareFn: c.prepareFn, beginFn: c.beginFn}, nil
 }
 func (c *stubConnector) Driver() driver.Driver { return nil }
 
 type stubConn struct {
 	queryFn   func(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error)
+	execFn    func(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error)
 	prepareFn func(query string) (driver.Stmt, error)
 	beginFn   func() (driver.Tx, error)
 }
@@ -118,6 +120,12 @@ func (c *stubConn) Begin() (driver.Tx, error) {
 }
 func (c *stubConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	return c.queryFn(ctx, query, args)
+}
+func (c *stubConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if c.execFn != nil {
+		return c.execFn(ctx, query, args)
+	}
+	return nil, errors.New("unimplemented")
 }
 
 type stubStmt struct{}
@@ -518,5 +526,44 @@ func TestTicketSanityChecksScanSQLNull(t *testing.T) {
 	}
 	if len(ids) != 1 || ids[0] != 42 || heights[0] != 0 || txIDs[0] != 0 {
 		t.Fatalf("unexpected spent scan result: ids=%v heights=%v txIDs=%v", ids, heights, txIDs)
+	}
+}
+
+func TestDeindexReturnsNonNotExistErrors(t *testing.T) {
+	// "does not exist" errors must still be ignored and return nil.
+	notExistDB := sql.OpenDB(&stubConnector{
+		execFn: func(_ context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+			return nil, errors.New(`pq: index "idx_foo" does not exist`)
+		},
+	})
+	defer notExistDB.Close()
+	pgbOK := &ChainDB{db: notExistDB}
+	if err := pgbOK.DeindexAll(); err != nil {
+		t.Fatalf("DeindexAll should ignore does-not-exist errors, got %v", err)
+	}
+	if err := pgbOK.DeindexTicketsTable(); err != nil {
+		t.Fatalf("DeindexTicketsTable should ignore does-not-exist errors, got %v", err)
+	}
+	if err := pgbOK.DeindexAddressTable(); err != nil {
+		t.Fatalf("DeindexAddressTable should ignore does-not-exist errors, got %v", err)
+	}
+
+	// Non-"does not exist" DB errors must be returned instead of swallowed.
+	permErr := errors.New("pq: permission denied")
+	failDB := sql.OpenDB(&stubConnector{
+		execFn: func(_ context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+			return nil, permErr
+		},
+	})
+	defer failDB.Close()
+	pgbFail := &ChainDB{db: failDB}
+	if err := pgbFail.DeindexAll(); !errors.Is(err, permErr) {
+		t.Fatalf("DeindexAll swallowed non-not-exist error: got %v", err)
+	}
+	if err := pgbFail.DeindexTicketsTable(); !errors.Is(err, permErr) {
+		t.Fatalf("DeindexTicketsTable swallowed non-not-exist error: got %v", err)
+	}
+	if err := pgbFail.DeindexAddressTable(); !errors.Is(err, permErr) {
+		t.Fatalf("DeindexAddressTable swallowed non-not-exist error: got %v", err)
 	}
 }

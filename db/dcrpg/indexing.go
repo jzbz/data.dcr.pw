@@ -5,6 +5,7 @@ package dcrpg
 
 import (
 	"database/sql"
+	"errors"
 	"strings"
 
 	"github.com/decred/dcrdata/db/dcrpg/v8/internal"
@@ -510,18 +511,23 @@ func (pgb *ChainDB) DeindexAll() error {
 		{DeindexSwapsTableOnHeight},
 	}
 
-	var err error
+	var errs []error
 	for _, val := range allDeIndexes {
-		if err = val.DeIndexFunc(pgb.db); err != nil {
+		if err := val.DeIndexFunc(pgb.db); err != nil {
 			warnUnlessNotExists(err)
+			if !errIsNotExist(err) {
+				errs = append(errs, err)
+			}
 		}
 	}
 
-	if err = pgb.DeindexTicketsTable(); err != nil {
+	if err := pgb.DeindexTicketsTable(); err != nil {
 		warnUnlessNotExists(err)
-		err = nil
+		if !errIsNotExist(err) {
+			errs = append(errs, err)
+		}
 	}
-	return err
+	return errors.Join(errs...)
 }
 
 // IndexAll creates most indexes in the tables. Exceptions: (1) addresses on
@@ -639,14 +645,16 @@ func (pgb *ChainDB) DeindexTicketsTable() error {
 		{DeindexTicketsTableOnTxDbID},
 	}
 
-	var err error
+	var errs []error
 	for _, val := range ticketsTablesDeIndexes {
-		if err = val.DeIndexFunc(pgb.db); err != nil {
+		if err := val.DeIndexFunc(pgb.db); err != nil {
 			warnUnlessNotExists(err)
-			err = nil
+			if !errIsNotExist(err) {
+				errs = append(errs, err)
+			}
 		}
 	}
-	return err
+	return errors.Join(errs...)
 }
 
 func errIsNotExist(err error) bool {
@@ -710,14 +718,16 @@ func (pgb *ChainDB) DeindexAddressTable() error {
 		{DeindexAddressTableOnTxHash},
 	}
 
-	var err error
+	var errs []error
 	for _, val := range addressesDeindexes {
-		if err = val.DeIndexFunc(pgb.db); err != nil {
+		if err := val.DeIndexFunc(pgb.db); err != nil {
 			warnUnlessNotExists(err)
-			err = nil
+			if !errIsNotExist(err) {
+				errs = append(errs, err)
+			}
 		}
 	}
-	return err
+	return errors.Join(errs...)
 }
 
 // DeindexStatsTableOnHeight drops the index for the stats table over height.
