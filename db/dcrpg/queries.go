@@ -2058,7 +2058,7 @@ func (al *addressList) Scan(src interface{}) error {
 			return nil
 		}
 		if len(src) > 2 && src[0] == '{' && src[len(src)-1] == '}' {
-			*al = strings.Split(src, ",")
+			*al = strings.Split(src[1:len(src)-1], ",")
 			return nil
 		}
 		*al = []string{src}
@@ -3468,6 +3468,7 @@ func appendPrivacyParticipation(charts *cache.ChartData, rows *sql.Rows) error {
 // provided ChartData. This is the Appender half of a pair that make up a
 // cache.ChartUpdater.
 func appendAnonymitySet(charts *cache.ChartData, rows *sql.Rows) error {
+	defer closeRows(rows)
 	blocks := charts.Blocks
 	nextHeight := int64(len(blocks.AnonymitySet))
 	endHeight := int64(len(blocks.Height) - 1)

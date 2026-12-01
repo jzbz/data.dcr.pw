@@ -411,3 +411,56 @@ func TestRetrieveBlockSummaryRangeSteppedGuardsStepAndAlloc(t *testing.T) {
 		t.Fatalf("over-allocated slice cap=%d for range 0..1000000 step 1000, want <= 2000", cap(blocks))
 	}
 }
+
+type closeTrackingRows struct {
+	stubRows
+	closed bool
+}
+
+func (r *closeTrackingRows) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestAddressListScanAndAppendAnonymitySetClosesRows(t *testing.T) {
+	var al addressList
+	if err := al.Scan("{DsAddr1,DsAddr2}"); err != nil {
+		t.Fatalf("addressList.Scan failed: %v", err)
+	}
+	if len(al) != 2 || al[0] != "DsAddr1" || al[1] != "DsAddr2" {
+		t.Fatalf("addressList.Scan({DsAddr1,DsAddr2}) = %q, want [DsAddr1 DsAddr2]", []string(al))
+	}
+	if err := al.Scan("{DsSingle}"); err != nil {
+		t.Fatalf("addressList.Scan single failed: %v", err)
+	}
+	if len(al) != 1 || al[0] != "DsSingle" {
+		t.Fatalf("addressList.Scan({DsSingle}) = %q, want [DsSingle]", []string(al))
+	}
+
+	// Verify appendAnonymitySet closes rows even when rows.Scan returns an error.
+	tracked := &closeTrackingRows{
+		stubRows: stubRows{
+			cols: []string{"value", "fund_height", "spend_height", "tree"},
+			data: [][]driver.Value{{"not-an-int64", int64(0), nil, int64(0)}},
+		},
+	}
+	db := sql.OpenDB(&stubConnector{
+		queryFn: func(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+			return tracked, nil
+		},
+	})
+	defer db.Close()
+
+	rows, err := db.QueryContext(context.Background(), "SELECT 1")
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	charts := cache.NewChartData(context.Background(), 0, chaincfg.MainNetParams())
+	charts.Blocks.Height = []uint64{0}
+	if err := appendAnonymitySet(charts, rows); err == nil {
+		t.Fatal("expected scan error from appendAnonymitySet")
+	}
+	if !tracked.closed {
+		t.Fatal("appendAnonymitySet leaked *sql.Rows on scan error without closing it")
+	}
+}
