@@ -550,6 +550,7 @@ func (tp *TicketPool) trim() (int64, PoolDiff) {
 	if tp.tip == 0 || len(tp.diffs) == 0 {
 		return tp.tip, PoolDiff{}
 	}
+	oldTip := tp.tip
 	tp.tip--
 	newMaxCursor := tp.maxCursor()
 	if tp.cursor > newMaxCursor {
@@ -560,6 +561,13 @@ func (tp *TicketPool) trim() (int64, PoolDiff) {
 	// Trim AFTER retreating
 	undo := tp.diffs[len(tp.diffs)-1]
 	tp.diffs = tp.diffs[:len(tp.diffs)-1]
+	if tp.diffDB != nil {
+		if err := tp.diffDB.Update(func(txn *badger.Txn) error {
+			return txn.Delete(uint64Bytes(uint64(oldTip)))
+		}); err != nil {
+			log.Errorf("failed to delete trimmed pool diff at height %d: %v", oldTip, err)
+		}
+	}
 	return tp.tip, undo
 }
 

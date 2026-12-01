@@ -593,3 +593,34 @@ func TestPoolInfoCacheCapacity(t *testing.T) {
 		t.Error("h2 not evicted by SetCapacity")
 	}
 }
+
+func TestTicketPoolTrimDeletesOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	p, err := NewTicketPool(dir, "tp")
+	if err != nil {
+		t.Fatalf("NewTicketPool failed: %v", err)
+	}
+	if err := p.AppendAndAdvancePool(&PoolDiff{In: randomHashSlice(2)}, 1); err != nil {
+		t.Fatalf("append 1 failed: %v", err)
+	}
+	if err := p.AppendAndAdvancePool(&PoolDiff{In: randomHashSlice(2)}, 2); err != nil {
+		t.Fatalf("append 2 failed: %v", err)
+	}
+	newTip, _ := p.Trim()
+	if newTip != 1 {
+		t.Fatalf("expected tip 1 after Trim, got %d", newTip)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Reopening must observe tip 1, not the stale orphaned diff at height 2.
+	p2, err := NewTicketPool(dir, "tp")
+	if err != nil {
+		t.Fatalf("reopen NewTicketPool failed: %v", err)
+	}
+	defer p2.Close()
+	if got := p2.Tip(); got != 1 {
+		t.Fatalf("reopened TicketPool Tip() = %d, want 1 (trimmed diff was not deleted from Badger)", got)
+	}
+}
