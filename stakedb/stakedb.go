@@ -731,7 +731,7 @@ func (db *StakeDatabase) disconnectBlock(neglectCache bool) error {
 
 	// Trim the ticket pool db to the same height as stake.Node
 	var undoDiffs []PoolDiff
-	poolDBTip := db.PoolDB.tip
+	poolDBTip := db.PoolDB.Tip()
 	for poolDBTip > parentBlock.Height() {
 		newTip, undoDiff := db.PoolDB.Trim()
 		undoDiffs = append(undoDiffs, undoDiff)
@@ -920,7 +920,11 @@ func (db *StakeDatabase) PoolInfoBest() *apitypes.TicketPoolInfo {
 	// expiredTickets, expireRevoked := db.expires()
 	db.nodeMtx.RUnlock()
 
-	return db.makePoolInfo(db.poolValue, int64(poolSize), winningTickets, height) // db.calcPoolInfo(liveTickets, winningTickets, height)
+	db.liveTicketMtx.RLock()
+	poolValue := db.poolValue
+	db.liveTicketMtx.RUnlock()
+
+	return db.makePoolInfo(poolValue, int64(poolSize), winningTickets, height) // db.calcPoolInfo(liveTickets, winningTickets, height)
 }
 
 func (db *StakeDatabase) makePoolInfo(poolValue, poolSize int64,
