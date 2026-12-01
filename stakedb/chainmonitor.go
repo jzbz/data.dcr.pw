@@ -129,10 +129,13 @@ func (p *ChainMonitor) switchToSideChain(reorgData *txhelpers.ReorgData) (int32,
 		var block *dcrutil.Block
 		if block, err = p.db.ConnectBlockHash(hash); err != nil {
 			mainTip = int64(p.db.Height())
-			currentBlockHdr, _ := p.db.DBTipBlockHeader()
-			currentBlockHash := currentBlockHdr.BlockHash()
-			return int32(mainTip), &currentBlockHash,
-				fmt.Errorf("error connecting block %v", hash)
+			var currentBlockHashPtr *chainhash.Hash
+			if currentBlockHdr, hdrErr := p.db.DBTipBlockHeader(); hdrErr == nil && currentBlockHdr != nil {
+				currentBlockHash := currentBlockHdr.BlockHash()
+				currentBlockHashPtr = &currentBlockHash
+			}
+			return int32(mainTip), currentBlockHashPtr,
+				fmt.Errorf("error connecting block %v: %w", hash, err)
 		}
 		tipHeight = block.Height()
 		tipHash = block.Hash()
@@ -153,7 +156,11 @@ func (p *ChainMonitor) switchToSideChain(reorgData *txhelpers.ReorgData) (int32,
 // satisfies notification.ReorgHandler, and is registered as a handler in
 // main.go.
 func (p *ChainMonitor) ReorgHandler(reorg *txhelpers.ReorgData) error {
+	if reorg == nil {
+		return fmt.Errorf("nil reorg data received")
+	}
 	p.mtx.Lock()
+	defer p.mtx.Unlock()
 	newHeight, oldHeight := reorg.NewChainHeight, reorg.OldChainHeight
 	newHash, oldHash := reorg.NewChainHead, reorg.OldChainHead
 
@@ -171,10 +178,11 @@ func (p *ChainMonitor) ReorgHandler(reorg *txhelpers.ReorgData) error {
 		log.Errorf("stakeDBTipHeight is %d, expected %d",
 			stakeDBTipHeight, newHeight)
 	}
-	if *stakeDBTipHash != newHash {
-		log.Errorf("stakeDBTipHash is %d, expected %d",
+	if stakeDBTipHash == nil {
+		log.Errorf("stakeDBTipHash is nil, expected %v", newHash)
+	} else if *stakeDBTipHash != newHash {
+		log.Errorf("stakeDBTipHash is %v, expected %v",
 			stakeDBTipHash, newHash)
 	}
-	p.mtx.Unlock()
 	return err
 }
