@@ -561,21 +561,32 @@ loop:
 }
 
 // WebSocketHandler is the http.HandlerFunc for new websocket connections. The
-// connection is registered with the WebSocketHub, and the send/receive loops
-// are launched.
+// connection is registered with the WebSocketHub after the WebSocket handshake
+// succeeds, and the send/receive loops are launched.
 func (psh *PubSubHub) WebSocketHandler(w http.ResponseWriter, r *http.Request) {
-	// Register websocket client.
-	ch := psh.wsHub.NewClientHubSpoke()
-	defer func() {
-		// Close killed first, so the hub's run loop does not wait on this
-		// goroutine if it is presently unregistering this client itself.
-		close(ch.cl.killed)
-		// Unregister the client now rather than when the hub next attempts to
-		// signal it.
-		psh.wsHub.unregisterGoneClient(ch)
-	}()
+	select {
+	case <-psh.wsHub.killed:
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	default:
+	}
 
 	wsHandler := websocket.Handler(func(ws *websocket.Conn) {
+		// Register websocket client only after upgrade succeeds.
+		ch := psh.wsHub.NewClientHubSpoke()
+		if ch == nil {
+			closeWS(ws)
+			return
+		}
+		defer func() {
+			// Close killed first, so the hub's run loop does not wait on this
+			// goroutine if it is presently unregistering this client itself.
+			close(ch.cl.killed)
+			// Unregister the client now rather than when the hub next attempts
+			// to signal it.
+			psh.wsHub.unregisterGoneClient(ch)
+		}()
+
 		// Set the max payload size for this connection.
 		ws.MaxPayloadBytes = psh.wsHub.requestLimit
 

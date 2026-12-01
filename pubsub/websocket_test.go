@@ -129,3 +129,23 @@ func TestClientDisconnectUnregisters(t *testing.T) {
 	ws.Close()
 	waitNumClients(0)
 }
+
+func TestWebSocketHandlerAfterHubStopAndNonWS(t *testing.T) {
+	psh := &PubSubHub{wsHub: NewWebsocketHub()}
+	go psh.wsHub.Run()
+	psh.wsHub.Stop()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/ps", nil)
+		psh.WebSocketHandler(rec, req)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("WebSocketHandler blocked indefinitely on stopped hub / non-websocket request")
+	}
+}

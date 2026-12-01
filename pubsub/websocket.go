@@ -238,16 +238,21 @@ func newClientID() uint64 {
 }
 
 // NewClientHubSpoke registers a connection with the hub, and returns a pointer
-// to the new client data object. Use UnregisterClient on this object to stop
-// signaling messages, and close the signal channel.
+// to the new client data object, or nil if the hub has stopped. Use
+// UnregisterClient on this object to stop signaling messages, and close the
+// signal channel.
 func (wsh *WebsocketHub) NewClientHubSpoke() *clientHubSpoke {
 	c := make(hubSpoke, 16)
 	ch := &clientHubSpoke{
 		cl: newClient(),
 		c:  &c,
 	}
-	wsh.Register <- ch
-	return ch
+	select {
+	case wsh.Register <- ch:
+		return ch
+	case <-wsh.killed:
+		return nil
+	}
 }
 
 // NumClients returns the number of clients connected to the websocket hub.
