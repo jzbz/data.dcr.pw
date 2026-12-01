@@ -41,7 +41,10 @@ func TestChainHash_ScanValue(t *testing.T) {
 		t.Error(err)
 	}
 
-	t.Logf("Scanned hash %v", chScanned) // Scanned TimeDef at 1454954400. Location set to: UTC  <== correct
+	t.Logf("Scanned hash %v", chScanned)
+	if chScanned != ch {
+		t.Errorf("scanned hash %v does not match inserted hash %v", chScanned, ch)
+	}
 }
 
 var (
@@ -51,8 +54,10 @@ var (
 )
 
 const (
-	insertTestingTimestamp = `INSERT INTO testing (timestamp) VALUES ($1) RETURNING id;`
-	selectTestingTimestamp = `SELECT timestamp FROM testing;`
+	insertTestingTimestamp   = `INSERT INTO testing (timestamp) VALUES ($1) RETURNING id;`
+	selectTestingTimestamp   = `SELECT timestamp FROM testing;`
+	insertTestingTimestampTZ = `INSERT INTO testing (timestamptz) VALUES ($1) RETURNING id;`
+	selectTestingTimestampTZ = `SELECT timestamptz FROM testing;`
 )
 
 func TestTimeRoundTripCorrectTimeDef(t *testing.T) {
@@ -275,13 +280,13 @@ func TestTimeTZRoundTripCorrectTimeDef(t *testing.T) {
 		timedef.T.Location()) // Inserting TimeDef at 1454954400. Location set to: UTC
 
 	var id uint64
-	err := sqlDb.QueryRow(insertTestingTimestamp, timedef).Scan(&id)
+	err := sqlDb.QueryRow(insertTestingTimestampTZ, timedef).Scan(&id)
 	if err != nil {
 		t.Error(err)
 	}
 
 	var tsScanned dbtypes.TimeDef
-	err = sqlDb.QueryRow(selectTestingTimestamp).Scan(&tsScanned)
+	err = sqlDb.QueryRow(selectTestingTimestampTZ).Scan(&tsScanned)
 	if err != nil {
 		t.Error(err)
 	}
