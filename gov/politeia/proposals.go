@@ -432,6 +432,9 @@ func (db *ProposalsDB) fetchTicketVoteResults(token string) (*pitypes.ProposalCh
 	if err != nil {
 		return nil, fmt.Errorf("pi client TicketVoteDetails err: %w", err)
 	}
+	if details == nil || details.Vote == nil {
+		return nil, fmt.Errorf("pi client TicketVoteDetails returned nil vote details for %s", token)
+	}
 
 	// Maps the vote bits option to their respective string ID.
 	voteOptsMap := make(map[uint64]string)
@@ -444,6 +447,9 @@ func (db *ProposalsDB) fetchTicketVoteResults(token string) (*pitypes.ProposalCh
 	})
 	if err != nil {
 		return nil, fmt.Errorf("pi client TicketVoteResults err: %w", err)
+	}
+	if tvr == nil {
+		return nil, fmt.Errorf("pi client TicketVoteResults returned nil reply for %s", token)
 	}
 
 	// Parse proposal chart data from the ticket vote results reply and

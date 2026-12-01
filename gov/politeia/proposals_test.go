@@ -1,8 +1,12 @@
 package politeia
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
+
+	piclient "github.com/decred/politeia/politeiawww/client"
 )
 
 func TestPaginateTokens(t *testing.T) {
@@ -132,5 +136,22 @@ func TestPaginateTokens(t *testing.T) {
 				t.Errorf("paginateTokens() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestFetchTicketVoteResultsNilVoteDetails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	pc, err := piclient.New(srv.URL, piclient.Opts{})
+	if err != nil {
+		t.Fatalf("piclient.New error: %v", err)
+	}
+	db := &ProposalsDB{client: pc}
+	if _, err := db.fetchTicketVoteResults("deadbeef"); err == nil {
+		t.Fatal("expected error when TicketVoteDetails returns nil Vote, got nil")
 	}
 }
