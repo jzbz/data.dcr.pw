@@ -74,6 +74,11 @@ func mainCore() int {
 	height := hdr.Height
 	if *end < uint64(height) {
 		height = int32(*end)
+		hash, err = client.GetBlockHash(int64(height))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: GetBlockHash(%d) failed: %v\n", height, err)
+			return 2
+		}
 	}
 
 	params := &chaincfg.MainNetParams

@@ -183,9 +183,10 @@ func MsgTxAtomicSwapsInfo(msgTx *wire.MsgTx, outputSpenders map[uint32]*OutputSp
 		// Sanity check that the provided `spender` actually spends this output.
 		if len(spender.Tx.TxIn) <= int(spender.Vin) {
 			fmt.Println("invalid:", spender.Vin)
+			continue
 		}
 		spendingVin := spender.Tx.TxIn[spender.Vin]
-		if spendingVin.PreviousOutPoint.Hash != hash {
+		if spendingVin.PreviousOutPoint.Hash != hash || spendingVin.PreviousOutPoint.Index != uint32(i) {
 			return nil, fmt.Errorf("invalid tx spending data, %s:%d not spent by %s",
 				hash, i, spendHash)
 		}
