@@ -269,6 +269,12 @@ func (psh *PubSubHub) receiveLoop(ctx context.Context, conn *connection) {
 				break
 			}
 
+			if sig == sigAddressTx {
+				if am, ok := sigMsg.(*pstypes.AddressMessage); ok && am != nil {
+					psh.wsHub.addAddrSub(am.Address, conn.client)
+				}
+			}
+
 			if sig != sigPingAndUserCount {
 				log.Debugf("Client subscribed for: %v.", reqEvent)
 				// Do not error on old clients that try to subscribe to ping
@@ -290,6 +296,12 @@ func (psh *PubSubHub) receiveLoop(ctx context.Context, conn *connection) {
 				log.Debugf("Failed to unsubscribe from: %.40s...", reqEvent)
 				respMsg.Data = "error: " + err.Error()
 				break
+			}
+
+			if sig == sigAddressTx {
+				if am, ok := sigMsg.(*pstypes.AddressMessage); ok && am != nil {
+					psh.wsHub.removeAddrSub(am.Address, conn.client.c)
+				}
 			}
 
 			log.Debugf("Client unsubscribed from: %v.", reqEvent)
@@ -647,6 +659,7 @@ func (psh *PubSubHub) WebSocketHandler(w http.ResponseWriter, r *http.Request) {
 		conn.Wait()
 
 		// Clean up the client's subscriptions.
+		psh.wsHub.removeAllAddrSubs(ch.c, ch.cl)
 		ch.cl.unsubscribeAll()
 	})
 

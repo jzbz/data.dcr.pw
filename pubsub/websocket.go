@@ -74,6 +74,8 @@ func (tl *txList) addTxToBuffer(tx *exptypes.MempoolTx) (readyToSend bool) {
 // If the event loop is running, calling (*WebsocketHub).Stop() will handle it.
 type WebsocketHub struct {
 	clients            map[*hubSpoke]*client
+	addrSubsMtx        sync.RWMutex
+	addrSubs           map[string]map[*hubSpoke]*client
 	numClients         atomic.Value
 	Register           chan *clientHubSpoke
 	Unregister         chan *hubSpoke
@@ -214,6 +216,7 @@ func (c *client) unsubscribeAll() {
 func NewWebsocketHub() *WebsocketHub {
 	return &WebsocketHub{
 		clients:          make(map[*hubSpoke]*client),
+		addrSubs:         make(map[string]map[*hubSpoke]*client),
 		Register:         make(chan *clientHubSpoke),
 		Unregister:       make(chan *hubSpoke),
 		HubRelay:         make(chan pstypes.HubMessage),
@@ -291,6 +294,56 @@ func (wsh *WebsocketHub) unregisterGoneClient(ch *clientHubSpoke) {
 	}
 }
 
+func (wsh *WebsocketHub) addAddrSub(addr string, ch *clientHubSpoke) {
+	wsh.addrSubsMtx.Lock()
+	defer wsh.addrSubsMtx.Unlock()
+	subs := wsh.addrSubs[addr]
+	if subs == nil {
+		subs = make(map[*hubSpoke]*client)
+		wsh.addrSubs[addr] = subs
+	}
+	subs[ch.c] = ch.cl
+}
+
+func (wsh *WebsocketHub) removeAddrSub(addr string, spoke *hubSpoke) {
+	wsh.addrSubsMtx.Lock()
+	defer wsh.addrSubsMtx.Unlock()
+	subs := wsh.addrSubs[addr]
+	if subs == nil {
+		return
+	}
+	delete(subs, spoke)
+	if len(subs) == 0 {
+		delete(wsh.addrSubs, addr)
+	}
+}
+
+func (wsh *WebsocketHub) removeAllAddrSubs(spoke *hubSpoke, cl *client) {
+	cl.mtx.RLock()
+	if len(cl.addrs) == 0 {
+		cl.mtx.RUnlock()
+		return
+	}
+	addrs := make([]string, 0, len(cl.addrs))
+	for addr := range cl.addrs {
+		addrs = append(addrs, addr)
+	}
+	cl.mtx.RUnlock()
+
+	wsh.addrSubsMtx.Lock()
+	defer wsh.addrSubsMtx.Unlock()
+	for _, addr := range addrs {
+		subs := wsh.addrSubs[addr]
+		if subs == nil {
+			continue
+		}
+		delete(subs, spoke)
+		if len(subs) == 0 {
+			delete(wsh.addrSubs, addr)
+		}
+	}
+}
+
 // unregisterClient should only be called from the loop in run().
 func (wsh *WebsocketHub) unregisterClient(c *hubSpoke) {
 	cl, ok := wsh.clients[c]
@@ -301,6 +354,7 @@ func (wsh *WebsocketHub) unregisterClient(c *hubSpoke) {
 		log.Tracef("unknown client")
 		return
 	}
+	wsh.removeAllAddrSubs(c, cl)
 	delete(wsh.clients, c)
 	wsh.setNumClients(len(wsh.clients))
 
@@ -475,6 +529,29 @@ func (wsh *WebsocketHub) Run() {
 					log.Errorf("sigAddressTx did not store a *AddressMessage in Msg.")
 					continue
 				}
+				type addrSubTarget struct {
+					spoke *hubSpoke
+					cl    *client
+				}
+				var targets []addrSubTarget
+				wsh.addrSubsMtx.RLock()
+				if subs := wsh.addrSubs[addrMsg.Address]; len(subs) > 0 {
+					targets = make([]addrSubTarget, 0, len(subs))
+					for spoke, cl := range subs {
+						targets = append(targets, addrSubTarget{spoke: spoke, cl: cl})
+					}
+				}
+				wsh.addrSubsMtx.RUnlock()
+				for _, target := range targets {
+					if _, registered := wsh.clients[target.spoke]; !registered {
+						continue
+					}
+					if !target.cl.isSubscribed(hubMsg) {
+						continue
+					}
+					sendMsg(target.spoke, target.cl, hubMsg)
+				}
+				continue
 			case sigNewTx:
 				log.Tracef("Received sigNewTx")
 				newTx, ok := hubMsg.Msg.(*exptypes.MempoolTx)

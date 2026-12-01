@@ -175,3 +175,60 @@ func TestStoreMPDataPreMarshalsBroadcast(t *testing.T) {
 		t.Fatalf("cached invsMsg = %s, want %s", got, want)
 	}
 }
+
+func TestAddressSubReverseIndexDispatch(t *testing.T) {
+	wsh := NewWebsocketHub()
+	go wsh.Run()
+	defer wsh.Stop()
+
+	const addr = "DsfX4WrSecUwGoRd9B7Lz1JjYssYaVKnjGC"
+	ch1 := wsh.NewClientHubSpoke()
+	ch2 := wsh.NewClientHubSpoke()
+	defer func() {
+		close(ch1.cl.killed)
+		wsh.unregisterGoneClient(ch1)
+		close(ch2.cl.killed)
+		wsh.unregisterGoneClient(ch2)
+	}()
+
+	subMsg := pstypes.HubMessage{
+		Signal: sigAddressTx,
+		Msg:    &pstypes.AddressMessage{Address: addr},
+	}
+	if ok, err := ch1.cl.subscribe(subMsg); !ok || err != nil {
+		t.Fatalf("subscribe failed: ok=%v err=%v", ok, err)
+	}
+	wsh.addAddrSub(addr, ch1)
+
+	wsh.HubRelay <- pstypes.HubMessage{
+		Signal: sigAddressTx,
+		Msg:    &pstypes.AddressMessage{Address: addr, TxHash: "abcd"},
+	}
+
+	select {
+	case got := <-*ch1.c:
+		if got.Signal != sigAddressTx {
+			t.Fatalf("client 1 got signal %v, want sigAddressTx", got.Signal)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("subscribed client 1 did not receive sigAddressTx")
+	}
+
+	select {
+	case got := <-*ch2.c:
+		t.Fatalf("unsubscribed client 2 unexpectedly received %v", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	if err := ch1.cl.unsubscribe(subMsg); err != nil {
+		t.Fatal(err)
+	}
+	wsh.removeAddrSub(addr, ch1.c)
+
+	wsh.addrSubsMtx.RLock()
+	remaining := len(wsh.addrSubs)
+	wsh.addrSubsMtx.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("expected addrSubs map to be empty after unsubscribe, got %d entries", remaining)
+	}
+}
