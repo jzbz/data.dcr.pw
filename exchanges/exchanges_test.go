@@ -6,6 +6,7 @@ package exchanges
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"sync/atomic"
@@ -383,5 +384,71 @@ func TestDecredDEXHandleCandlesMismatchedLengths(t *testing.T) {
 	dcr.handleCandles(candlestickKey("1d"), msg)
 	if len(dcr.candles()) != 0 {
 		t.Fatalf("expected no candle cache stored for malformed response, got %d", len(dcr.candles()))
+	}
+}
+
+func TestExchangeBotRejectsNonFiniteAndNegative(t *testing.T) {
+	bot, err := NewExchangeBot(&ExchangeBotConfig{Index: "USD"})
+	if err != nil {
+		t.Fatalf("NewExchangeBot error: %v", err)
+	}
+	defer func() {
+		for _, ch := range bot.quitChans {
+			close(ch)
+		}
+	}()
+
+	// Seed valid baseline state.
+	validState := &ExchangeState{BaseState: BaseState{Price: 0.0005, Volume: 1000}}
+	bot.Exchanges[Binance].SilentUpdate(CurrencyPairDCRBTC, validState)
+	if err = bot.updateIndices(&IndexUpdate{
+		Token:        Coinbase,
+		CurrencyPair: BTCIndex,
+		Indices:      FiatIndices{"USD": 60000, "BAD_INF": math.Inf(1), "BAD_NAN": math.NaN(), "BAD_NEG": -5},
+	}); err != nil {
+		t.Fatalf("updateIndices valid baseline error: %v", err)
+	}
+	if err = bot.updateExchange(&ExchangeUpdate{
+		Token:        Binance,
+		CurrencyPair: CurrencyPairDCRBTC,
+		State:        validState,
+	}); err != nil {
+		t.Fatalf("updateExchange valid baseline error: %v", err)
+	}
+
+	// Non-finite or negative exchange updates must be rejected and must not
+	// poison the bot price or break JSON serialization.
+	badStates := []*ExchangeState{
+		{BaseState: BaseState{Price: math.NaN(), Volume: 100}},
+		{BaseState: BaseState{Price: math.Inf(1), Volume: 100}},
+		{BaseState: BaseState{Price: -1, Volume: 100}},
+		{BaseState: BaseState{Price: 0.0005, Volume: math.NaN()}},
+		{BaseState: BaseState{Price: 0.0005, Volume: -10}},
+		{BaseState: BaseState{Price: 0.0005, Volume: 100, Change: math.NaN()}},
+	}
+	for i, bad := range badStates {
+		if err = bot.updateExchange(&ExchangeUpdate{
+			Token:        Binance,
+			CurrencyPair: CurrencyPairDCRBTC,
+			State:        bad,
+		}); err == nil {
+			t.Errorf("case %d: expected error for invalid exchange state %+v, got nil", i, bad.BaseState)
+		}
+	}
+
+	if got := bot.Price(); math.IsNaN(got) || math.IsInf(got, 0) || got != 30 {
+		t.Fatalf("bot price poisoned: got %v, want 30", got)
+	}
+	if b := bot.StateBytes(); len(b) == 0 {
+		t.Fatalf("StateBytes empty/broken after rejected non-finite updates")
+	}
+	if _, err = bot.ConvertedState("BAD_INF"); err == nil {
+		t.Errorf("expected error for Inf index rate BAD_INF")
+	}
+	if _, err = bot.ConvertedState("BAD_NAN"); err == nil {
+		t.Errorf("expected error for NaN index rate BAD_NAN")
+	}
+	if _, err = bot.ConvertedState("BAD_NEG"); err == nil {
+		t.Errorf("expected error for negative index rate BAD_NEG")
 	}
 }

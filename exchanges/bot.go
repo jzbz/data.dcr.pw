@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"sort"
@@ -901,8 +902,28 @@ func (bot *ExchangeBot) indexPrice(index CurrencyPair, code string) float64 {
 	return price / nSource
 }
 
+// isFiniteFloat reports whether v is neither NaN nor Inf.
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// isValidExchangeState reports whether the numeric fields of state are finite
+// and non-negative where required (Price, Volume, BaseVolume).
+func isValidExchangeState(state *ExchangeState) bool {
+	if state == nil {
+		return false
+	}
+	return isFiniteFloat(state.Price) && state.Price >= 0 &&
+		isFiniteFloat(state.Volume) && state.Volume >= 0 &&
+		isFiniteFloat(state.BaseVolume) && state.BaseVolume >= 0 &&
+		isFiniteFloat(state.Change)
+}
+
 // updateExchange processes an update from a Decred-{Asset} Exchange.
 func (bot *ExchangeBot) updateExchange(update *ExchangeUpdate) error {
+	if update == nil || !isValidExchangeState(update.State) {
+		return fmt.Errorf("invalid exchange state update")
+	}
 	bot.mtx.Lock()
 	defer bot.mtx.Unlock()
 	if update.State.Candlesticks != nil {
@@ -924,14 +945,23 @@ func (bot *ExchangeBot) updateExchange(update *ExchangeUpdate) error {
 // updateIndices processes an update from an {Bitcoin, USDT} index source,
 // essentially a map pairing currency codes to bitcoin or usdt prices.
 func (bot *ExchangeBot) updateIndices(update *IndexUpdate) error {
+	if update == nil {
+		return fmt.Errorf("nil index update")
+	}
+	cleanIndices := make(FiatIndices, len(update.Indices))
+	for code, price := range update.Indices {
+		if isFiniteFloat(price) && price > 0 {
+			cleanIndices[code] = price
+		}
+	}
 	bot.mtx.Lock()
 	defer bot.mtx.Unlock()
 	if bot.indexMap[update.Token] == nil {
 		bot.indexMap[update.Token] = make(map[CurrencyPair]FiatIndices)
 	}
 
-	bot.indexMap[update.Token][update.CurrencyPair] = update.Indices
-	price, hasCode := update.Indices[bot.config.Index]
+	bot.indexMap[update.Token][update.CurrencyPair] = cleanIndices
+	price, hasCode := cleanIndices[bot.config.Index]
 	if hasCode {
 		if bot.currentState.FiatIndices[update.Token] == nil {
 			bot.currentState.FiatIndices[update.Token] = make(map[CurrencyPair]*ExchangeState)

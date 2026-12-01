@@ -895,8 +895,8 @@ func (coinbase *CoinbaseExchange) refresh(mkt CurrencyPair, requests *requests) 
 	indices := make(FiatIndices)
 	for code, floatStr := range response.Data.Rates {
 		price, err := strconv.ParseFloat(floatStr, 64)
-		if err != nil {
-			coinbase.fail(fmt.Sprintf("%s: Failed to parse float for index %s. Given %s", mkt, code, floatStr), err)
+		if err != nil || !isFiniteFloat(price) || price <= 0 {
+			coinbase.fail(fmt.Sprintf("%s: Failed to parse valid positive float for index %s. Given %s", mkt, code, floatStr), err)
 			continue
 		}
 		indices[code] = price
