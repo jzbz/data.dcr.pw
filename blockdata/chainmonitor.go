@@ -130,7 +130,6 @@ func (p *chainMonitor) ReorgHandler(reorg *txhelpers.ReorgData) error {
 	// Collect data for the new best block.
 	msgBlock, blockData, err := p.collect(&newHash)
 	if err != nil {
-		reorg.WG.Done()
 		return fmt.Errorf("ReorgHandler: Failed to collect data for block %v: %v", newHash, err)
 	}
 
