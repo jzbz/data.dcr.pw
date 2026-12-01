@@ -5,6 +5,7 @@ package insight
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/decred/dcrd/chaincfg/chainhash"
 	"github.com/decred/dcrd/chaincfg/v3"
+	chainjson "github.com/decred/dcrd/rpc/jsonrpc/types/v4"
 	"github.com/decred/dcrd/wire"
 	"github.com/go-chi/chi/v5"
 
@@ -273,6 +275,8 @@ type insightBlockDataStub struct {
 	utxoFn   func(ctx context.Context, addr string) ([]*dbtypes.AddressTxnOutput, bool, error)
 	addrTxFn func(ctx context.Context, addrs []string, recent int64) ([]chainhash.Hash, []chainhash.Hash, error)
 	balFn    func(ctx context.Context, addr string) (*dbtypes.AddressBalance, bool, error)
+	rawTxFn  func(ctx context.Context, txid *chainhash.Hash) (*chainjson.TxRawResult, error)
+	blkSumFn func(ctx context.Context, min, max int64, limit int) ([]dbtypes.BlockDataBasic, error)
 }
 
 func (s *insightBlockDataStub) Height() int64 { return s.height }
@@ -290,6 +294,21 @@ func (s *insightBlockDataStub) AddressBalance(ctx context.Context, addr string) 
 		return s.balFn(ctx, addr)
 	}
 	return &dbtypes.AddressBalance{}, false, nil
+}
+func (s *insightBlockDataStub) GetRawTransactionVerbose(ctx context.Context, txid *chainhash.Hash) (*chainjson.TxRawResult, error) {
+	if s.rawTxFn != nil {
+		return s.rawTxFn(ctx, txid)
+	}
+	return &chainjson.TxRawResult{Txid: txid.String()}, nil
+}
+func (s *insightBlockDataStub) BlockSummaryTimeRange(ctx context.Context, min, max int64, limit int) ([]dbtypes.BlockDataBasic, error) {
+	if s.blkSumFn != nil {
+		return s.blkSumFn(ctx, min, max, limit)
+	}
+	return nil, nil
+}
+func (s *insightBlockDataStub) SpendDetailsForFundingTx(context.Context, string) ([]*apitypes.SpendByFundingHash, error) {
+	return nil, nil
 }
 
 type insightMempoolStub struct {
@@ -387,5 +406,87 @@ func TestGetAddressInfoUnconfirmedSelfChangeBalance(t *testing.T) {
 	}
 	if got := strings.TrimSpace(rr.Body.String()); got != "-700000000" {
 		t.Fatalf("unconfirmedBalanceSat = %s, want -700000000", got)
+	}
+}
+
+func TestGetAddressesTxnPaginationTimeAndBlockSummaryMoreTs(t *testing.T) {
+	const addr = "DsZQaCQES5vh3JmcyyFokJYz3aSw8Sm1dsQ"
+
+	unconfTx := wire.NewMsgTx()
+	unconfTx.AddTxOut(&wire.TxOut{Value: 100})
+	unconfHash := unconfTx.TxHash()
+
+	confTx := wire.NewMsgTx()
+	confTx.AddTxOut(&wire.TxOut{Value: 200})
+	confHash := confTx.TxHash()
+
+	const unconfTime = int64(1700000999)
+	const confTime = int64(1600000123)
+
+	stub := &insightBlockDataStub{
+		height: 100,
+		addrTxFn: func(context.Context, []string, int64) ([]chainhash.Hash, []chainhash.Hash, error) {
+			return []chainhash.Hash{confHash}, nil, nil
+		},
+		rawTxFn: func(_ context.Context, txid *chainhash.Hash) (*chainjson.TxRawResult, error) {
+			if txid.IsEqual(&confHash) {
+				return &chainjson.TxRawResult{Txid: confHash.String(), Time: confTime, Blocktime: confTime, Confirmations: 10}, nil
+			}
+			return &chainjson.TxRawResult{Txid: unconfHash.String(), Time: 0}, nil
+		},
+		blkSumFn: func(context.Context, int64, int64, int) ([]dbtypes.BlockDataBasic, error) {
+			return []dbtypes.BlockDataBasic{
+				{Height: 102, Time: dbtypes.TimeDef{T: time.Unix(1700000300, 0).UTC()}},
+				{Height: 101, Time: dbtypes.TimeDef{T: time.Unix(1700000200, 0).UTC()}},
+				{Height: 100, Time: dbtypes.TimeDef{T: time.Unix(1700000100, 0).UTC()}},
+			}, nil
+		},
+	}
+	mp := &insightMempoolStub{
+		fn: func(string) (*txhelpers.AddressOutpoints, int64, error) {
+			return &txhelpers.AddressOutpoints{
+				Address:   addr,
+				Outpoints: []*wire.OutPoint{{Hash: unconfHash, Index: 0}},
+				TxnsStore: txhelpers.TxnsStore{
+					unconfHash: &txhelpers.TxWithBlockData{Tx: unconfTx, BlockHeight: 0, MemPoolTime: unconfTime},
+				},
+			}, 1, nil
+		},
+	}
+	iapi := NewInsightAPI(nil, stub, chaincfg.MainNetParams(), mp, "", apitypes.NewStatus(100, 1, 1, "test", "mainnet"))
+
+	// 1. Paginating with from=1&to=2 selects the confirmed tx; its timestamp must NOT be overwritten by unconfTime.
+	mux := chi.NewRouter()
+	mux.With(m.AddressPathCtxN(10), FromToPaginationCtx).Get("/addrs/{address}/txs", iapi.getAddressesTxn)
+	mux.With(BlockDateLimitQueryCtx).Get("/blocks", iapi.getBlockSummaryByTime)
+
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/addrs/"+addr+"/txs?from=1&to=2&noAsm=1&noScriptSig=1&noSpent=1", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("getAddressesTxn status = %d: %s", rr.Code, rr.Body.String())
+	}
+	var txResp struct {
+		Items []apitypes.InsightTx `json:"items"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &txResp); err != nil {
+		t.Fatalf("unmarshal txResp: %v", err)
+	}
+	if len(txResp.Items) != 1 || txResp.Items[0].Time != confTime {
+		t.Fatalf("confirmed tx time corrupted by pagination offset: got %+v, want Time=%d", txResp.Items, confTime)
+	}
+
+	// 2. getBlockSummaryByTime with limit=2 must populate Pagination.MoreTs with oldest returned block time (1700000200), not 0.
+	rr2 := httptest.NewRecorder()
+	mux.ServeHTTP(rr2, httptest.NewRequest(http.MethodGet, "/blocks?blockDate=2023-11-14&limit=2", nil))
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("getBlockSummaryByTime status = %d: %s", rr2.Code, rr2.Body.String())
+	}
+	var blkResp apitypes.InsightBlocksSummaryResult
+	if err := json.Unmarshal(rr2.Body.Bytes(), &blkResp); err != nil {
+		t.Fatalf("unmarshal blkResp: %v", err)
+	}
+	if !blkResp.Pagination.More || blkResp.Pagination.MoreTs != 1700000200 {
+		t.Fatalf("unexpected Pagination: got More=%v MoreTs=%d, want More=true MoreTs=1700000200",
+			blkResp.Pagination.More, blkResp.Pagination.MoreTs)
 	}
 }

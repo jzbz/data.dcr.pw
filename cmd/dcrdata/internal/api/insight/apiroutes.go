@@ -950,8 +950,9 @@ func (iapi *InsightApi) getAddressesTxn(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 
-		if i < len(UnconfirmedTxTimes) {
-			txOld.Time = UnconfirmedTxTimes[i]
+		origIdx := int(from) + i
+		if origIdx < len(UnconfirmedTxTimes) {
+			txOld.Time = UnconfirmedTxTimes[origIdx]
 		}
 		txsOld = append(txsOld, txOld)
 	}
@@ -1176,7 +1177,7 @@ func (iapi *InsightApi) getBlockSummaryByTime(w http.ResponseWriter, r *http.Req
 			}
 			outputBlockSummary = append(outputBlockSummary, block)
 			blockTime := block.Time.UNIX()
-			if blockTime < summaryOutput.Pagination.MoreTs {
+			if i == 0 || blockTime < summaryOutput.Pagination.MoreTs {
 				summaryOutput.Pagination.MoreTs = blockTime
 			}
 		}
