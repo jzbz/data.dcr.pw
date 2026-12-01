@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/decred/dcrd/chaincfg/v3"
@@ -226,4 +227,23 @@ func TestRefreshRCIVersion(t *testing.T) {
 	if v := tracker.Version(); v != 6 {
 		t.Fatalf("version changed after a failed refresh: %d", v)
 	}
+}
+
+func TestVoteTrackerConcurrentRefreshRace(t *testing.T) {
+	tracker, err := NewVoteTracker(chaincfg.MainNetParams(), dataSourceStub{}, counter)
+	if err != nil {
+		t.Fatalf("NewVoteTracker error: %v", err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				tracker.Refresh()
+				_ = tracker.Summary()
+			}
+		}()
+	}
+	wg.Wait()
 }

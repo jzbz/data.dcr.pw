@@ -107,6 +107,7 @@ type voteCount struct {
 // Summary method.
 type VoteTracker struct {
 	mtx            sync.RWMutex
+	refreshMtx     sync.Mutex
 	node           VoteDataSource
 	voteCounter    voteCounter
 	countCache     map[string]*voteCount
@@ -184,6 +185,9 @@ func NewVoteTracker(params *chaincfg.Params, node VoteDataSource, counter voteCo
 // goroutine. All VoteTracker updating and mutex locking is handled within
 // VoteTracker.update.
 func (tracker *VoteTracker) Refresh() {
+	tracker.refreshMtx.Lock()
+	defer tracker.refreshMtx.Unlock()
+
 	voteInfo, err := tracker.refreshRCI()
 	if err != nil {
 		log.Errorf("VoteTracker.Refresh -> refreshRCI: %v", err)
@@ -263,8 +267,11 @@ func rciBlocks(voteInfo *chainjson.GetVoteInfoResult) int64 {
 // block's data. Otherwise, request all BlockUpgradeNumToCheck.
 func (tracker *VoteTracker) fetchBlocks(voteInfo *chainjson.GetVoteInfoResult) ([]int32, uint32, error) {
 	blocksToRequest := 1
+	tracker.mtx.RLock()
+	ringHeight := tracker.ringHeight
+	tracker.mtx.RUnlock()
 	// If this isn't the next block, request them all again
-	if voteInfo.CurrentHeight < 0 || voteInfo.CurrentHeight != tracker.ringHeight+1 {
+	if voteInfo.CurrentHeight < 0 || voteInfo.CurrentHeight != ringHeight+1 {
 		blocksToRequest = int(tracker.params.BlockUpgradeNumToCheck)
 	}
 	r, err := tracker.node.GetStakeVersions(context.TODO(), voteInfo.Hash, int32(blocksToRequest))
