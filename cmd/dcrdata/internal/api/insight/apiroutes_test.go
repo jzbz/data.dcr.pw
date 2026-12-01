@@ -490,3 +490,72 @@ func TestGetAddressesTxnPaginationTimeAndBlockSummaryMoreTs(t *testing.T) {
 			blkResp.Pagination.More, blkResp.Pagination.MoreTs)
 	}
 }
+
+func TestGetAddressesTxnOutputReconciliation(t *testing.T) {
+	const addr = "DsZQaCQES5vh3JmcyyFokJYz3aSw8Sm1dsQ"
+
+	txConfirmedKept := wire.NewMsgTx()
+	txConfirmedKept.AddTxOut(&wire.TxOut{Value: 100})
+	hashKept := txConfirmedKept.TxHash()
+
+	txConfirmedSpent := wire.NewMsgTx()
+	txConfirmedSpent.AddTxOut(&wire.TxOut{Value: 200})
+	hashSpent := txConfirmedSpent.TxHash()
+
+	txUnconfNew := wire.NewMsgTx()
+	txUnconfNew.AddTxOut(&wire.TxOut{Value: 300})
+	hashUnconfNew := txUnconfNew.TxHash()
+
+	txSpender := wire.NewMsgTx()
+	txSpender.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Hash: hashSpent, Index: 0}})
+	hashSpender := txSpender.TxHash()
+
+	stub := &insightBlockDataStub{
+		height: 100,
+		utxoFn: func(context.Context, string) ([]*dbtypes.AddressTxnOutput, bool, error) {
+			return []*dbtypes.AddressTxnOutput{
+				{Address: addr, TxHash: dbtypes.ChainHash(hashKept), Vout: 0, Atoms: 100, Height: 90},
+				{Address: addr, TxHash: dbtypes.ChainHash(hashSpent), Vout: 0, Atoms: 200, Height: 95},
+			}, false, nil
+		},
+	}
+	mp := &insightMempoolStub{
+		fn: func(string) (*txhelpers.AddressOutpoints, int64, error) {
+			return &txhelpers.AddressOutpoints{
+				Address: addr,
+				Outpoints: []*wire.OutPoint{
+					{Hash: hashKept, Index: 0},      // duplicate of confirmed UTXO
+					{Hash: hashUnconfNew, Index: 0}, // new unconfirmed UTXO
+				},
+				PrevOuts: []txhelpers.PrevOut{
+					{PreviousOutpoint: &wire.OutPoint{Hash: hashSpent, Index: 0}, TxSpending: hashSpender, InputIndex: 0},
+				},
+				TxnsStore: txhelpers.TxnsStore{
+					hashKept:      &txhelpers.TxWithBlockData{Tx: txConfirmedKept, BlockHeight: 0, MemPoolTime: 10},
+					hashUnconfNew: &txhelpers.TxWithBlockData{Tx: txUnconfNew, BlockHeight: 0, MemPoolTime: 20},
+					hashSpender:   &txhelpers.TxWithBlockData{Tx: txSpender, BlockHeight: 0, MemPoolTime: 30},
+				},
+			}, 2, nil
+		},
+	}
+	iapi := NewInsightAPI(nil, stub, chaincfg.MainNetParams(), mp, "", nil)
+	mux := chi.NewRouter()
+	mux.With(m.AddressPathCtxN(1)).Get("/addr/{address}/utxo", iapi.getAddressesTxnOutput)
+
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/addr/"+addr+"/utxo", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rr.Code, rr.Body.String())
+	}
+	var got []apitypes.AddressTxnOutput
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 UTXOs (unconfNew + confirmedKept), got %d: %+v", len(got), got)
+	}
+	if got[0].TxnID != hashUnconfNew.String() || got[1].TxnID != hashKept.String() {
+		t.Fatalf("unexpected UTXOs: got [%s, %s], want [%s, %s]",
+			got[0].TxnID, got[1].TxnID, hashUnconfNew.String(), hashKept.String())
+	}
+}

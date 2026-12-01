@@ -461,8 +461,19 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 		}
 
 		if unconfirmedTxnOutputs != nil {
+			type confirmedOutpointKey struct {
+				txHash dbtypes.ChainHash
+				vout   uint32
+			}
+			var confirmedSet map[confirmedOutpointKey]struct{}
+			if len(unconfirmedTxnOutputs.Outpoints) > 0 && len(confirmedTxnOutputs) > 0 {
+				confirmedSet = make(map[confirmedOutpointKey]struct{}, len(confirmedTxnOutputs))
+				for _, utxo := range confirmedTxnOutputs {
+					confirmedSet[confirmedOutpointKey{txHash: utxo.TxHash, vout: utxo.Vout}] = struct{}{}
+				}
+			}
+
 			// Add any relevant mempool transaction outputs to the UTXO set.
-		FUNDING_TX_DUPLICATE_CHECK:
 			for _, f := range unconfirmedTxnOutputs.Outpoints {
 				fundingTx, ok := unconfirmedTxnOutputs.TxnsStore[f.Hash]
 				if !ok {
@@ -478,10 +489,8 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 				// process should correctly update these.  Until we sort out why we
 				// need to do one more search on utxo and do not add if this is
 				// already in the list as a confirmed tx.
-				for _, utxo := range confirmedTxnOutputs {
-					if utxo.Vout == f.Index && utxo.TxHash == dbtypes.ChainHash(f.Hash) {
-						continue FUNDING_TX_DUPLICATE_CHECK
-					}
+				if _, exists := confirmedSet[confirmedOutpointKey{txHash: dbtypes.ChainHash(f.Hash), vout: f.Index}]; exists {
+					continue
 				}
 
 				newInflightUTXOs++
@@ -530,8 +539,13 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 		confirmedTxnOutputs = nil // Go GC, go!
 
 		// Search for items in mempool that spend one of these UTXOs and remove
-		// them from the set.
-		if unconfirmedTxnOutputs != nil {
+		// them from the set in O(M + N).
+		if unconfirmedTxnOutputs != nil && len(unconfirmedTxnOutputs.PrevOuts) > 0 {
+			type spentOutpointKey struct {
+				txid string
+				vout uint32
+			}
+			spent := make(map[spentOutpointKey]struct{}, len(unconfirmedTxnOutputs.PrevOuts))
 			for _, f := range unconfirmedTxnOutputs.PrevOuts {
 				spendingTx, ok := unconfirmedTxnOutputs.TxnsStore[f.TxSpending]
 				if !ok {
@@ -542,17 +556,24 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 					apiLog.Errorf("A transaction spending the outpoint of an unconfirmed transaction is unexpectedly confirmed.")
 					continue
 				}
-
-				var garbage []int
-				for g, utxo := range txnOutputs {
-					if utxo.Vout == f.PreviousOutpoint.Index && utxo.TxnID == f.PreviousOutpoint.Hash.String() {
+				spent[spentOutpointKey{
+					txid: f.PreviousOutpoint.Hash.String(),
+					vout: f.PreviousOutpoint.Index,
+				}] = struct{}{}
+			}
+			if len(spent) > 0 {
+				kept := txnOutputs[:0]
+				for _, utxo := range txnOutputs {
+					if _, isSpent := spent[spentOutpointKey{txid: utxo.TxnID, vout: utxo.Vout}]; isSpent {
 						apiLog.Trace("Removing an unconfirmed spent UTXO.")
-						garbage = append(garbage, g)
+						continue
 					}
+					kept = append(kept, utxo)
 				}
-
-				// Remove entries from the end to the beginning of the slice.
-				txnOutputs = removeSliceElements(txnOutputs, garbage)
+				for k := len(kept); k < len(txnOutputs); k++ {
+					txnOutputs[k] = nil
+				}
+				txnOutputs = kept
 			}
 		}
 	}
