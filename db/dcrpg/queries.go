@@ -1250,7 +1250,10 @@ func setPoolStatusForTickets(db *sql.DB, ticketDbIDs []uint64, poolStatuses []db
 			ticketDbID, poolStatuses[i])
 		if err != nil {
 			_ = stmt.Close()
-			return 0, dbtx.Rollback()
+			if rbErr := dbtx.Rollback(); rbErr != nil {
+				log.Errorf("Rollback failed: %v", rbErr)
+			}
+			return 0, err
 		}
 		totalTicketsUpdated += rowsAffected[i]
 		if rowsAffected[i] != 1 {
@@ -1292,7 +1295,10 @@ func SetPoolStatusForTicketsByHash(db *sql.DB, tickets []string,
 			ticket, poolStatuses[i])
 		if err != nil {
 			_ = stmt.Close()
-			return 0, dbtx.Rollback()
+			if rbErr := dbtx.Rollback(); rbErr != nil {
+				log.Errorf("Rollback failed: %v", rbErr)
+			}
+			return 0, err
 		}
 		totalTicketsUpdated += rowsAffected[i]
 		if rowsAffected[i] != 1 {
@@ -1334,7 +1340,10 @@ func setSpendingForTickets(db *sql.DB, ticketDbIDs, spendDbIDs []uint64,
 			ticketDbID, blockHeights[i], spendDbIDs[i], spendTypes[i], poolStatuses[i])
 		if err != nil {
 			_ = stmt.Close()
-			return 0, dbtx.Rollback()
+			if rbErr := dbtx.Rollback(); rbErr != nil {
+				log.Errorf("Rollback failed: %v", rbErr)
+			}
+			return 0, err
 		}
 		totalTicketsUpdated += rowsAffected[i]
 		if rowsAffected[i] != 1 {

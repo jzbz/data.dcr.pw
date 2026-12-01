@@ -352,3 +352,36 @@ func TestAnonymitySetEmptyAndAheadNoUnderflow(t *testing.T) {
 		t.Fatalf("appendAnonymitySet(ahead) returned error: %v", err)
 	}
 }
+
+func TestSetTicketsPreservesSQLErrorOnRollback(t *testing.T) {
+	txPool := &stubTx{}
+	dbPool := sql.OpenDB(&stubConnector{
+		beginFn:   func() (driver.Tx, error) { return txPool, nil },
+		prepareFn: func(string) (driver.Stmt, error) { return &stubStmt{}, nil },
+	})
+	defer dbPool.Close()
+
+	_, err := setPoolStatusForTickets(dbPool, []uint64{1}, []dbtypes.TicketPoolStatus{dbtypes.PoolStatusVoted})
+	if err == nil {
+		t.Fatal("setPoolStatusForTickets swallowed SQL exec error after successful rollback")
+	}
+	if !txPool.rolledBack {
+		t.Fatal("setPoolStatusForTickets did not roll back transaction")
+	}
+
+	txSpend := &stubTx{}
+	dbSpend := sql.OpenDB(&stubConnector{
+		beginFn:   func() (driver.Tx, error) { return txSpend, nil },
+		prepareFn: func(string) (driver.Stmt, error) { return &stubStmt{}, nil },
+	})
+	defer dbSpend.Close()
+
+	_, err = setSpendingForTickets(dbSpend, []uint64{1}, []uint64{2}, []int64{10},
+		[]dbtypes.TicketSpendType{dbtypes.TicketVoted}, []dbtypes.TicketPoolStatus{dbtypes.PoolStatusVoted})
+	if err == nil {
+		t.Fatal("setSpendingForTickets swallowed SQL exec error after successful rollback")
+	}
+	if !txSpend.rolledBack {
+		t.Fatal("setSpendingForTickets did not roll back transaction")
+	}
+}
