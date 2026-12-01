@@ -241,3 +241,28 @@ func TestGenerateRPCKeyPair(t *testing.T) {
 		t.Fatal("Zero length key")
 	}
 }
+
+func TestLoadConfigCertAndKeyEnvTags(t *testing.T) {
+	flag.Parse()
+	origArgs := os.Args
+	t.Cleanup(func() { os.Args = origArgs })
+	os.Args = os.Args[:1]
+	t.Setenv("DCRRATES_APPDIR_PATH", t.TempDir())
+	t.Setenv("DCRRATES_EXCHANGE_EXPIRY", "15m")
+	t.Setenv("DCRRATES_CERT_PATH", "/tmp/rates.cert")
+	t.Setenv("DCRRATES_KEY_PATH", "/tmp/rates.key")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	if cfg.ExchangeExpiry != "15m" {
+		t.Errorf("ExchangeExpiry = %q, want 15m", cfg.ExchangeExpiry)
+	}
+	if cfg.CertificatePath != "/tmp/rates.cert" {
+		t.Errorf("CertificatePath = %q, want /tmp/rates.cert", cfg.CertificatePath)
+	}
+	if cfg.KeyPath != "/tmp/rates.key" {
+		t.Errorf("KeyPath = %q, want /tmp/rates.key", cfg.KeyPath)
+	}
+}

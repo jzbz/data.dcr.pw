@@ -37,8 +37,8 @@ type config struct {
 	ExchangeCurrency  string   `long:"exchange-currency" description:"The default {bitcoin, usdt} price index. A 3-letter currency code." env:"DCRRATES_EXCHANGE_INDEX"`
 	ExchangeRefresh   string   `long:"exchange-refresh" description:"Time between API calls for exchange data. See (ExchangeBotConfig).DataExpiry." env:"DCRRATES_EXCHANGE_REFRESH"`
 	ExchangeExpiry    string   `long:"exchange-expiry" description:"Maximum age before exchange data is discarded. See (ExchangeBotConfig).RequestExpiry." env:"DCRRATES_EXCHANGE_EXPIRY"`
-	CertificatePath   string   `long:"tlscert" description:"Path to the TLS certificate. Will be created if it doesn't already exist. ([appdir]/rpc.cert)" env:"DCRRATES_EXCHANGE_EXPIRY"`
-	KeyPath           string   `long:"tlskey" description:"Path to the TLS key. Will be created if it doesn't already exist. ([appdir]/rpc.key)" env:"DCRRATES_EXCHANGE_EXPIRY"`
+	CertificatePath   string   `long:"tlscert" description:"Path to the TLS certificate. Will be created if it doesn't already exist. ([appdir]/rpc.cert)" env:"DCRRATES_CERT_PATH"`
+	KeyPath           string   `long:"tlskey" description:"Path to the TLS key. Will be created if it doesn't already exist. ([appdir]/rpc.key)" env:"DCRRATES_KEY_PATH"`
 	AltDNSNames       []string `long:"altdnsnames" description:"Specify additional dns names to use when generating the rpc server certificate" env:"DCRRATES_ALT_DNSNAMES" env-delim:","`
 }
 
