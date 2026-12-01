@@ -462,7 +462,7 @@ func (d *AddressCacheItem) HistoryChart(addrChart dbtypes.HistoryChart, chartGro
 	d.mtx.RLock()
 	defer d.mtx.RUnlock()
 
-	if int(chartGrouping) >= dbtypes.NumIntervals {
+	if chartGrouping < 0 || int(chartGrouping) >= dbtypes.NumIntervals {
 		log.Errorf("Invalid chart grouping: %v", chartGrouping)
 		return nil, nil
 	}
@@ -993,24 +993,35 @@ func (ac *AddressCache) NumAddresses() int {
 }
 
 func (ac *AddressCache) purgeRowsToFit(numRows int) (haveSpace bool) {
+	return ac.purgeRowsToFitFor(numRows, "", true)
+}
+
+func (ac *AddressCache) purgeRowsToFitFor(numRows int, keepAddr string, addingNew bool) (haveSpace bool) {
 	if ac.cap < 1 || ac.capAddr < 1 {
 		return false
 	}
 
-	// First purge to meet address capacity when adding 1 new address.
+	maxAddrs := ac.capAddr
+	if addingNew {
+		maxAddrs = ac.capAddr - 1
+	}
+
+	// First purge to meet address capacity.
 	addrsCached := len(ac.a)
 clearingaddrs:
-	for addrsCached >= ac.capAddr {
+	for addrsCached > maxAddrs {
+		evicted := false
 		for a := range ac.a {
-			// Never purge the data for the project fund address.
-			if a == ac.ProjectAddress {
-				if len(ac.a) == 1 {
-					break clearingaddrs
-				}
+			// Never purge the project fund address or the entry being updated.
+			if a == ac.ProjectAddress || (keepAddr != "" && a == keepAddr) {
 				continue
 			}
 			delete(ac.a, a)
+			evicted = true
 			break // recheck addrsCached
+		}
+		if !evicted {
+			break clearingaddrs
 		}
 		addrsCached = len(ac.a)
 	}
@@ -1018,15 +1029,15 @@ clearingaddrs:
 	// If the cache is at or above row capacity, remove cache items to make room
 	// for the given number of rows. The totals are adjusted as items are
 	// removed rather than recounted, and the loop ends when no item with rows
-	// other than the project fund address remains.
+	// other than the project fund address (or keepAddr) remains.
 	addrsCached, cacheSize, _ := ac.length()
 	for a, aaci := range ac.a {
 		if cacheSize == 0 || cacheSize+numRows <= ac.cap {
 			break
 		}
-		// Nothing much to clear for this cached item, and never purge the data
-		// for the project fund address.
-		if len(aaci.rows) == 0 || a == ac.ProjectAddress {
+		// Nothing much to clear for this cached item, and never purge the
+		// project fund address or the entry currently being updated.
+		if len(aaci.rows) == 0 || a == ac.ProjectAddress || (keepAddr != "" && a == keepAddr) {
 			continue
 		}
 		cacheSize -= len(aaci.rows)
@@ -1034,7 +1045,7 @@ clearingaddrs:
 		delete(ac.a, a)
 	}
 
-	return cacheSize+numRows <= ac.cap && addrsCached < ac.capAddr // addrsCached+1 <= ac.capAddr
+	return cacheSize+numRows <= ac.cap && addrsCached <= maxAddrs
 }
 
 func (ac *AddressCache) addCacheItem(addr string, aci *AddressCacheItem) (success bool) {
@@ -1049,7 +1060,7 @@ func (ac *AddressCache) addCacheItem(addr string, aci *AddressCacheItem) (succes
 	if aci0 != nil {
 		alreadyStored = len(aci0.rows)
 	}
-	haveSpace := ac.purgeRowsToFit(len(aci.rows) - alreadyStored)
+	haveSpace := ac.purgeRowsToFitFor(len(aci.rows)-alreadyStored, addr, aci0 == nil)
 	if haveSpace {
 		ac.a[addr] = aci
 		log.Tracef("Added new AddressCacheItem: %s", addr)
@@ -1086,8 +1097,8 @@ func (ac *AddressCache) setCacheItemRows(addr string, rows []*dbtypes.AddressRow
 		return
 	}
 
-	// Try to clear space from the cache for these rows.
-	haveSpace := ac.purgeRowsToFit(len(rows) - alreadyStored)
+	// Try to clear space from the cache for these rows without evicting addr.
+	haveSpace := ac.purgeRowsToFitFor(len(rows)-alreadyStored, addr, false)
 	if haveSpace {
 		aci.rows = rows
 		updated = true
@@ -1121,7 +1132,7 @@ func (ac *AddressCache) StoreHistoryChart(addr string, addrChart dbtypes.History
 		return false
 	}
 
-	if int(chartGrouping) >= dbtypes.NumIntervals {
+	if chartGrouping < 0 || int(chartGrouping) >= dbtypes.NumIntervals {
 		log.Errorf("Invalid chart grouping: %v", chartGrouping)
 		return false
 	}

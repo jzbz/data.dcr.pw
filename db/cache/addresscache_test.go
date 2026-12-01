@@ -201,3 +201,27 @@ func TestAddressCache_purgeRowsToFit(t *testing.T) {
 		t.Errorf("expected only the item with rows to be purged, have %d addresses", len(ac.a))
 	}
 }
+
+func TestAddressCacheNoSelfEvictAndNegativeGrouping(t *testing.T) {
+	// 1. Updating rows on the sole cached address at capAddr=1 must not evict itself.
+	ac := NewAddressCache(10, 1, 1000)
+	blk := &BlockID{Height: 10, Hash: chainhash.Hash{1}}
+	ac.StoreBalance("addr1", &dbtypes.AddressBalance{Address: "addr1"}, blk)
+
+	rows := []*dbtypes.AddressRowCompact{{Address: "addr1", Value: 100}}
+	if !ac.StoreRowsCompact("addr1", rows, blk) {
+		t.Fatal("StoreRowsCompact returned false for addr1 within row cap")
+	}
+	gotRows, _ := ac.Rows("addr1")
+	if len(gotRows) != 1 {
+		t.Fatalf("addr1 was self-evicted during StoreRowsCompact: got %d rows, want 1", len(gotRows))
+	}
+
+	// 2. Negative TimeBasedGrouping must not panic in HistoryChart or StoreHistoryChart.
+	if ok := ac.StoreHistoryChart("addr1", dbtypes.TxsType, dbtypes.TimeBasedGrouping(-1), &dbtypes.ChartsData{}, blk); ok {
+		t.Fatal("StoreHistoryChart accepted negative grouping")
+	}
+	if cd, _ := ac.HistoryChart("addr1", dbtypes.TxsType, dbtypes.TimeBasedGrouping(-1)); cd != nil {
+		t.Fatal("HistoryChart returned non-nil for negative grouping")
+	}
+}
