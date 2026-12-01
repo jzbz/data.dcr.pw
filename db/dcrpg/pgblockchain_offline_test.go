@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/decred/dcrd/chaincfg/v3"
 	"github.com/decred/dcrd/dcrutil/v4"
 	"github.com/decred/dcrd/wire"
+	"github.com/decred/dcrdata/db/dcrpg/v8/internal"
 	"github.com/decred/dcrdata/v8/db/cache"
 	"github.com/decred/dcrdata/v8/db/dbtypes"
 	"github.com/decred/dcrdata/v8/txhelpers"
@@ -462,5 +464,17 @@ func TestAddressListScanAndAppendAnonymitySetClosesRows(t *testing.T) {
 	}
 	if !tracked.closed {
 		t.Fatal("appendAnonymitySet leaked *sql.Rows on scan error without closing it")
+	}
+}
+
+func TestSelectAddressUnspentWithTxnFiltersMainchain(t *testing.T) {
+	q := strings.ToLower(internal.SelectAddressUnspentWithTxn)
+	if !strings.Contains(q, "transactions.is_mainchain") {
+		t.Fatalf("SelectAddressUnspentWithTxn missing transactions.is_mainchain filter:\n%s",
+			internal.SelectAddressUnspentWithTxn)
+	}
+	if !strings.Contains(q, "transactions.is_valid") {
+		t.Fatalf("SelectAddressUnspentWithTxn missing transactions.is_valid filter:\n%s",
+			internal.SelectAddressUnspentWithTxn)
 	}
 }

@@ -239,6 +239,8 @@ const (
 		FROM addresses
 		JOIN transactions ON
 			addresses.tx_hash = transactions.tx_hash
+			AND transactions.is_mainchain
+			AND transactions.is_valid
 		JOIN vouts ON addresses.tx_vin_vout_row_id = vouts.id
 		WHERE addresses.address=$1 AND addresses.is_funding AND addresses.matching_tx_hash IS NULL AND valid_mainchain
 		ORDER BY addresses.block_time DESC;`
