@@ -657,6 +657,9 @@ func (charts *ChartData) readCacheFile(filePath string) error {
 	}
 
 	gobject := data.Data
+	if gobject == nil {
+		return fmt.Errorf("cache file missing chart data")
+	}
 
 	charts.mtx.Lock()
 	charts.Blocks.Height = gobject.Height
@@ -681,9 +684,11 @@ func (charts *ChartData) readCacheFile(filePath string) error {
 	err = charts.Lengthen()
 	if err != nil {
 		log.Warnf("problem detected during (*ChartData).Lengthen. clearing datasets: %v", err)
+		charts.mtx.Lock()
 		charts.Blocks.Snip(0)
 		charts.Windows.Snip(0)
 		charts.Days.Snip(0)
+		charts.mtx.Unlock()
 	}
 
 	return nil

@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"encoding/gob"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -364,5 +365,28 @@ func TestHashrateNonIncreasingTimeNoPanic(t *testing.T) {
 	}
 	if gotY[2] == 0 {
 		t.Fatalf("expected positive hashrate for normal timestamp delta, got 0")
+	}
+}
+
+func TestReadCacheFileNilDataNoPanic(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nil-data.gob")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create temp gob: %v", err)
+	}
+	if err := gob.NewEncoder(f).Encode(&versionedCacheData{
+		Version: cacheVersion.String(),
+		Data:    nil,
+	}); err != nil {
+		f.Close()
+		t.Fatalf("encode gob: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close gob: %v", err)
+	}
+
+	charts := NewChartData(context.Background(), 0, chaincfg.MainNetParams())
+	if err := charts.readCacheFile(path); err == nil {
+		t.Fatal("expected error when cache file has nil Data, got nil")
 	}
 }
