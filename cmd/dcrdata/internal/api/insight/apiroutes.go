@@ -188,7 +188,7 @@ func (iapi *InsightApi) getTransactionHex(w http.ResponseWriter, r *http.Request
 
 	txHex := iapi.BlockData.GetTransactionHex(ctx, txid)
 	if txHex == "" {
-		writeInsightNotFound(w, fmt.Sprintf("Unable to get transaction (%s)", txHex))
+		writeInsightNotFound(w, fmt.Sprintf("Unable to get transaction (%s)", txid))
 		return
 	}
 
@@ -669,7 +669,7 @@ func (iapi *InsightApi) getTransactions(w http.ResponseWriter, r *http.Request) 
 		// Convert to chainjson transaction to Insight tx type.
 		txsNew, err := iapi.TxConverter(ctx, txsOld)
 		if err != nil {
-			apiLog.Error("getTransactions: Error processing transactions: %v", err)
+			apiLog.Errorf("getTransactions: Error processing transactions: %v", err)
 			writeInsightError(w, "Error Processing Transactions")
 			return
 		}
@@ -804,7 +804,7 @@ func (iapi *InsightApi) getTransactions(w http.ResponseWriter, r *http.Request) 
 		// retrieves previous outpoint addresses.
 		txsNew, err := iapi.TxConverter(ctx, txsOld)
 		if err != nil {
-			apiLog.Error("getTransactions: Error processing transactions: %v", err)
+			apiLog.Errorf("getTransactions: Error processing transactions: %v", err)
 			writeInsightError(w, "Error Processing Transactions")
 			return
 		}

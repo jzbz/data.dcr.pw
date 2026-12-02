@@ -60,7 +60,7 @@ func (iapi *InsightApi) DcrToInsightTxns(ctx context.Context, txs []*chainjson.T
 			// dumb because only the 0th input will be generated.
 			coinbase, treasurybase := vin.IsCoinBase(), vin.Treasurybase
 			vinGenerated := coinbase || vin.IsStakeBase() || treasurybase
-			txNew.IsTreasurybase = vin.Treasurybase || treasurybase
+			txNew.IsTreasurybase = txNew.IsTreasurybase || treasurybase
 			txNew.IsCoinBase = txNew.IsCoinBase || coinbase // exclude stakebase
 			// NOTE: coinbase transactions should only have one input, so the
 			// above is a bit weird.
