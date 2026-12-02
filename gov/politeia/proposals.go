@@ -29,7 +29,7 @@ var (
 	errDef = fmt.Errorf("ProposalDB was not initialized correctly")
 
 	// dbVersion is the current required version of the proposals.db.
-	dbVersion = semver.NewSemver(2, 0, 0)
+	dbVersion = semver.NewSemver(2, 1, 0)
 )
 
 // dbinfo defines the property that holds the db version.
@@ -216,7 +216,11 @@ func (db *ProposalsDB) ProposalByToken(token string) (*pitypes.ProposalRecord, e
 		return nil, errDef
 	}
 
-	return db.proposal("Token", token)
+	var proposal pitypes.ProposalRecord
+	if err := db.dbP.One("Token", token, &proposal); err != nil {
+		return nil, err
+	}
+	return &proposal, nil
 }
 
 // fetchProposalsData returns the parsed vetted proposals from politeia
@@ -550,25 +554,12 @@ func (db *ProposalsDB) proposalsSave(proposals []*pitypes.ProposalRecord) error 
 			if err != nil {
 				return fmt.Errorf("stormdb update err: %w", err)
 			}
-		}
-		if err != nil {
+		} else if err != nil {
 			return fmt.Errorf("stormdb save err: %w", err)
 		}
 	}
 
 	return nil
-}
-
-// proposal is used to retrieve proposals from stormdb given the search
-// arguments passed in.
-func (db *ProposalsDB) proposal(searchBy, searchTerm string) (*pitypes.ProposalRecord, error) {
-	var proposal pitypes.ProposalRecord
-	err := db.dbP.Select(q.Eq(searchBy, searchTerm)).Limit(1).First(&proposal)
-	if err != nil {
-		return nil, err
-	}
-
-	return &proposal, nil
 }
 
 // proposalsNewUpdate verifies if there is any new proposals on the politeia

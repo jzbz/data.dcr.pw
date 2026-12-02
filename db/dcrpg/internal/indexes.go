@@ -26,11 +26,12 @@ const (
 
 	// addresses table
 
-	IndexOfAddressTableOnAddress    = "uix_addresses_address"
-	IndexOfAddressTableOnVoutID     = "uix_addresses_vout_id"
-	IndexOfAddressTableOnBlockTime  = "block_time_index"
-	IndexOfAddressTableOnTx         = "uix_addresses_funding_tx"
-	IndexOfAddressTableOnMatchingTx = "matching_tx_hash_index"
+	IndexOfAddressTableOnAddressBlockTime = "uix_addresses_address_block_time"
+	IndexOfAddressTableOnAddress          = "uix_addresses_address" // REMOVED (replaced by IndexOfAddressTableOnAddressBlockTime)
+	IndexOfAddressTableOnVoutID           = "uix_addresses_vout_id"
+	IndexOfAddressTableOnBlockTime        = "block_time_index" // REMOVED (replaced by IndexOfAddressTableOnAddressBlockTime)
+	IndexOfAddressTableOnTx               = "uix_addresses_funding_tx"
+	IndexOfAddressTableOnMatchingTx       = "matching_tx_hash_index"
 
 	// tickets table
 
@@ -74,9 +75,9 @@ const (
 )
 
 // AddressesIndexNames are the names of the indexes on the addresses table.
-var AddressesIndexNames = []string{IndexOfAddressTableOnAddress,
-	IndexOfAddressTableOnVoutID, IndexOfAddressTableOnBlockTime,
-	IndexOfAddressTableOnTx, IndexOfAddressTableOnMatchingTx}
+var AddressesIndexNames = []string{IndexOfAddressTableOnAddressBlockTime,
+	IndexOfAddressTableOnVoutID, IndexOfAddressTableOnTx,
+	IndexOfAddressTableOnMatchingTx}
 
 // IndexDescriptions relate table index names to descriptions of the indexes.
 var IndexDescriptions = map[string]string{
@@ -90,9 +91,8 @@ var IndexDescriptions = map[string]string{
 	IndexOfVinsTableOnPrevOut:             "vins on previous outpoint",
 	IndexOfVoutsTableOnTxHashInd:          "vouts on transaction hash and index",
 	IndexOfVoutsTableOnSpendTxID:          "vouts on spend_tx_row_id",
-	IndexOfAddressTableOnAddress:          "addresses table on address", // TODO: remove if it is redundant with IndexOfAddressTableOnVoutID
+	IndexOfAddressTableOnAddressBlockTime: "addresses table on address and block time",
 	IndexOfAddressTableOnVoutID:           "addresses table on vout row id, address, and is_funding",
-	IndexOfAddressTableOnBlockTime:        "addresses table on block time",
 	IndexOfAddressTableOnTx:               "addresses table on transaction hash",
 	IndexOfAddressTableOnMatchingTx:       "addresses table on matching tx hash",
 	IndexOfTicketsTableOnHashes:           "tickets table on block hash and transaction hash",

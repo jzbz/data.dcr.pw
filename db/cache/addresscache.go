@@ -554,7 +554,7 @@ func (d *AddressCacheItem) Transactions(N, offset int, txnView dbtypes.AddrTxnVi
 		return debitAddressRows(d.rows, N, offset), blockID, nil
 	case dbtypes.AddrMergedTxn, dbtypes.AddrMergedTxnCredit, dbtypes.AddrMergedTxnDebit:
 		// []*dbtypes.AddressRowMerged
-		return dbtypes.MergeRowsCompactRange(d.rows, N, offset, txnView), blockID, nil
+		return dbtypes.MergeSortedRowsCompactRange(d.rows, N, offset, txnView), blockID, nil
 	case dbtypes.AddrUnspentTxn:
 		return unspentCreditAddressRows(d.rows, N, offset), blockID, nil
 	default:

@@ -65,8 +65,16 @@ const (
 		` ON addresses(tx_vin_vout_row_id, address, is_funding);`
 	DeindexAddressTableOnVoutID = `DROP INDEX IF EXISTS ` + IndexOfAddressTableOnVoutID + ` CASCADE;`
 
-	// IndexBlockTimeOnTableAddress creates a sorted index on block_time, which
-	// accelerates queries with ORDER BY block_time LIMIT n OFFSET m.
+	// IndexAddressTableOnAddressBlockTime creates a composite index on
+	// (address, block_time DESC NULLS LAST), accelerating address lookups and
+	// ordered address queries without a separate sort or standalone block_time
+	// index.
+	IndexAddressTableOnAddressBlockTime = `CREATE INDEX IF NOT EXISTS ` + IndexOfAddressTableOnAddressBlockTime +
+		` ON addresses(address, block_time DESC NULLS LAST);`
+	DeindexAddressTableOnAddressBlockTime = `DROP INDEX IF EXISTS ` + IndexOfAddressTableOnAddressBlockTime + ` CASCADE;`
+
+	// IndexBlockTimeOnTableAddress creates a legacy standalone index on
+	// block_time (replaced by IndexAddressTableOnAddressBlockTime).
 	IndexBlockTimeOnTableAddress = `CREATE INDEX IF NOT EXISTS ` + IndexOfAddressTableOnBlockTime +
 		` ON addresses(block_time DESC NULLS LAST);`
 	DeindexBlockTimeOnTableAddress = `DROP INDEX IF EXISTS ` + IndexOfAddressTableOnBlockTime + ` CASCADE;`
@@ -75,8 +83,8 @@ const (
 		` ON addresses(matching_tx_hash);`
 	DeindexAddressTableOnMatchingTxHash = `DROP INDEX IF EXISTS ` + IndexOfAddressTableOnMatchingTx + ` CASCADE;`
 
-	// IndexAddressTableOnAddress exists so address can be the first column in
-	// an index; it is second in tx_vin_vout_row_id.
+	// IndexAddressTableOnAddress creates a legacy standalone index on address
+	// (replaced by IndexAddressTableOnAddressBlockTime).
 	IndexAddressTableOnAddress = `CREATE INDEX IF NOT EXISTS ` + IndexOfAddressTableOnAddress +
 		` ON addresses(address);`
 	DeindexAddressTableOnAddress = `DROP INDEX IF EXISTS ` + IndexOfAddressTableOnAddress + ` CASCADE;`

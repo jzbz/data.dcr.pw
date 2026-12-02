@@ -1801,6 +1801,18 @@ func MergeRowsCompact(rows []*AddressRowCompact) []*AddressRowMerged {
 // where there are no repeated transaction hashes rather than to the input slice
 // where there may be repeated hashes.
 func MergeRowsCompactRange(rows []*AddressRowCompact, N, offset int, txnView AddrTxnViewType) []*AddressRowMerged {
+	return mergeRowsCompactRange(rows, N, offset, txnView, false)
+}
+
+// MergeSortedRowsCompactRange behaves like MergeRowsCompactRange for inputs
+// ordered non-increasing by TxBlockTime (with all rows of any transaction
+// sharing the same TxBlockTime). Once N merged rows are collected, scanning
+// stops as soon as TxBlockTime drops below the earliest collected block time.
+func MergeSortedRowsCompactRange(rows []*AddressRowCompact, N, offset int, txnView AddrTxnViewType) []*AddressRowMerged {
+	return mergeRowsCompactRange(rows, N, offset, txnView, true)
+}
+
+func mergeRowsCompactRange(rows []*AddressRowCompact, N, offset int, txnView AddrTxnViewType, sortedByBlockTimeDesc bool) []*AddressRowMerged {
 	// Check for invalid count and offset.
 	if offset < 0 || N < 0 {
 		return nil
@@ -1835,7 +1847,11 @@ func MergeRowsCompactRange(rows []*AddressRowCompact, N, offset int, txnView Add
 	outCap := min(N, len(rows))
 	hashMap := make(map[ChainHash]*AddressRowMerged, outCap)
 	mergedRows := make([]*AddressRowMerged, 0, outCap)
+	var minBlockTime int64
 	for _, r := range rows {
+		if sortedByBlockTimeDesc && len(mergedRows) == N && r.TxBlockTime < minBlockTime {
+			break
+		}
 		if wrongDirection(r.IsFunding) {
 			continue
 		}
@@ -1878,6 +1894,9 @@ func MergeRowsCompactRange(rows []*AddressRowCompact, N, offset int, txnView Add
 
 			hashMap[r.TxHash] = &mr
 			mergedRows = append(mergedRows, &mr)
+			if len(mergedRows) == 1 || r.TxBlockTime < minBlockTime {
+				minBlockTime = r.TxBlockTime
+			}
 			continue
 		}
 

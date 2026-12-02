@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/asdine/storm/v3"
+	pitypes "github.com/decred/dcrdata/gov/v6/politeia/types"
 	recordsv1 "github.com/decred/politeia/politeiawww/api/records/v1"
+	ticketvotev1 "github.com/decred/politeia/politeiawww/api/ticketvote/v1"
 	piclient "github.com/decred/politeia/politeiawww/client"
 )
 
@@ -248,5 +250,83 @@ func TestFetchVettedTokensInventoryLimits(t *testing.T) {
 	db2 := &ProposalsDB{client: pc2}
 	if _, err := db2.fetchVettedTokensInventory(); err == nil {
 		t.Fatal("expected error when inventory exceeds maxVettedInventoryTokens, got nil")
+	}
+}
+
+func TestProposalRecordIndexesAndUpsert(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "proposals.db")
+	db, err := NewProposalsDB("https://proposals.decred.org", dbPath)
+	if err != nil {
+		t.Fatalf("NewProposalsDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.ProposalByToken("missing"); err != storm.ErrNotFound {
+		t.Fatalf("ProposalByToken on empty DB = %v, want storm.ErrNotFound", err)
+	}
+
+	initial := []*pitypes.ProposalRecord{
+		{
+			Token:      "tok-approved",
+			Name:       "Proposal One",
+			Timestamp:  100,
+			VoteStatus: ticketvotev1.VoteStatusApproved,
+			Synced:     true,
+		},
+		{
+			Token:      "tok-started",
+			Name:       "Proposal Two",
+			Timestamp:  200,
+			VoteStatus: ticketvotev1.VoteStatusStarted,
+			Synced:     false,
+		},
+	}
+	if err := db.proposalsSave(initial); err != nil {
+		t.Fatalf("proposalsSave initial: %v", err)
+	}
+
+	got, err := db.ProposalByToken("tok-approved")
+	if err != nil {
+		t.Fatalf("ProposalByToken: %v", err)
+	}
+	if got.Name != "Proposal One" {
+		t.Fatalf("ProposalByToken Name = %q, want %q", got.Name, "Proposal One")
+	}
+
+	filtered, count, err := db.ProposalsAll(0, 10, int(ticketvotev1.VoteStatusApproved))
+	if err != nil {
+		t.Fatalf("ProposalsAll filtered: %v", err)
+	}
+	if count != 1 || len(filtered) != 1 || filtered[0].Token != "tok-approved" {
+		t.Fatalf("ProposalsAll filtered = (%d, %+v), want 1 approved proposal", count, filtered)
+	}
+
+	// Saving a record with an existing unique Token must update in place.
+	updated := []*pitypes.ProposalRecord{
+		{
+			Token:      "tok-approved",
+			Name:       "Proposal One Updated",
+			Timestamp:  100,
+			VoteStatus: ticketvotev1.VoteStatusApproved,
+			Synced:     true,
+		},
+	}
+	if err := db.proposalsSave(updated); err != nil {
+		t.Fatalf("proposalsSave upsert: %v", err)
+	}
+
+	got, err = db.ProposalByToken("tok-approved")
+	if err != nil {
+		t.Fatalf("ProposalByToken after upsert: %v", err)
+	}
+	if got.Name != "Proposal One Updated" {
+		t.Fatalf("ProposalByToken after upsert Name = %q, want %q", got.Name, "Proposal One Updated")
+	}
+	_, total, err := db.ProposalsAll(0, 10)
+	if err != nil {
+		t.Fatalf("ProposalsAll after upsert: %v", err)
+	}
+	if total != 2 {
+		t.Fatalf("ProposalsAll total after upsert = %d, want 2", total)
 	}
 }

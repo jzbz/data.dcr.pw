@@ -567,3 +567,49 @@ func TestDeindexReturnsNonNotExistErrors(t *testing.T) {
 		t.Fatalf("DeindexAddressTable swallowed non-not-exist error: got %v", err)
 	}
 }
+
+func TestUpgradeSchema0to1CompositeAddressIndex(t *testing.T) {
+	var executed []string
+	db := sql.OpenDB(&stubConnector{
+		execFn: func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+			executed = append(executed, query)
+			return driver.RowsAffected(1), nil
+		},
+	})
+	defer db.Close()
+
+	u := &Upgrader{db: db}
+	done, err := u.compatVersion2Upgrades(NewDatabaseVersion(2, 0, 0), *targetDatabaseVersion)
+	if err != nil {
+		t.Fatalf("compatVersion2Upgrades(2.0.0 -> %v) error: %v", targetDatabaseVersion, err)
+	}
+	if !done {
+		t.Fatalf("compatVersion2Upgrades(2.0.0 -> %v) returned done=false", targetDatabaseVersion)
+	}
+
+	want := []string{
+		internal.IndexAddressTableOnAddressBlockTime,
+		internal.DeindexAddressTableOnAddress,
+		internal.DeindexBlockTimeOnTableAddress,
+		internal.SetDBSchemaVersion,
+		internal.SetDBMaintenanceVersion,
+	}
+	if len(executed) != len(want) {
+		t.Fatalf("executed %d SQL statements (%v), want %d (%v)", len(executed), executed, len(want), want)
+	}
+	for i := range want {
+		if executed[i] != want[i] {
+			t.Errorf("SQL[%d] = %q, want %q", i, executed[i], want[i])
+		}
+	}
+
+	if _, ok := internal.IndexDescriptions[internal.IndexOfAddressTableOnAddressBlockTime]; !ok {
+		t.Errorf("IndexDescriptions missing %s", internal.IndexOfAddressTableOnAddressBlockTime)
+	}
+	if _, ok := internal.IndexDescriptions[internal.IndexOfAddressTableOnAddress]; ok {
+		t.Errorf("IndexDescriptions still contains obsolete %s", internal.IndexOfAddressTableOnAddress)
+	}
+	if _, ok := internal.IndexDescriptions[internal.IndexOfAddressTableOnBlockTime]; ok {
+		t.Errorf("IndexDescriptions still contains obsolete %s", internal.IndexOfAddressTableOnBlockTime)
+	}
+}

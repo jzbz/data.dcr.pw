@@ -17,7 +17,7 @@ type ProposalRecord struct {
 	// Record API data
 	State     recordsv1.RecordStateT  `json:"state"`
 	Status    recordsv1.RecordStatusT `json:"status"`
-	Token     string                  `json:"token"`
+	Token     string                  `json:"token" storm:"unique"`
 	Version   uint32                  `json:"version"`
 	Timestamp uint64                  `json:"timestamp" storm:"index"`
 	Username  string                  `json:"username"`
@@ -32,7 +32,7 @@ type ProposalRecord struct {
 	CommentsCount int32 `json:"commentscount"`
 
 	// Ticketvote API data
-	VoteStatus       ticketvotev1.VoteStatusT  `json:"votestatus"`
+	VoteStatus       ticketvotev1.VoteStatusT  `json:"votestatus" storm:"index"`
 	VoteResults      []ticketvotev1.VoteResult `json:"voteresults"`
 	StatusChangeMsg  string                    `json:"statuschangemsg"`
 	EligibleTickets  uint32                    `json:"eligibletickets"`
@@ -46,7 +46,7 @@ type ProposalRecord struct {
 	// Synced is used to indicate that this proposal is already fully
 	// synced with politeia server, and does not need to make any more
 	// http requests for this proposal
-	Synced bool `json:"synced"`
+	Synced bool `json:"synced" storm:"index"`
 
 	// Timestamps
 	PublishedAt uint64 `json:"publishedat" storm:"index"`

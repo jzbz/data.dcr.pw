@@ -143,32 +143,32 @@ func (p *MempoolMonitor) TxHandler(rawTx *chainjson.TxRawResult) error {
 	txType := txhelpers.DetermineTxType(msgTx)
 	txTypeStr := txhelpers.TxTypeToString(int(txType))
 
-	// Maintain the list of unique stake and regular txns encountered.
-	p.mtx.RLock()      // do not allow p.inventory to be reset
-	p.inventory.Lock() // do not allow *p.inventory to be accessed
+	// Quick pre-check under read locks so duplicate transactions and votes for
+	// future blocks return before issuing any prevout RPCs.
+	p.mtx.RLock()
+	p.inventory.RLock()
 	var txExists bool
 	if txType == stake.TxTypeRegular {
 		_, txExists = p.inventory.InvRegular[hash]
 	} else {
 		_, txExists = p.inventory.InvStake[hash]
 	}
+	lastBlock := p.lastBlock
+	p.inventory.RUnlock()
+	p.mtx.RUnlock()
 
 	if txExists {
 		log.Tracef("Not broadcasting duplicate %s notification: %s", txTypeStr, hash)
-		p.inventory.Unlock()
-		p.mtx.RUnlock()
 		return nil // back to waiting for new tx signal
 	}
 
-	// If this is a vote, decode vote bits. This is done before any outpoints
-	// are recorded or signals sent so that undecodable votes and votes for a
-	// future block leave no trace in the address store.
+	// If this is a vote, decode vote bits without holding any locks so
+	// undecodable votes and votes for a future block do no RPC or state work.
 	var voteInfo *exptypes.VoteInfo
+	var voteValidationHeight int64
 	if txType == stake.TxTypeSSGen {
 		validation, version, bits, choices, tspendVotes, err := txhelpers.SSGenVoteChoices(msgTx, p.params)
 		if err != nil {
-			p.inventory.Unlock()
-			p.mtx.RUnlock()
 			return fmt.Errorf("cannot get vote choices for %s: %w", hash, err)
 		}
 
@@ -176,14 +176,13 @@ func (p *MempoolMonitor) TxHandler(rawTx *chainjson.TxRawResult) error {
 		// actually processing the new block. Do not broadcast these ahead of
 		// the full update with the new block signal as the vote will be
 		// included in that update.
-		if validation.Height > p.lastBlock.Height {
-			p.inventory.Unlock()
-			p.mtx.RUnlock()
+		if validation.Height > lastBlock.Height {
 			log.Trace("Got a vote for a future block. Waiting to pull it "+
 				"out of mempool with new block signal. Vote: ", hash)
 			return nil
 		}
 
+		voteValidationHeight = validation.Height
 		voteInfo = &exptypes.VoteInfo{
 			Validation: exptypes.BlockValidation{
 				Hash:     validation.Hash.String(),
@@ -196,10 +195,67 @@ func (p *MempoolMonitor) TxHandler(rawTx *chainjson.TxRawResult) error {
 			TicketSpent: msgTx.TxIn[1].PreviousOutPoint.Hash.String(),
 			TSpends:     exptypes.ConvertTSpendVotes(tspendVotes),
 		}
+	}
+
+	// Fetch prevout transactions into local staging maps before taking any
+	// locks so synchronous dcrd RPCs cannot stall concurrent readers or block
+	// handlers.
+	stagedAddrStore := make(txhelpers.MempoolAddressStore)
+	stagedTxns := make(txhelpers.TxnsStore)
+	var newPrevOuts int
+	var valsIn []int64
+	if p.collector != nil && p.collector.dcrdChainSvr != nil {
+		newPrevOuts, _, valsIn = txhelpers.TxPrevOutsByAddr(
+			stagedAddrStore, stagedTxns, msgTx, p.collector.dcrdChainSvr, p.params)
+	} else {
+		valsIn = make([]int64, len(msgTx.TxIn))
+	}
+
+	// Set the input values since they are generally not set in the msgTx for a
+	// mempool transaction. This must be done before msgTx is shared via
+	// txnsStore.
+	for i, txini := range msgTx.TxIn {
+		txini.ValueIn = valsIn[i]
+	}
+
+	fee, feeRate := txhelpers.TxFeeRate(msgTx)
+
+	// Re-acquire locks briefly to validate against any concurrent block/tx
+	// updates and commit in-memory state.
+	p.mtx.RLock()      // do not allow p.inventory to be reset
+	p.inventory.Lock() // do not allow *p.inventory to be accessed
+
+	if rawTx.Time < p.lastBlock.Time {
+		p.inventory.Unlock()
+		p.mtx.RUnlock()
+		log.Debugf("Old: %d < %d", rawTx.Time, p.lastBlock.Time)
+		return nil
+	}
+
+	if txType == stake.TxTypeRegular {
+		_, txExists = p.inventory.InvRegular[hash]
+	} else {
+		_, txExists = p.inventory.InvStake[hash]
+	}
+	if txExists {
+		log.Tracef("Not broadcasting duplicate %s notification: %s", txTypeStr, hash)
+		p.inventory.Unlock()
+		p.mtx.RUnlock()
+		return nil
+	}
+
+	if voteInfo != nil {
+		if voteValidationHeight > p.lastBlock.Height {
+			p.inventory.Unlock()
+			p.mtx.RUnlock()
+			log.Trace("Got a vote for a future block. Waiting to pull it "+
+				"out of mempool with new block signal. Vote: ", hash)
+			return nil
+		}
 		voteInfo.ForLastBlock = voteInfo.VotesOnBlock(p.lastBlock.Hash.String())
 	}
 
-	// Set Outpoints in the addrMap.
+	// Commit outpoints and staged prevouts in the addrMap and txnsStore.
 	p.addrMap.mtx.Lock()
 	if p.addrMap.store == nil {
 		p.addrMap.store = make(txhelpers.MempoolAddressStore)
@@ -215,25 +271,21 @@ func (p *MempoolMonitor) TxHandler(rawTx *chainjson.TxRawResult) error {
 		}
 	}
 
-	// Set PrevOuts in the addrMap, and related txns data in txnsStore.
 	if p.txnsStore == nil {
 		p.txnsStore = make(txhelpers.TxnsStore)
 	}
-	newPrevOuts, addressesIn, valsIn := txhelpers.TxPrevOutsByAddr(
-		p.addrMap.store, p.txnsStore, msgTx, p.collector.dcrdChainSvr, p.params)
+	for prevHash, prevTxData := range stagedTxns {
+		p.txnsStore[prevHash] = prevTxData
+	}
 	var newInAddrs int
-	for addr, isNew := range addressesIn {
+	for addr, staged := range stagedAddrStore {
 		txAddresses[addr] = struct{}{}
-		if isNew {
+		if existing := p.addrMap.store[addr]; existing != nil {
+			existing.PrevOuts = append(existing.PrevOuts, staged.PrevOuts...)
+		} else {
+			p.addrMap.store[addr] = staged
 			newInAddrs++
 		}
-	}
-
-	// Set the input values since they are generally not set in the msgTx for a
-	// mempool transaction. This must be done before msgTx is shared via
-	// txnsStore.
-	for i, txini := range msgTx.TxIn {
-		txini.ValueIn = valsIn[i]
 	}
 
 	// Store the current mempool transaction, block info zeroed.
@@ -243,24 +295,13 @@ func (p *MempoolMonitor) TxHandler(rawTx *chainjson.TxRawResult) error {
 	}
 	p.addrMap.mtx.Unlock()
 
-	// Send address signals.
-	for addr := range txAddresses {
-		log.Tracef("Signaling address tx mempool event to hub relays...")
-		p.hubSend(pstypes.SigAddressTx, &pstypes.AddressMessage{
-			Address: addr,
-			TxHash:  hash,
-		}, time.Second*10)
-	}
-
 	log.Tracef("New transaction (%s: %s) added %d new and %d previous outpoints, "+
 		"%d out addrs (%d new), %d prev out addrs (%d new).",
 		txTypeStr, hash, newOuts, newPrevOuts,
-		len(addressesOut), newOutAddrs, len(addressesIn), newInAddrs)
+		len(addressesOut), newOutAddrs, len(stagedAddrStore), newInAddrs)
 
 	// Iterate the state id.
 	p.inventory.Ident++
-
-	fee, feeRate := txhelpers.TxFeeRate(msgTx)
 
 	tx := exptypes.MempoolTx{
 		TxID:      hash,
@@ -365,6 +406,16 @@ func (p *MempoolMonitor) TxHandler(rawTx *chainjson.TxRawResult) error {
 	p.inventory.FormattedTotalSize = exptypes.BytesString(uint64(p.inventory.TotalSize))
 	p.inventory.Unlock()
 	p.mtx.RUnlock()
+
+	// Send address signals after releasing all locks so a slow hub cannot stall
+	// concurrent readers or block updates.
+	for addr := range txAddresses {
+		log.Tracef("Signaling address tx mempool event to hub relays...")
+		p.hubSend(pstypes.SigAddressTx, &pstypes.AddressMessage{
+			Address: addr,
+			TxHash:  hash,
+		}, time.Second*10)
+	}
 
 	// Broadcast the new transaction.
 	log.Tracef("Signaling new tx to hub relays...")

@@ -137,8 +137,20 @@ func DeindexVoutTableOnSpendTxID(db *sql.DB) (err error) {
 
 // addresses table indexes
 
-// IndexBlockTimeOnTableAddress creates the index for the addresses table over
-// block time.
+// IndexAddressTableOnAddressBlockTime creates the composite index for the
+// addresses table over (address, block_time DESC NULLS LAST).
+func IndexAddressTableOnAddressBlockTime(db *sql.DB) (err error) {
+	_, err = db.Exec(internal.IndexAddressTableOnAddressBlockTime)
+	return
+}
+
+func DeindexAddressTableOnAddressBlockTime(db *sql.DB) (err error) {
+	_, err = db.Exec(internal.DeindexAddressTableOnAddressBlockTime)
+	return
+}
+
+// IndexBlockTimeOnTableAddress creates the legacy index for the addresses table
+// over block time.
 func IndexBlockTimeOnTableAddress(db *sql.DB) (err error) {
 	_, err = db.Exec(internal.IndexBlockTimeOnTableAddress)
 	return
@@ -477,6 +489,7 @@ func (pgb *ChainDB) DeindexAll() error {
 		{DeindexVoutTableOnSpendTxID},
 
 		// addresses table
+		{DeindexAddressTableOnAddressBlockTime},
 		{DeindexBlockTimeOnTableAddress},
 		{DeindexAddressTableOnMatchingTxHash},
 		{DeindexAddressTableOnAddress},
@@ -575,8 +588,7 @@ func (pgb *ChainDB) IndexAll(barLoad chan *dbtypes.ProgressBarLoad) error {
 		// Not indexing the address table on matching_tx_hash here. See
 		// IndexAddressTable to create them all.
 		{Msg: "addresses table on tx hash", IndexFunc: IndexAddressTableOnTxHash},
-		{Msg: "addresses table on block time", IndexFunc: IndexBlockTimeOnTableAddress},
-		{Msg: "addresses table on address", IndexFunc: IndexAddressTableOnAddress}, // TODO: remove or redefine this or IndexAddressTableOnVoutID since that includes address too
+		{Msg: "addresses table on address and block time", IndexFunc: IndexAddressTableOnAddressBlockTime},
 		{Msg: "addresses table on vout DB ID", IndexFunc: IndexAddressTableOnVoutID},
 		//{Msg: "addresses table on matching tx hash", IndexFunc: IndexAddressTableOnMatchingTxHash},
 
@@ -667,24 +679,29 @@ func warnUnlessNotExists(err error) {
 	}
 }
 
-// ReindexAddressesBlockTime rebuilds the addresses(block_time) index.
+// ReindexAddressesBlockTime rebuilds the composite addresses(address, block_time)
+// index (and drops the legacy standalone block_time index if present).
 func (pgb *ChainDB) ReindexAddressesBlockTime() error {
-	log.Infof("Reindexing addresses table on block time...")
-	err := DeindexBlockTimeOnTableAddress(pgb.db)
+	log.Infof("Reindexing addresses table on address and block time...")
+	err := DeindexAddressTableOnAddressBlockTime(pgb.db)
 	if err != nil && !errIsNotExist(err) {
-		log.Errorf("Failed to drop index addresses index on block_time: %v", err)
+		log.Errorf("Failed to drop addresses index on (address, block_time): %v", err)
 		return err
 	}
-	return IndexBlockTimeOnTableAddress(pgb.db)
+	err = DeindexBlockTimeOnTableAddress(pgb.db)
+	if err != nil && !errIsNotExist(err) {
+		log.Errorf("Failed to drop legacy addresses index on block_time: %v", err)
+		return err
+	}
+	return IndexAddressTableOnAddressBlockTime(pgb.db)
 }
 
-// IndexAddressTable creates the indexes on the address table on the vout ID,
-// block_time, matching_tx_hash and address columns.
+// IndexAddressTable creates the indexes on the address table on the
+// (address, block_time), matching_tx_hash, vout ID, and tx hash columns.
 func (pgb *ChainDB) IndexAddressTable(barLoad chan *dbtypes.ProgressBarLoad) error {
 	addressesTableIndexes := []indexingInfo{
-		{Msg: "address", IndexFunc: IndexAddressTableOnAddress},
+		{Msg: "address and block time", IndexFunc: IndexAddressTableOnAddressBlockTime},
 		{Msg: "matching tx hash", IndexFunc: IndexAddressTableOnMatchingTxHash},
-		{Msg: "block time", IndexFunc: IndexBlockTimeOnTableAddress},
 		{Msg: "vout Db ID", IndexFunc: IndexAddressTableOnVoutID},
 		{Msg: "tx hash", IndexFunc: IndexAddressTableOnTxHash},
 	}
@@ -707,10 +724,12 @@ func (pgb *ChainDB) IndexAddressTable(barLoad chan *dbtypes.ProgressBarLoad) err
 	return nil
 }
 
-// DeindexAddressTable drops the vin ID, block_time, matching_tx_hash
-// and address column indexes for the address table.
+// DeindexAddressTable drops the composite (address, block_time), legacy
+// address/block_time, matching_tx_hash, vout ID, and tx hash column indexes
+// for the address table.
 func (pgb *ChainDB) DeindexAddressTable() error {
 	addressesDeindexes := []deIndexingInfo{
+		{DeindexAddressTableOnAddressBlockTime},
 		{DeindexAddressTableOnAddress},
 		{DeindexAddressTableOnMatchingTxHash},
 		{DeindexBlockTimeOnTableAddress},

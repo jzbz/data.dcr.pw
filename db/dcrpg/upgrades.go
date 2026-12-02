@@ -26,7 +26,7 @@ const (
 	// This includes changes such as creating tables, adding/deleting columns,
 	// adding/deleting indexes or any other operations that create, delete, or
 	// modify the definition of any database relation.
-	schemaVersion = 0
+	schemaVersion = 1
 
 	// maintVersion indicates when certain maintenance operations should be
 	// performed for the same compatVersion and schemaVersion. Such operations
@@ -147,7 +147,7 @@ func initMetaData(db *sql.DB, meta *metaData) error {
 	return err
 }
 
-func updateSchemaVersion(db *sql.DB, schema uint32) error { //nolint:unused
+func updateSchemaVersion(db *sql.DB, schema uint32) error {
 	_, err := db.Exec(internal.SetDBSchemaVersion, schema)
 	return err
 }
@@ -239,10 +239,19 @@ func (u *Upgrader) compatVersion2Upgrades(current, target DatabaseVersion) (bool
 	}
 
 	// Process schema upgrades and table maintenance.
-	// initSchema := current.schema
 	switch current.schema {
 	case 0:
-		return true, nil // nothing to do
+		if err = u.upgradeSchema0to1(); err != nil {
+			return false, fmt.Errorf("failed to upgrade 2.0.0 to 2.1.0: %w", err)
+		}
+		current.schema++
+		current.maint = 0
+		if err = storeVers(u.db, &current); err != nil {
+			return false, err
+		}
+		fallthrough
+	case 1:
+		return upgradeCheck()
 
 	/* when there's an upgrade to define:
 	case 0:
@@ -417,19 +426,26 @@ func (u *Upgrader) compatVersion2Upgrades(current, target DatabaseVersion) (bool
 	}
 }
 
-func storeVers(db *sql.DB, dbVer *DatabaseVersion) error { //nolint:unused
-	err := updateSchemaVersion(db, dbVer.schema)
-	if err != nil {
+func storeVers(db *sql.DB, dbVer *DatabaseVersion) error {
+	if err := updateSchemaVersion(db, dbVer.schema); err != nil {
 		return fmt.Errorf("failed to update schema version: %w", err)
 	}
-	err = updateMaintenanceVersion(db, dbVer.maint)
-	return fmt.Errorf("failed to update maintenance version: %w", err)
+	if err := updateMaintenanceVersion(db, dbVer.maint); err != nil {
+		return fmt.Errorf("failed to update maintenance version: %w", err)
+	}
+	return nil
 }
 
-/* define when needed
-func (u *Upgrader) upgradeSchema-to1() error {
-	log.Infof("Performing database upgrade 2.0.0 -> 2.1.0")
-	// describe the actions...
-	return whatever(u.db)
+func (u *Upgrader) upgradeSchema0to1() error {
+	log.Infof("Performing database upgrade 2.0.0 -> 2.1.0: replacing standalone address and block_time indexes with composite index")
+	if err := IndexAddressTableOnAddressBlockTime(u.db); err != nil {
+		return fmt.Errorf("failed to create composite addresses(address, block_time) index: %w", err)
+	}
+	if err := DeindexAddressTableOnAddress(u.db); err != nil && !errIsNotExist(err) {
+		return fmt.Errorf("failed to drop standalone address index: %w", err)
+	}
+	if err := DeindexBlockTimeOnTableAddress(u.db); err != nil && !errIsNotExist(err) {
+		return fmt.Errorf("failed to drop standalone block_time index: %w", err)
+	}
+	return nil
 }
-*/

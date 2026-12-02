@@ -2,6 +2,7 @@ package dbtypes
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -257,5 +258,47 @@ func TestSliceAddressUnspentCreditRowsAndMergeClamp(t *testing.T) {
 	mergedC := MergeRowsCompactRange([]*AddressRowCompact{{Address: "addr1", TxHash: ChainHash{2}, IsFunding: true}}, 1<<30, 1<<30, AddrMergedTxn)
 	if len(mergedC) != 0 {
 		t.Fatalf("MergeRowsCompactRange huge offset = %v, want empty", mergedC)
+	}
+}
+
+func TestMergeSortedRowsCompactRange(t *testing.T) {
+	// Rows sorted non-increasing by TxBlockTime, including a multi-row tx
+	// (txB) whose rows are split across another tx (txC) at the exact
+	// boundary timestamp (t=900) where len(mergedRows) reaches N.
+	txA := ChainHash{1}
+	txB := ChainHash{2}
+	txC := ChainHash{3}
+	txD := ChainHash{4}
+	txE := ChainHash{5}
+
+	rows := []*AddressRowCompact{
+		{Address: "addr1", TxBlockTime: 1000, TxHash: txA, IsFunding: true, Value: 100},
+		{Address: "addr1", TxBlockTime: 1000, TxHash: txA, IsFunding: false, Value: 40},
+		{Address: "addr1", TxBlockTime: 900, TxHash: txB, IsFunding: true, Value: 50},
+		{Address: "addr1", TxBlockTime: 900, TxHash: txC, IsFunding: true, Value: 75},
+		{Address: "addr1", TxBlockTime: 900, TxHash: txB, IsFunding: true, Value: 25}, // boundary-time continuation of txB
+		{Address: "addr1", TxBlockTime: 900, TxHash: txB, IsFunding: false, Value: 10},
+		{Address: "addr1", TxBlockTime: 800, TxHash: txD, IsFunding: true, Value: 200},
+		{Address: "addr1", TxBlockTime: 700, TxHash: txE, IsFunding: false, Value: 300},
+	}
+
+	views := []AddrTxnViewType{AddrMergedTxn, AddrMergedTxnCredit, AddrMergedTxnDebit}
+	for _, view := range views {
+		for offset := 0; offset <= 4; offset++ {
+			for n := 0; n <= 4; n++ {
+				want := MergeRowsCompactRange(rows, n, offset, view)
+				got := MergeSortedRowsCompactRange(rows, n, offset, view)
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("MergeSortedRowsCompactRange(N=%d, offset=%d, view=%v) = %+v, want %+v",
+						n, offset, view, got, want)
+				}
+			}
+		}
+	}
+
+	// Verify boundary-time continuation of txB was merged when N=2, offset=0.
+	got := MergeSortedRowsCompactRange(rows, 2, 0, AddrMergedTxn)
+	if len(got) != 2 || got[1].TxHash != txB || got[1].AtomsCredit != 75 || got[1].AtomsDebit != 10 || got[1].MergedCount != 3 {
+		t.Fatalf("boundary-time merge failed: got %+v", got)
 	}
 }
