@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package dcrrates;
 
-option go_package = ".";
+option go_package = "github.com/decred/dcrdata/exchanges/v3/ratesproto;dcrrates";
 
 // DCRRates takes a subscription from a client and pushes data as its received
 // from external sources.
