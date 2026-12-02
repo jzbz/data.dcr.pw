@@ -1,6 +1,6 @@
 module github.com/decred/dcrdata/gov/v6
 
-go 1.26.0
+go 1.27.4
 
 replace github.com/decred/dcrdata/v8 => ../
 
@@ -52,9 +52,9 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7 // indirect
 	go.etcd.io/bbolt v1.5.0 // indirect
-	golang.org/x/crypto v0.58.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
-	lukechampine.com/blake3 v1.4.1 // indirect
+	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
+	lukechampine.com/blake3 v1.5.3 // indirect
 )

@@ -1,16 +1,16 @@
 module github.com/decred/dcrdata/pubsub/democlient
 
-go 1.26.0
+go 1.27.4
 
 replace github.com/decred/dcrdata/v8 => ../../
 
 require (
+	github.com/AlecAivazis/survey/v2 v2.3.7
 	github.com/decred/dcrd/chaincfg/v3 v3.3.0
 	github.com/decred/dcrd/txscript/v4 v4.1.2
 	github.com/decred/dcrdata/v8 v8.0.0
 	github.com/decred/slog v1.2.0
 	github.com/jessevdk/go-flags v1.6.1
-	gopkg.in/AlecAivazis/survey.v1 v1.8.8
 )
 
 require (
@@ -46,9 +46,11 @@ require (
 	github.com/mgutz/ansi v0.0.0-20200706080929-d51e80ef957d // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7 // indirect
-	golang.org/x/crypto v0.58.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
+	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/term v0.48.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
-	lukechampine.com/blake3 v1.4.1 // indirect
+	lukechampine.com/blake3 v1.5.3 // indirect
 )

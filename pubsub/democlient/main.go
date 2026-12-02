@@ -10,10 +10,10 @@ import (
 	"os"
 	"time"
 
+	"github.com/AlecAivazis/survey/v2"
 	"github.com/decred/dcrd/chaincfg/v3"
 	"github.com/decred/dcrd/txscript/v4/stdaddr"
 	"github.com/decred/slog"
-	survey "gopkg.in/AlecAivazis/survey.v1"
 
 	exptypes "github.com/decred/dcrdata/v8/explorer/types"
 	"github.com/decred/dcrdata/v8/pubsub/psclient"
@@ -119,7 +119,7 @@ func main() {
 				Message: "What now?",
 				Options: []string{"subscribe", "unsubscribe", "ping the server", "version", "quit"},
 			}
-			err := survey.AskOne(actionPrompt, &a.action, nil)
+			err := survey.AskOne(actionPrompt, &a.action)
 			if err != nil {
 				log.Fatal(err)
 				continue
@@ -128,12 +128,12 @@ func main() {
 			switch a.action {
 			case "subscribe":
 				subPrompt.Default = AnotInB(allSubs, append(currentSubs, "address"))
-				_ = survey.AskOne(subPrompt, &a.data, nil)
+				_ = survey.AskOne(subPrompt, &a.data)
 				data := make([]string, 0, len(a.data))
 				for i := range a.data {
 					if a.data[i] == "address" {
 						var addr string
-						err = survey.AskOne(&survey.Input{Message: "Type the address."}, &addr, nil)
+						err = survey.AskOne(&survey.Input{Message: "Type the address."}, &addr)
 						if err != nil {
 							log.Fatal(err)
 							continue
@@ -159,7 +159,7 @@ func main() {
 
 			case "unsubscribe":
 				unsubPrompt.Options = currentSubs
-				_ = survey.AskOne(unsubPrompt, &a.data, nil)
+				_ = survey.AskOne(unsubPrompt, &a.data)
 
 				err := unsubscribe(a.data)
 				if err != nil {

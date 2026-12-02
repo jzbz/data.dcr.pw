@@ -10,7 +10,7 @@ this repository and follow the build instructions below.
 ## Building the Image
 
 The repository root `Dockerfile` uses a multi-stage Debian Trixie build: the
-`build` stage compiles `cmd/dcrdata` with `golang:1.27.3-trixie`, and the final
+`build` stage compiles `cmd/dcrdata` with `golang:1.27.4-trixie`, and the final
 `debian:trixie-slim` runtime image contains `/app/dcrdata`, `/app/views_v2`,
 `/app/public`, and `ca-certificates` (no Go toolchain or Node.js).
 
@@ -34,15 +34,15 @@ toolchain, use the Go builder image directly when compiling a host binary inside
 a container:
 
 ```sh
-docker run --rm -v "${PWD}:/src" -w /src/cmd/dcrdata golang:1.27.3-trixie go build -o /src/dcrdata .
+docker run --rm -v "${PWD}:/src" -w /src/cmd/dcrdata golang:1.27.4-trixie go build -o /src/dcrdata .
 ```
 
 To cross-compile for other operating systems or architectures, set `GOOS` and
 `GOARCH`:
 
 ```sh
-docker run --rm -e GOOS=darwin -e GOARCH=amd64 -v "${PWD}:/src" -w /src/cmd/dcrdata golang:1.27.3-trixie go build -o /src/dcrdata .
-docker run --rm -e GOOS=windows -e GOARCH=amd64 -v "${PWD}:/src" -w /src/cmd/dcrdata golang:1.27.3-trixie go build -o /src/dcrdata.exe .
+docker run --rm -e GOOS=darwin -e GOARCH=amd64 -v "${PWD}:/src" -w /src/cmd/dcrdata golang:1.27.4-trixie go build -o /src/dcrdata .
+docker run --rm -e GOOS=windows -e GOARCH=amd64 -v "${PWD}:/src" -w /src/cmd/dcrdata golang:1.27.4-trixie go build -o /src/dcrdata.exe .
 ```
 
 ## Developing dcrdata Using a Container
@@ -51,7 +51,7 @@ To start an interactive shell with the Go toolchain and the repository mounted
 from your host:
 
 ```sh
-docker run -ti --rm -v "${PWD}:/src" -w /src golang:1.27.3-trixie /bin/bash
+docker run -ti --rm -v "${PWD}:/src" -w /src golang:1.27.4-trixie /bin/bash
 ```
 
 You can run `go build`, `go test`, or `gofmt` inside the container and any

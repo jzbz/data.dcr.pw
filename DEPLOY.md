@@ -116,8 +116,8 @@ Useful flags:
 | `--testnet` | Index testnet instead of mainnet. |
 | `--skip-dcrd` | Don't install dcrd; connect to an existing node (see below). |
 | `--dcrdserv/-user/-pass/-cert` | Coordinates of an existing dcrd (with `--skip-dcrd`). |
-| `--go-version <v>` | Go toolchain version (default `1.27.3`). |
-| `--dcrd-version <v>` | dcrd module version to `go install` (default `latest`). dcrd 2.1.6 is module `v1.10.8`; its tag, `release-v2.1.6`, works too. |
+| `--go-version <v>` | Go toolchain version (default `1.27.4`). |
+| `--dcrd-version <v>` | dcrd module version to `go install` (default `latest`). dcrd 2.1.7 is module `v1.10.9`; its tag, `release-v2.1.7`, works too. |
 | `--no-repair` | Don't repair a desynced stake database; only report it (see [Troubleshooting](#troubleshooting)). |
 
 Run `./deploy.sh --help` for the full list. The rest of this document explains
@@ -156,11 +156,11 @@ dcrdata targets the Go version in `go.mod`. Distro packages are often older, so
 install the official toolchain:
 
 ```sh
-GO_VERSION=1.27.3
+GO_VERSION=1.27.4
 ARCH=$(dpkg --print-architecture)   # amd64 or arm64
 case "$ARCH" in   # sha256 from https://go.dev/dl/; deploy.sh pins the same sums
-  amd64) GO_SHA256=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40 ;;
-  arm64) GO_SHA256=a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49 ;;
+  amd64) GO_SHA256=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 ;;
+  arm64) GO_SHA256=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92 ;;
 esac
 curl -fsSL "https://dl.google.com/go/go${GO_VERSION}.linux-${ARCH}.tar.gz" -o /tmp/go.tar.gz
 # Chained so a mismatch leaves the installed Go alone.
@@ -172,7 +172,7 @@ export PATH=$PATH:/usr/local/go/bin
 go version
 ```
 
-> The sums are for 1.27.3. For another version, take the sum from
+> The sums are for 1.27.4. For another version, take the sum from
 > [go.dev/dl](https://go.dev/dl/) rather than from the server that sends the
 > tarball.
 
@@ -232,12 +232,12 @@ installed (architecture-independent, always a compatible release):
 ```sh
 sudo useradd --system --create-home --home-dir /opt/dcrd --shell /usr/sbin/nologin dcrd
 sudo GOBIN=/usr/local/bin /usr/local/go/bin/go install github.com/decred/dcrd@latest
-sudo GOBIN=/usr/local/bin /usr/local/go/bin/go install decred.org/dcrctl@release-v2.1.6
+sudo GOBIN=/usr/local/bin /usr/local/go/bin/go install decred.org/dcrctl@release-v2.1.7
 ```
 
 (Both installs run as root: `GOBIN=/usr/local/bin` is not writable by the
-`dcrd` user. dcrd's 2.x releases carry v1 module versions (2.1.6 is
-`v1.10.8`), so `@latest` is the newest release. `dcrctl` lives in its own module,
+`dcrd` user. dcrd's 2.x releases carry v1 module versions (2.1.7 is
+`v1.10.9`), so `@latest` is the newest release. `dcrctl` lives in its own module,
 `decred.org/dcrctl`, whose `@latest` is still v1.6.2 from 2021; install the
 `release-v` tag matching `dcrd --version`, as `deploy.sh` does.)
 

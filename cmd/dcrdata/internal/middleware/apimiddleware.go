@@ -25,8 +25,8 @@ import (
 	"github.com/decred/dcrd/txscript/v4/stdaddr"
 	"github.com/decred/dcrd/wire"
 	apitypes "github.com/decred/dcrdata/v8/api/types"
-	"github.com/didip/tollbooth/v6"
-	"github.com/didip/tollbooth/v6/limiter"
+	"github.com/didip/tollbooth/v8"
+	"github.com/didip/tollbooth/v8/limiter"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/docgen"
 )
@@ -93,7 +93,7 @@ func NewLimiter(max float64) *Limiter {
 	lim := tollbooth.NewLimiter(max, &limiter.ExpirableOptions{
 		DefaultExpirationTTL: time.Hour,
 	})
-	lim.SetIPLookups([]string{"RemoteAddr"})
+	lim.SetIPLookup(limiter.IPLookup{Name: "RemoteAddr"})
 	lim.SetIgnoreURL(true)
 	lim.SetMessage(fmt.Sprintf(
 		"You have reached the maximum request limit (%g req/s)", max))

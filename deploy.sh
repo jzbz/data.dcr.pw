@@ -44,10 +44,10 @@
 #   --dcrduser <user>  Existing dcrd RPC username  (with --skip-dcrd).
 #   --dcrdpass <pass>  Existing dcrd RPC password  (with --skip-dcrd).
 #   --dcrdcert <path>  Existing dcrd rpc.cert file (with --skip-dcrd).
-#   --go-version <v>   Go toolchain version        (default: 1.27.3).
+#   --go-version <v>   Go toolchain version        (default: 1.27.4).
 #   --dcrd-version <v> dcrd module version to go install (default: latest;
-#                      dcrd 2.1.6 is module v1.10.8, or name its tag,
-#                      release-v2.1.6).
+#                      dcrd 2.1.7 is module v1.10.9, or name its tag,
+#                      release-v2.1.7).
 #   --listen <addr>    dcrdata internal listen     (default: 127.0.0.1:7777).
 #   --no-repair        Do not repair a stake-database desync; only report it.
 #   -h, --help         Show this help.
@@ -56,13 +56,13 @@ set -euo pipefail
 
 # ---- Configuration --------------------------------------------------------
 
-GO_VERSION="1.27.3"
+GO_VERSION="1.27.4"
 # sha256 of the official go${GO_VERSION} linux tarballs (https://go.dev/dl/).
 # Bump together with GO_VERSION. A --go-version override is checked against
 # the .sha256 file published beside its tarball instead.
 GO_PINNED_VERSION="${GO_VERSION}"
-GO_SHA256_AMD64="65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40"
-GO_SHA256_ARM64="a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49"
+GO_SHA256_AMD64="7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+GO_SHA256_ARM64="3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92"
 DCRD_VERSION="latest"
 REPO_URL="https://github.com/jzbz/data.dcr.pw"
 # Where this script is served from, quoted in usage when it was piped to bash

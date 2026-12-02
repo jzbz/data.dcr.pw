@@ -1,6 +1,6 @@
 module github.com/decred/dcrdata/testutil/dbload
 
-go 1.26.0
+go 1.27.4
 
 replace github.com/decred/dcrdata/v8 => ../../
 
