@@ -322,7 +322,7 @@ func (s *insightMempoolStub) UnconfirmedTxnsForAddress(addr string) (*txhelpers.
 func TestGetAddressesTxnOutputPanicUnlockAndNilUnconfirmed(t *testing.T) {
 	const addr = "DsZQaCQES5vh3JmcyyFokJYz3aSw8Sm1dsQ"
 
-	// 1. Panic inside AddressUTXO must release inflightLimiter instead of deadlocking.
+	// 1. Panic inside AddressUTXO must release utxoSem instead of leaking a slot.
 	panicBlockData := &insightBlockDataStub{
 		height: 100,
 		utxoFn: func(context.Context, string) ([]*dbtypes.AddressTxnOutput, bool, error) {
@@ -341,10 +341,9 @@ func TestGetAddressesTxnOutputPanicUnlockAndNilUnconfirmed(t *testing.T) {
 		mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/addr/"+addr+"/utxo", nil))
 	}()
 
-	if !iapi.inflightLimiter.TryLock() {
-		t.Fatal("inflightLimiter remained locked after panic in AddressUTXO")
+	if got := len(iapi.utxoSem); got != 0 {
+		t.Fatalf("utxoSem leaked %d slots after panic in AddressUTXO", got)
 	}
-	iapi.inflightLimiter.Unlock()
 
 	// 2. Nil unconfirmedTxnOutputs from mempool must not panic at PrevOuts loop.
 	okBlockData := &insightBlockDataStub{
@@ -578,5 +577,57 @@ func TestPostAddrsTxsCtxOmitsMissingTo(t *testing.T) {
 	}
 	if gotHasTo {
 		t.Fatalf("expected ctxTo to be unset when omitted in POST /addrs/txs, got to=%d ok=true", gotTo)
+	}
+}
+
+func TestInsightConcurrencyCapsAndInflight503(t *testing.T) {
+	const addr = "DsZQaCQES5vh3JmcyyFokJYz3aSw8Sm1dsQ"
+	stub := &insightBlockDataStub{
+		height: 100,
+		utxoFn: func(context.Context, string) ([]*dbtypes.AddressTxnOutput, bool, error) {
+			return []*dbtypes.AddressTxnOutput{}, false, nil
+		},
+	}
+	mp := &insightMempoolStub{
+		fn: func(string) (*txhelpers.AddressOutpoints, int64, error) { return nil, 0, nil },
+	}
+	iapi := NewInsightAPI(nil, stub, chaincfg.MainNetParams(), mp, "", nil)
+	mux := chi.NewRouter()
+	mux.With(m.AddressPathCtxN(1)).Get("/addr/{address}/utxo", iapi.getAddressesTxnOutput)
+	mux.With(m.AddressPathCtxN(1)).Get("/addrs/{address}/txs", iapi.getAddressesTxn)
+
+	// Saturated utxoSem returns 503 immediately instead of blocking.
+	for range maxConcurrentUTXOReqs {
+		iapi.utxoSem <- struct{}{}
+	}
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/addr/"+addr+"/utxo", nil))
+	for range maxConcurrentUTXOReqs {
+		<-iapi.utxoSem
+	}
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("saturated utxoSem status = %d, want 503", rr.Code)
+	}
+
+	// Reaching inflightUTXOLimit returns 503 immediately instead of blocking.
+	iapi.inflightUTXOs = inflightUTXOLimit
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/addr/"+addr+"/utxo", nil))
+	iapi.inflightUTXOs = 0
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("inflightUTXOLimit status = %d, want 503", rr.Code)
+	}
+
+	// Saturated addrsTxSem returns 503 immediately.
+	for range maxConcurrentAddrsTxReqs {
+		iapi.addrsTxSem <- struct{}{}
+	}
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/addrs/"+addr+"/txs", nil))
+	for range maxConcurrentAddrsTxReqs {
+		<-iapi.addrsTxSem
+	}
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("saturated addrsTxSem status = %d, want 503", rr.Code)
 	}
 }

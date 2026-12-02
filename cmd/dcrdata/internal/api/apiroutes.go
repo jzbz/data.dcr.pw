@@ -114,6 +114,75 @@ type DataSource interface {
 	GetMempoolPriceCountTime() *apitypes.PriceCountTime
 }
 
+const (
+	// maxCSVDownloadReqPerSec caps per-IP CSV download rate on /download/*.
+	maxCSVDownloadReqPerSec = 2
+
+	// maxConcurrentCSVDownloads caps simultaneous address CSV exports.
+	maxConcurrentCSVDownloads = 4
+
+	// maxConcurrentTicketPoolFull caps simultaneous /stake/pool/.../full calls.
+	maxConcurrentTicketPoolFull = 2
+
+	// maxTicketPoolHistoryDepth restricts /stake/pool/b/{idx}/full to recent
+	// heights so callers cannot thrash the global TicketPool cursor across
+	// hundreds of thousands of historical blocks.
+	maxTicketPoolHistoryDepth = 2048
+
+	chartDownsampleMinPoints       = 200
+	chartDownsampleMaxPoints       = 1000
+	chartDownsampleStep            = 100
+	maxChartDownsampleCacheEntries = 256
+)
+
+type downsampleCacheKey struct {
+	chartType string
+	bin       string
+	axis      string
+	maxPoints int
+}
+
+type chartDownsampleCache struct {
+	mtx     sync.Mutex
+	height  uint32
+	entries map[downsampleCacheKey][]byte
+}
+
+func (dc *chartDownsampleCache) get(height uint32, key downsampleCacheKey) ([]byte, bool) {
+	dc.mtx.Lock()
+	defer dc.mtx.Unlock()
+	if dc.height != height || dc.entries == nil {
+		return nil, false
+	}
+	b, ok := dc.entries[key]
+	return b, ok
+}
+
+func (dc *chartDownsampleCache) set(height uint32, key downsampleCacheKey, data []byte) {
+	dc.mtx.Lock()
+	defer dc.mtx.Unlock()
+	if dc.height != height || dc.entries == nil {
+		dc.height = height
+		dc.entries = make(map[downsampleCacheKey][]byte)
+	}
+	if len(dc.entries) >= maxChartDownsampleCacheEntries {
+		if _, exists := dc.entries[key]; !exists {
+			return
+		}
+	}
+	dc.entries[key] = data
+}
+
+func snapChartMaxPoints(n int) int {
+	if n <= chartDownsampleMinPoints {
+		return chartDownsampleMinPoints
+	}
+	if n >= chartDownsampleMaxPoints {
+		return chartDownsampleMaxPoints
+	}
+	return ((n + chartDownsampleStep/2) / chartDownsampleStep) * chartDownsampleStep
+}
+
 // dcrdata application context used by all route handlers
 type appContext struct {
 	nodeClient  *rpcclient.Client
@@ -126,7 +195,10 @@ type appContext struct {
 	maxCSVAddrs int
 	charts      *cache.ChartData
 
-	treasuryChart *treasuryChartCache
+	treasuryChart   *treasuryChartCache
+	downsampleCache chartDownsampleCache
+	csvSem          chan struct{}
+	ticketPoolSem   chan struct{}
 }
 
 // AppContextConfig is the configuration for the appContext and the only
@@ -166,6 +238,8 @@ func NewContext(cfg *AppContextConfig) *appContext {
 		maxCSVAddrs:   cfg.MaxAddrs,
 		charts:        cfg.Charts,
 		treasuryChart: &treasuryChartCache{},
+		csvSem:        make(chan struct{}, maxConcurrentCSVDownloads),
+		ticketPoolSem: make(chan struct{}, maxConcurrentTicketPoolFull),
 	}
 }
 
@@ -1557,6 +1631,25 @@ func (c *appContext) getTicketPool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if c.Status != nil {
+		tip := int64(c.Status.Height())
+		if tip > maxTicketPoolHistoryDepth && idx < tip-maxTicketPoolHistoryDepth {
+			http.Error(w, fmt.Sprintf("historical full ticket pool queries are limited to the most recent %d blocks",
+				maxTicketPoolHistoryDepth), http.StatusBadRequest)
+			return
+		}
+	}
+
+	if c.ticketPoolSem != nil {
+		select {
+		case c.ticketPoolSem <- struct{}{}:
+			defer func() { <-c.ticketPoolSem }()
+		default:
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
+	}
+
 	tp, err := c.DataSource.GetPool(idx)
 	if err != nil {
 		apiLog.Errorf("Unable to fetch ticket pool: %v", err)
@@ -1789,6 +1882,16 @@ func (c *appContext) addressIoCsv(crlf bool, w http.ResponseWriter, r *http.Requ
 		log.Debugf("Error validating address %s: %v", address, err)
 		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 		return
+	}
+
+	if c.csvSem != nil {
+		select {
+		case c.csvSem <- struct{}{}:
+			defer func() { <-c.csvSem }()
+		default:
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
 	}
 
 	// TODO: Improve the DB component also to avoid retrieving all row data
@@ -2145,9 +2248,25 @@ func (c *appContext) ChartTypeData(w http.ResponseWriter, r *http.Request) {
 	// Optional ?max=N downsamples the series server-side so preview/overview
 	// charts don't ship full history (which is large and slow to transfer). The
 	// detail view omits max to keep full resolution for its range presets.
-	if maxStr := r.URL.Query().Get("max"); maxStr != "" {
+	// Skip downsampling on bin=block (multi-MB per-block JSON arrays) and snap
+	// max to coarse presets cached per block height to prevent CPU/memory DoS.
+	if maxStr := r.URL.Query().Get("max"); maxStr != "" && bin != "block" {
 		if maxPoints, perr := strconv.Atoi(maxStr); perr == nil && maxPoints >= 2 {
-			if ds, derr := downsampleChartJSON(chartData, maxPoints); derr == nil {
+			snapped := snapChartMaxPoints(maxPoints)
+			var height uint32
+			if c.Status != nil {
+				height = c.Status.Height()
+			}
+			key := downsampleCacheKey{
+				chartType: chartType,
+				bin:       bin,
+				axis:      axis,
+				maxPoints: snapped,
+			}
+			if cached, ok := c.downsampleCache.get(height, key); ok {
+				chartData = cached
+			} else if ds, derr := downsampleChartJSON(chartData, snapped); derr == nil {
+				c.downsampleCache.set(height, key, ds)
 				chartData = ds
 			}
 		}

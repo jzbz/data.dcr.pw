@@ -338,3 +338,69 @@ func TestGetVoteVersionQueryRejectsNegativeAndOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestChartMaxPointsSnappingAndCache(t *testing.T) {
+	cases := map[int]int{2: 200, 199: 200, 200: 200, 249: 200, 250: 300, 540: 500, 999: 1000, 50000: 1000}
+	for in, want := range cases {
+		if got := snapChartMaxPoints(in); got != want {
+			t.Errorf("snapChartMaxPoints(%d) = %d, want %d", in, got, want)
+		}
+	}
+
+	var dc chartDownsampleCache
+	key := downsampleCacheKey{chartType: "ticket-price", bin: "day", maxPoints: 500}
+	dc.set(100, key, []byte(`{"t":[1]}`))
+	if got, ok := dc.get(100, key); !ok || string(got) != `{"t":[1]}` {
+		t.Fatalf("cache miss at same height: ok=%v got=%q", ok, got)
+	}
+	if _, ok := dc.get(101, key); ok {
+		t.Fatal("expected cache invalidation when block height advances")
+	}
+}
+
+func TestTicketPoolDepthAndConcurrencyCaps(t *testing.T) {
+	app := &appContext{
+		DataSource:    &stubDataSource{},
+		Status:        apitypes.NewStatus(10000, 0, 0, "", "mainnet"),
+		ticketPoolSem: make(chan struct{}, maxConcurrentTicketPoolFull),
+		csvSem:        make(chan struct{}, maxConcurrentCSVDownloads),
+	}
+	mux := chi.NewRouter()
+	mux.With(m.BlockIndexOrHashPathCtx).Get("/stake/pool/b/{idxorhash}/full", app.getTicketPool)
+
+	// Historical height older than maxTicketPoolHistoryDepth must return 400.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/stake/pool/b/100/full", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("old historical ticket pool status = %d, want 400", rec.Code)
+	}
+
+	// Saturated ticketPoolSem must return 503 immediately.
+	for range maxConcurrentTicketPoolFull {
+		app.ticketPoolSem <- struct{}{}
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/stake/pool/b/9990/full", nil))
+	for range maxConcurrentTicketPoolFull {
+		<-app.ticketPoolSem
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("saturated ticketPoolSem status = %d, want 503", rec.Code)
+	}
+
+	// NewFileRouter rate-limits /address/io/{address} requests from the same IP.
+	fm := NewFileRouter(app, false, 1)
+	var limited int
+	for range 5 {
+		req := httptest.NewRequest(http.MethodGet, "/address/io/invalid", nil)
+		req.RemoteAddr = "192.0.2.55:1234"
+		rec = httptest.NewRecorder()
+		fm.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			limited++
+		}
+	}
+	if limited != 4 {
+		t.Fatalf("NewFileRouter rate-limited %d of 5 requests, want 4", limited)
+	}
+}

@@ -674,8 +674,8 @@ func _main(ctx context.Context) error {
 	apiMux := api.NewAPIRouter(app, cfg.IndentJSON, cfg.UseRealIP, cfg.CompressAPI,
 		cfg.APIReqRateLimit)
 
-	// File downloads piggy-back on the API.
-	fileMux := api.NewFileRouter(app, cfg.UseRealIP)
+	// File downloads piggy-back on the API with a tighter rate limit.
+	fileMux := api.NewFileRouter(app, cfg.UseRealIP, cfg.APIReqRateLimit)
 
 	// Configure the explorer web pages router.
 	webMux := chi.NewRouter()
@@ -750,7 +750,7 @@ func _main(ctx context.Context) error {
 		r.Mount("/insight/api", insightMux.Mux)
 
 		if insightSocketServer != nil {
-			r.With(mw.NoOrigin).Get("/insight/socket.io/", insightSocketServer.ServeHTTP)
+			r.With(mw.RateLimiter(cfg.InsightReqRateLimit), mw.NoOrigin).Get("/insight/socket.io/", insightSocketServer.ServeHTTP)
 		}
 	})
 

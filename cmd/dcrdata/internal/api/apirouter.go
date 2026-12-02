@@ -132,9 +132,9 @@ func NewAPIRouter(app *appContext, JSONIndent string, useRealIP, compressLarge b
 		})
 		r.Route("/pool", func(rd chi.Router) {
 			rd.With(app.BlockIndexLatestCtx).Get("/", app.getTicketPoolInfo)
-			rd.With(app.BlockIndexLatestCtx).Get("/full", app.getTicketPool)
+			rd.With(compMiddleware, app.BlockIndexLatestCtx).Get("/full", app.getTicketPool)
 			rd.With(m.BlockIndexPathCtx).Get("/b/{idx}", app.getTicketPoolInfo)
-			rd.With(m.BlockIndexOrHashPathCtx).Get("/b/{idxorhash}/full", app.getTicketPool)
+			rd.With(compMiddleware, m.BlockIndexOrHashPathCtx).Get("/b/{idxorhash}/full", app.getTicketPool)
 			rd.With(m.BlockIndex0PathCtx, m.BlockIndexPathCtx).Get("/r/{idx0}/{idx}", app.getTicketPoolInfoRange)
 		})
 		r.Route("/diff", func(rd chi.Router) {
@@ -308,8 +308,12 @@ func NewAPIRouter(app *appContext, JSONIndent string, useRealIP, compressLarge b
 }
 
 // NewFileRouter creates a new HTTP request path router/mux for file downloads.
-func NewFileRouter(app *appContext, useRealIP bool) fileMux {
+func NewFileRouter(app *appContext, useRealIP bool, reqPerSecLimit float64) fileMux {
 	mux := stackedMux(useRealIP)
+	if reqPerSecLimit > maxCSVDownloadReqPerSec {
+		reqPerSecLimit = maxCSVDownloadReqPerSec
+	}
+	mux.Use(m.RateLimiter(reqPerSecLimit))
 
 	mux.Route("/address", func(rd chi.Router) {
 		// Allow browser cache for 3 minutes.

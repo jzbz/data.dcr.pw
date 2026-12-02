@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/decred/dcrd/chaincfg/v3"
@@ -26,7 +27,11 @@ import (
 	"github.com/decred/dcrdata/v8/txhelpers"
 )
 
-const maxAddressSubsPerConn = 32768
+const (
+	maxAddressSubsPerConn    = 1000
+	maxSocketIOConns         = 512
+	maxTotalWatchedAddresses = 50000
+)
 
 type roomSubscriptionCounter struct {
 	sync.RWMutex
@@ -49,6 +54,7 @@ type SocketServer struct {
 	params           *chaincfg.Params
 	watchedAddresses *roomSubscriptionCounter
 	txGetter         txhelpers.RawTransactionGetter
+	activeConns      atomic.Int64
 }
 
 // InsightSocketVin represents a single vin for the Insight "vin" JSON object
@@ -136,6 +142,11 @@ func NewSocketServer(params *chaincfg.Params, txGetter txhelpers.RawTransactionG
 	// need it should explicitly subscribe, and this seems to be how clients
 	// behave already.
 	server.OnConnect("", func(so socketio.Conn) error {
+		if n := server.activeConns.Add(1); n > maxSocketIOConns {
+			server.activeConns.Add(-1)
+			apiLog.Warnf("Rejecting socket.io connection %s: at connection limit (%d)", so.ID(), maxSocketIOConns)
+			return fmt.Errorf("too many concurrent socket.io connections")
+		}
 		// Initialize the Conn's context, the connection's general purpose data,
 		// to hold the set of address room subscriptions.
 		so.SetContext(&connAddrSubs{addrs: make(map[string]struct{})})
@@ -192,15 +203,22 @@ func NewSocketServer(params *chaincfg.Params, txGetter txhelpers.RawTransactionG
 			so.Emit("error", msg)
 			return "error: " + msg
 		}
-		subs.addrs[room] = struct{}{}
+		addrs.Lock()
+		if _, exists := addrs.c[room]; !exists && len(addrs.c) >= maxTotalWatchedAddresses {
+			addrs.Unlock()
+			apiLog.Warnf("Client %s failed to subscribe: global watched-address limit (%d) reached.",
+				so.ID(), maxTotalWatchedAddresses)
+			msg := `"too many global address subscriptions"`
+			so.Emit("error", msg)
+			return "error: " + msg
+		}
+		addrs.c[room]++
+		addrs.Unlock()
 
+		subs.addrs[room] = struct{}{}
 		so.Join(room)
 		apiLog.Debugf("socket.io client %s joined address room %s (%d subscriptions)",
 			so.ID(), room, len(subs.addrs))
-
-		addrs.Lock()
-		addrs.c[room]++
-		addrs.Unlock()
 		return "ok"
 	})
 
@@ -215,7 +233,11 @@ func NewSocketServer(params *chaincfg.Params, txGetter txhelpers.RawTransactionG
 		}
 		subs.mtx.Lock()
 		defer subs.mtx.Unlock()
+		if subs.closed {
+			return
+		}
 		subs.closed = true
+		server.activeConns.Add(-1)
 		addrs.Lock()
 		for str := range subs.addrs {
 			if c, ok := addrs.c[str]; ok {

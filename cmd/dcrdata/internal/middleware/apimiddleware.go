@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/decred/dcrd/chaincfg/chainhash"
 	"github.com/decred/dcrd/chaincfg/v3"
@@ -89,8 +90,11 @@ type Limiter struct {
 // trusted reverse proxy, install chi's RealIP middleware before the limiter so
 // that RemoteAddr holds the client's address rather than the proxy's.
 func NewLimiter(max float64) *Limiter {
-	lim := tollbooth.NewLimiter(max, nil)
+	lim := tollbooth.NewLimiter(max, &limiter.ExpirableOptions{
+		DefaultExpirationTTL: time.Hour,
+	})
 	lim.SetIPLookups([]string{"RemoteAddr"})
+	lim.SetIgnoreURL(true)
 	lim.SetMessage(fmt.Sprintf(
 		"You have reached the maximum request limit (%g req/s)", max))
 	return &Limiter{lim}

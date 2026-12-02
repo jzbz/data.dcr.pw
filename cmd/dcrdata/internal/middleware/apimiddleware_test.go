@@ -272,3 +272,20 @@ func TestRateLimiterIgnoresForwardedHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestRateLimiterSharesBucketAcrossURLs(t *testing.T) {
+	h := RateLimiter(1)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	var limited int
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest("GET", fmt.Sprintf("/api/block/%d", i), nil)
+		req.RemoteAddr = "192.0.2.99:54321"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			limited++
+		}
+	}
+	if limited != 4 {
+		t.Errorf("%d of 5 requests across distinct URLs from one IP were limited, want 4", limited)
+	}
+}

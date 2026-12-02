@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -73,6 +72,14 @@ const (
 	// higher than maxInsightAddrsUTXOs to allow smaller requests to be
 	// processed concurrently with a very large request.
 	inflightUTXOLimit = maxInsightAddrsUTXOs * 5 / 4
+
+	// maxConcurrentUTXOReqs caps concurrent DB/mempool work in
+	// getAddressesTxnOutput without holding a global mutex across writes.
+	maxConcurrentUTXOReqs = 16
+
+	// maxConcurrentAddrsTxReqs caps concurrent multi-address transaction batch
+	// queries in getAddressesTxn.
+	maxConcurrentAddrsTxReqs = 16
 )
 
 // MempoolAddressChecker is an interface implementing UnconfirmedTxnsForAddress
@@ -83,15 +90,16 @@ type MempoolAddressChecker interface {
 // InsightApi contains the resources for the Insight HTTP API. InsightApi's
 // methods include the http.Handlers for the URL path routes.
 type InsightApi struct {
-	nodeClient      *rpcclient.Client
-	BlockData       BlockDataSource
-	params          *chaincfg.Params
-	mp              MempoolAddressChecker
-	status          *apitypes.Status
-	JSONIndent      string
-	ReqPerSecLimit  float64
-	inflightUTXOs   int64
-	inflightLimiter sync.Mutex
+	nodeClient     *rpcclient.Client
+	BlockData      BlockDataSource
+	params         *chaincfg.Params
+	mp             MempoolAddressChecker
+	status         *apitypes.Status
+	JSONIndent     string
+	ReqPerSecLimit float64
+	inflightUTXOs  int64
+	utxoSem        chan struct{}
+	addrsTxSem     chan struct{}
 }
 
 // NewInsightAPI is the constructor for InsightApi.
@@ -106,6 +114,8 @@ func NewInsightAPI(client *rpcclient.Client, blockData BlockDataSource, params *
 		status:         status,
 		JSONIndent:     JSONIndent,
 		ReqPerSecLimit: defaultReqPerSecLimit,
+		utxoSem:        make(chan struct{}, maxConcurrentUTXOReqs),
+		addrsTxSem:     make(chan struct{}, maxConcurrentAddrsTxReqs),
 	}
 }
 
@@ -375,19 +385,38 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 
 	t0 := time.Now()
 
-	// When complete, subtract inflightUTXOs from this goroutine. If this call
-	// got completion priority (hit the UTXO limit), and thus held the lock,
-	// unlock prior to decrementing the in-flight UTXO count.
-	var inflightUTXOs int64
-	var priority bool
-	var locked bool
-	defer func() {
-		if locked {
-			iapi.inflightLimiter.Unlock()
-			if priority {
-				apiLog.Info("Relinquishing prioritized goroutine status.")
-			}
+	// Reject immediately if in-flight UTXO memory is already over the soft cap,
+	// rather than blocking all callers behind a global mutex.
+	if atomic.LoadInt64(&iapi.inflightUTXOs) >= inflightUTXOLimit {
+		http.Error(w, "Server busy handling UTXO queries. Please try again shortly.",
+			http.StatusServiceUnavailable)
+		return
+	}
+
+	// Acquire a bounded concurrency slot for the DB/mempool phase and release
+	// it before writing the HTTP response so slow clients cannot starve others.
+	var semHeld bool
+	if iapi.utxoSem != nil {
+		select {
+		case iapi.utxoSem <- struct{}{}:
+			semHeld = true
+		default:
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
 		}
+	}
+	releaseSem := func() {
+		if semHeld {
+			semHeld = false
+			<-iapi.utxoSem
+		}
+	}
+
+	// When complete, release any still-held semaphore slot and subtract
+	// inflightUTXOs from this goroutine.
+	var inflightUTXOs int64
+	defer func() {
+		releaseSem()
 		final := atomic.AddInt64(&iapi.inflightUTXOs, -inflightUTXOs)
 		apiLog.Tracef("Removing %d inflight UTXOs. New total = %d.", inflightUTXOs, final)
 
@@ -400,12 +429,10 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 	currentHeight := int32(iapi.BlockData.Height())
 
 	for i, address := range addresses {
-		// Unless this goroutine got completion priority on a previous address
-		// and locked out other goroutines, we must wait for the lock to prevent
-		// simultaneous requests from exceeding the inflight UTXO limit.
-		if !priority {
-			iapi.inflightLimiter.Lock()
-			locked = true
+		if i > 0 && atomic.LoadInt64(&iapi.inflightUTXOs) >= inflightUTXOLimit {
+			http.Error(w, "Server busy handling UTXO queries. Please try again shortly.",
+				http.StatusServiceUnavailable)
+			return
 		}
 
 		tStart := time.Now()
@@ -416,32 +443,12 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 		apiLog.Debugf("AddressUTXO completed for %s with %d UTXOs in %v.",
 			address, len(confirmedTxnOutputs), time.Since(tStart))
 
-		// Account for in-flight UTXOs before error checking and unlocking.
+		// Account for in-flight UTXOs before error checking.
 		newInflightUTXOs := int64(len(confirmedTxnOutputs))
 		totalInflight := atomic.AddInt64(&iapi.inflightUTXOs, newInflightUTXOs)
 		apiLog.Tracef("Adding %d inflight (confirmed) UTXOs to the total.", newInflightUTXOs)
 		inflightUTXOs += newInflightUTXOs
 
-		// While locked, check in-flight UTXO count. If over the limit, become
-		// the prioritized goroutine and hold the lock until this http handler
-		// completes (and decrements the inflight UTXO count).
-		if !priority {
-			if totalInflight >= inflightUTXOLimit {
-				// Over the limit, but it's our turn to wrap it up.
-				priority = true
-				apiLog.Infof("Becoming prioritized getAddressesTxnOutput "+
-					"goroutine with %d total in-flight UTXOs.", totalInflight)
-				// Unblock occurs only when we finish this entire http request.
-			} else {
-				// Otherwise, unlock now that the query and iapi.inflightUTXOs
-				// has been updated.
-				locked = false
-				iapi.inflightLimiter.Unlock()
-			}
-		}
-
-		// Check the returned error value from the query now that the limiter is
-		// unlocked or unlocking is deferred.
 		if dbtypes.IsTimeoutErr(err) {
 			apiLog.Errorf("AddressUTXO: %v", err)
 			http.Error(w, "Database timeout.", http.StatusServiceUnavailable)
@@ -587,6 +594,9 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 		return txnOutputs[i].Confirmations < txnOutputs[j].Confirmations
 	})
 
+	// Release the concurrency slot before streaming the response so slow
+	// clients cannot block other UTXO queries.
+	releaseSem()
 	writeJSON(w, txnOutputs, m.GetIndentCtx(r))
 }
 
@@ -852,6 +862,24 @@ func (iapi *InsightApi) getAddressesTxn(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var semHeld bool
+	if iapi.addrsTxSem != nil {
+		select {
+		case iapi.addrsTxSem <- struct{}{}:
+			semHeld = true
+		default:
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
+	}
+	releaseSem := func() {
+		if semHeld {
+			semHeld = false
+			<-iapi.addrsTxSem
+		}
+	}
+	defer releaseSem()
+
 	// Initialize output structure.
 	addressOutput := new(apitypes.InsightMultiAddrsTxOutput)
 	var UnconfirmedTxs []chainhash.Hash
@@ -992,6 +1020,7 @@ func (iapi *InsightApi) getAddressesTxn(w http.ResponseWriter, r *http.Request) 
 		addressOutput.Items = make([]apitypes.InsightTx, 0)
 	}
 
+	releaseSem()
 	writeJSON(w, addressOutput, m.GetIndentCtx(r))
 }
 
