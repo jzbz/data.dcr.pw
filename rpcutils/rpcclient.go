@@ -239,7 +239,7 @@ func GetBlockHeaderVerbose(client BlockFetcher, idx int64) *chainjson.GetBlockHe
 func GetBlockHeaderVerboseByString(client BlockFetcher, hash string) *chainjson.GetBlockHeaderVerboseResult {
 	blockhash, err := chainhash.NewHashFromStr(hash)
 	if err != nil {
-		log.Errorf("Invalid block hash %s: %v", blockhash, err)
+		log.Errorf("Invalid block hash %s: %v", hash, err)
 		return nil
 	}
 
@@ -516,7 +516,7 @@ func OrphanedTipLength(ctx context.Context, client BlockHashGetter,
 		}
 		// Reorgs are soft-limited to depth 6 by dcrd. More than six blocks without
 		// a match probably indicates an issue.
-		if commonHeight-tipHeight == 7 {
+		if tipHeight-commonHeight == 7 {
 			log.Warnf("No common ancestor within 6 blocks. This is abnormal")
 		}
 	}
