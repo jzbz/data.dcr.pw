@@ -66,6 +66,12 @@ func NewProposalsDB(politeiaURL, dbPath string) (*ProposalsDB, error) {
 	if err != nil {
 		return nil, err
 	}
+	var ok bool
+	defer func() {
+		if !ok {
+			_ = db.Close()
+		}
+	}()
 
 	// Checks if the correct db version has been set.
 	var version string
@@ -101,7 +107,7 @@ func NewProposalsDB(politeiaURL, dbPath string) (*ProposalsDB, error) {
 		client:  pc,
 		APIPath: politeiaURL,
 	}
-
+	ok = true
 	return proposalDB, nil
 }
 

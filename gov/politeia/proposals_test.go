@@ -3,9 +3,12 @@ package politeia
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/asdine/storm/v3"
 	piclient "github.com/decred/politeia/politeiawww/client"
 )
 
@@ -153,5 +156,44 @@ func TestFetchTicketVoteResultsNilVoteDetails(t *testing.T) {
 	db := &ProposalsDB{client: pc}
 	if _, err := db.fetchTicketVoteResults("deadbeef"); err == nil {
 		t.Fatal("expected error when TicketVoteDetails returns nil Vote, got nil")
+	}
+}
+
+func TestNewProposalsDBClosesDBOnInitError(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "proposals.db")
+	// Pre-seed an incompatible type for the version key so db.Get fails after
+	// storm.Open has already acquired the exclusive BoltDB file lock.
+	seedDB, err := storm.Open(dbPath)
+	if err != nil {
+		t.Fatalf("storm.Open seed DB: %v", err)
+	}
+	if err := seedDB.Set(dbinfo, "version", 12345); err != nil {
+		_ = seedDB.Close()
+		t.Fatalf("seedDB.Set: %v", err)
+	}
+	if err := seedDB.Close(); err != nil {
+		t.Fatalf("seedDB.Close: %v", err)
+	}
+
+	if _, err := NewProposalsDB("https://proposals.decred.org", dbPath); err == nil {
+		t.Fatal("expected error when reading corrupted version entry, got nil")
+	}
+
+	reopened := make(chan error, 1)
+	go func() {
+		sdb, err := storm.Open(dbPath)
+		if err == nil {
+			_ = sdb.Close()
+		}
+		reopened <- err
+	}()
+
+	select {
+	case err := <-reopened:
+		if err != nil {
+			t.Fatalf("reopening proposals DB after failed init returned error: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out reopening proposals DB: NewProposalsDB leaked BoltDB lock on init error")
 	}
 }

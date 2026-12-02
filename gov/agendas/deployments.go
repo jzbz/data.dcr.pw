@@ -78,6 +78,12 @@ func NewAgendasDB(client DeploymentSource, dbPath string) (*AgendaDB, error) {
 	if err != nil {
 		return nil, err
 	}
+	var ok bool
+	defer func() {
+		if !ok {
+			_ = db.Close()
+		}
+	}()
 
 	// Check if the correct DB version has been set.
 	var version string
@@ -115,6 +121,7 @@ func NewAgendasDB(client DeploymentSource, dbPath string) (*AgendaDB, error) {
 		deploySource:  client,
 		stakeVersions: stakeVersions,
 	}
+	ok = true
 	return adb, nil
 }
 

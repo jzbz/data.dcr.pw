@@ -2,11 +2,13 @@ package agendas
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/asdine/storm/v3"
 	"github.com/decred/dcrd/dcrjson/v4"
@@ -271,4 +273,35 @@ func TestUpdateAndRetrievals(t *testing.T) {
 			t.Fatal("expected the agenda info returned to be equal to firstAgendaInfo but it wasn't")
 		}
 	})
+}
+
+type failingDeploySource struct{}
+
+func (failingDeploySource) GetVoteInfo(context.Context, uint32) (*chainjson.GetVoteInfoResult, error) {
+	return nil, errors.New("rpc unavailable")
+}
+
+func TestNewAgendasDBClosesDBOnInitError(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "agendas.db")
+	if _, err := NewAgendasDB(failingDeploySource{}, dbPath); err == nil {
+		t.Fatal("expected error from failing deploy source, got nil")
+	}
+
+	reopened := make(chan error, 1)
+	go func() {
+		sdb, err := storm.Open(dbPath)
+		if err == nil {
+			_ = sdb.Close()
+		}
+		reopened <- err
+	}()
+
+	select {
+	case err := <-reopened:
+		if err != nil {
+			t.Fatalf("reopening agendas DB after failed init returned error: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out reopening agendas DB: NewAgendasDB leaked BoltDB lock on init error")
+	}
 }
