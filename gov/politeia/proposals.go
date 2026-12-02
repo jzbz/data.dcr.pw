@@ -4,24 +4,27 @@
 package politeia
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/asdine/storm/v3"
-	"github.com/asdine/storm/v3/q"
 	pitypes "github.com/decred/dcrdata/gov/v6/politeia/types"
 	"github.com/decred/dcrdata/v8/semver"
 	commentsv1 "github.com/decred/politeia/politeiawww/api/comments/v1"
 	recordsv1 "github.com/decred/politeia/politeiawww/api/records/v1"
 	ticketvotev1 "github.com/decred/politeia/politeiawww/api/ticketvote/v1"
 	piclient "github.com/decred/politeia/politeiawww/client"
+	bolt "go.etcd.io/bbolt"
 )
+
+// ErrNotFound is returned when a proposal token is not found in the database.
+var ErrNotFound = errors.New("not found")
 
 var (
 	// errDef defines the default error returned if the proposals db was not
@@ -29,23 +32,87 @@ var (
 	errDef = fmt.Errorf("ProposalDB was not initialized correctly")
 
 	// dbVersion is the current required version of the proposals.db.
-	dbVersion = semver.NewSemver(2, 1, 0)
-)
+	dbVersion = semver.NewSemver(3, 0, 0)
 
-// dbinfo defines the property that holds the db version.
-const dbinfo = "_proposals.db_"
+	metaBucket      = []byte("meta")
+	proposalsBucket = []byte("proposals")
+	chartsBucket    = []byte("charts")
+	versionKey      = []byte("version")
+)
 
 // ProposalsDB defines the object that interacts with the local proposals
 // db, and with decred's politeia server.
 type ProposalsDB struct {
 	lastSync int64  // atomic
 	updating uint32 // atomic
-	dbP      *storm.DB
+	dbP      *bolt.DB
 	client   *piclient.Client
 	APIPath  string
 }
 
-// NewProposalsDB opens an existing database or creates a new a storm DB
+func initProposalsBolt(db *bolt.DB) error {
+	var version string
+	err := db.View(func(tx *bolt.Tx) error {
+		if mb := tx.Bucket(metaBucket); mb != nil {
+			if v := mb.Get(versionKey); v != nil {
+				version = string(v)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if version == dbVersion.String() {
+		return db.Update(func(tx *bolt.Tx) error {
+			if _, err := tx.CreateBucketIfNotExists(proposalsBucket); err != nil {
+				return err
+			}
+			_, err := tx.CreateBucketIfNotExists(chartsBucket)
+			return err
+		})
+	}
+
+	// Schema mismatch (including legacy StormDB format): wipe all buckets and
+	// initialize fresh bbolt buckets.
+	err = db.Update(func(tx *bolt.Tx) error {
+		var existing [][]byte
+		if err := tx.ForEach(func(name []byte, _ *bolt.Bucket) error {
+			cp := make([]byte, len(name))
+			copy(cp, name)
+			existing = append(existing, cp)
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, name := range existing {
+			if err := tx.DeleteBucket(name); err != nil {
+				return err
+			}
+		}
+
+		mb, err := tx.CreateBucket(metaBucket)
+		if err != nil {
+			return err
+		}
+		if err := mb.Put(versionKey, []byte(dbVersion.String())); err != nil {
+			return err
+		}
+		if _, err := tx.CreateBucket(proposalsBucket); err != nil {
+			return err
+		}
+		_, err = tx.CreateBucket(chartsBucket)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	log.Infof("proposals.db version %v was set", dbVersion)
+	return nil
+}
+
+// NewProposalsDB opens an existing database or creates a new bbolt DB
 // instance with the provided path. It also sets up a new politeia http
 // client and returns them on a proposals DB instance.
 func NewProposalsDB(politeiaURL, dbPath string) (*ProposalsDB, error) {
@@ -57,12 +124,12 @@ func NewProposalsDB(politeiaURL, dbPath string) (*ProposalsDB, error) {
 		return nil, errors.New("missing db path")
 	}
 
-	// Check path and open storm DB
+	// Check path and open bbolt DB
 	_, err := os.Stat(dbPath)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	db, err := storm.Open(dbPath)
+	db, err := bolt.Open(dbPath, 0600, &bolt.Options{Timeout: 5 * time.Second})
 	if err != nil {
 		return nil, err
 	}
@@ -73,28 +140,13 @@ func NewProposalsDB(politeiaURL, dbPath string) (*ProposalsDB, error) {
 		}
 	}()
 
-	// Checks if the correct db version has been set.
-	var version string
-	err = db.Get(dbinfo, "version", &version)
-	if err != nil && !errors.Is(err, storm.ErrNotFound) {
+	if err = initProposalsBolt(db); err != nil {
 		return nil, err
 	}
 
-	if version != dbVersion.String() {
-		// Attempt to delete the ProposalRecord bucket.
-		if err = db.Drop(&pitypes.ProposalRecord{}); err != nil {
-			// If error due bucket not found was returned, ignore it.
-			if !strings.Contains(err.Error(), "not found") {
-				return nil, fmt.Errorf("delete bucket struct failed: %w", err)
-			}
-		}
-
-		// Set the required db version.
-		err = db.Set(dbinfo, "version", dbVersion.String())
-		if err != nil {
-			return nil, err
-		}
-		log.Infof("proposals.db version %v was set", dbVersion)
+	u, err := url.Parse(politeiaURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid Politeia URL %q", politeiaURL)
 	}
 
 	pc, err := piclient.New(politeiaURL+"/api", piclient.Opts{})
@@ -171,8 +223,8 @@ func (db *ProposalsDB) ProposalsSync() error {
 	return nil
 }
 
-// ProposalsAll fetches the proposals data from the local db.
-// The argument filterByVoteStatus is optional.
+// ProposalsAll fetches the proposals data from the local db (without loading
+// vote chart payloads). The argument filterByVoteStatus is optional.
 //
 // Satisfies the PoliteiaBackend interface.
 func (db *ProposalsDB) ProposalsAll(offset, rowsCount int,
@@ -182,33 +234,60 @@ func (db *ProposalsDB) ProposalsAll(offset, rowsCount int,
 		return nil, 0, errDef
 	}
 
-	var query storm.Query
-
-	if len(filterByVoteStatus) > 0 {
-		query = db.dbP.Select(q.Eq("VoteStatus",
-			ticketvotev1.VoteStatusT(filterByVoteStatus[0])))
-	} else {
-		query = db.dbP.Select()
+	filterActive := len(filterByVoteStatus) > 0
+	var filterStatus ticketvotev1.VoteStatusT
+	if filterActive {
+		filterStatus = ticketvotev1.VoteStatusT(filterByVoteStatus[0])
 	}
 
-	// Count the proposals based on the query created above.
-	totalCount, err := query.Count(&pitypes.ProposalRecord{})
+	var matched []*pitypes.ProposalRecord
+	err := db.dbP.View(func(tx *bolt.Tx) error {
+		pb := tx.Bucket(proposalsBucket)
+		if pb == nil {
+			return nil
+		}
+		return pb.ForEach(func(_, v []byte) error {
+			var p pitypes.ProposalRecord
+			if err := json.Unmarshal(v, &p); err != nil {
+				return err
+			}
+			if filterActive && p.VoteStatus != filterStatus {
+				return nil
+			}
+			matched = append(matched, &p)
+			return nil
+		})
+	})
 	if err != nil {
 		return nil, 0, err
 	}
 
+	totalCount := len(matched)
+
 	// Return the proposals listing starting with the newest.
-	var proposals []*pitypes.ProposalRecord
-	err = query.Skip(offset).Limit(rowsCount).Reverse().OrderBy("Timestamp").
-		Find(&proposals)
-	if err != nil && !errors.Is(err, storm.ErrNotFound) {
-		return nil, 0, err
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].Timestamp != matched[j].Timestamp {
+			return matched[i].Timestamp > matched[j].Timestamp
+		}
+		return matched[i].Token > matched[j].Token
+	})
+
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= totalCount || rowsCount <= 0 {
+		return nil, totalCount, nil
+	}
+	end := offset + rowsCount
+	if end > totalCount {
+		end = totalCount
 	}
 
-	return proposals, totalCount, nil
+	return matched[offset:end], totalCount, nil
 }
 
-// ProposalByToken retrieves the proposal for the given token argument.
+// ProposalByToken retrieves the proposal (including its vote chart data, if
+// stored) for the given token argument.
 //
 // Satisfies the PoliteiaBackend interface.
 func (db *ProposalsDB) ProposalByToken(token string) (*pitypes.ProposalRecord, error) {
@@ -216,11 +295,33 @@ func (db *ProposalsDB) ProposalByToken(token string) (*pitypes.ProposalRecord, e
 		return nil, errDef
 	}
 
-	var proposal pitypes.ProposalRecord
-	if err := db.dbP.One("Token", token, &proposal); err != nil {
-		return nil, err
-	}
-	return &proposal, nil
+	var proposal *pitypes.ProposalRecord
+	err := db.dbP.View(func(tx *bolt.Tx) error {
+		pb := tx.Bucket(proposalsBucket)
+		if pb == nil {
+			return ErrNotFound
+		}
+		raw := pb.Get([]byte(token))
+		if raw == nil {
+			return ErrNotFound
+		}
+		var p pitypes.ProposalRecord
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return err
+		}
+		if cb := tx.Bucket(chartsBucket); cb != nil {
+			if chartRaw := cb.Get([]byte(token)); chartRaw != nil {
+				var cd pitypes.ProposalChartData
+				if err := json.Unmarshal(chartRaw, &cd); err != nil {
+					return err
+				}
+				p.ChartData = &cd
+			}
+		}
+		proposal = &p
+		return nil
+	})
+	return proposal, err
 }
 
 // fetchProposalsData returns the parsed vetted proposals from politeia
@@ -534,52 +635,99 @@ func (db *ProposalsDB) fetchTicketVoteResults(token string) (*pitypes.ProposalCh
 	}, nil
 }
 
+func putProposalTx(tx *bolt.Tx, proposal *pitypes.ProposalRecord) error {
+	pb, err := tx.CreateBucketIfNotExists(proposalsBucket)
+	if err != nil {
+		return err
+	}
+	cb, err := tx.CreateBucketIfNotExists(chartsBucket)
+	if err != nil {
+		return err
+	}
+
+	key := []byte(proposal.Token)
+	if proposal.ID == 0 {
+		if existingRaw := pb.Get(key); existingRaw != nil {
+			var existing pitypes.ProposalRecord
+			if err := json.Unmarshal(existingRaw, &existing); err == nil && existing.ID != 0 {
+				proposal.ID = existing.ID
+			}
+		}
+		if proposal.ID == 0 {
+			seq, err := pb.NextSequence()
+			if err != nil {
+				return err
+			}
+			proposal.ID = int(seq)
+		}
+	}
+
+	// Store proposal metadata without ChartData so listing queries stay small.
+	metaCopy := *proposal
+	metaCopy.ChartData = nil
+	metaRaw, err := json.Marshal(&metaCopy)
+	if err != nil {
+		return fmt.Errorf("marshal proposal %s: %w", proposal.Token, err)
+	}
+	if err := pb.Put(key, metaRaw); err != nil {
+		return err
+	}
+
+	if proposal.ChartData != nil {
+		chartRaw, err := json.Marshal(proposal.ChartData)
+		if err != nil {
+			return fmt.Errorf("marshal chart data %s: %w", proposal.Token, err)
+		}
+		if err := cb.Put(key, chartRaw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (db *ProposalsDB) updateProposal(proposal *pitypes.ProposalRecord) error {
+	return db.dbP.Update(func(tx *bolt.Tx) error {
+		return putProposalTx(tx, proposal)
+	})
+}
+
 // proposalsSave saves the batch proposals data to the db. This is ran when the
 // proposals sync function finds new proposals that don't exist on our db yet.
 // Before saving a proposal to the db, set the synced property to false to
 // indicate that the proposal is not fully synced with politeia yet.
 func (db *ProposalsDB) proposalsSave(proposals []*pitypes.ProposalRecord) error {
-	for _, proposal := range proposals {
-		proposal.Synced = false
-		err := db.dbP.Save(proposal)
-		if errors.Is(err, storm.ErrAlreadyExists) {
-			// Proposal exists, update instead of inserting new.
-			data, err := db.ProposalByToken(proposal.Token)
-			if err != nil {
-				return fmt.Errorf("ProposalsDB ProposalByToken err: %w", err)
+	return db.dbP.Update(func(tx *bolt.Tx) error {
+		for _, proposal := range proposals {
+			proposal.Synced = false
+			if err := putProposalTx(tx, proposal); err != nil {
+				return fmt.Errorf("bbolt save err: %w", err)
 			}
-			updateData := *proposal
-			updateData.ID = data.ID
-			err = db.dbP.Update(&updateData)
-			if err != nil {
-				return fmt.Errorf("stormdb update err: %w", err)
-			}
-		} else if err != nil {
-			return fmt.Errorf("stormdb save err: %w", err)
 		}
-	}
-
-	return nil
+		return nil
+	})
 }
 
-// proposalsNewUpdate verifies if there is any new proposals on the politeia
-// server that are not yet synced with our stormdb.
+// proposalsNewUpdate verifies if there are any new proposals on the politeia
+// server that are not yet synced with our local DB.
 func (db *ProposalsDB) proposalsNewUpdate() error {
-	log.Infof("Loading all proposal records from DB...")
-	var proposals []*pitypes.ProposalRecord
-	err := db.dbP.All(&proposals)
+	log.Infof("Loading all proposal tokens from DB...")
+	proposalsMap := make(map[string]struct{})
+	err := db.dbP.View(func(tx *bolt.Tx) error {
+		pb := tx.Bucket(proposalsBucket)
+		if pb == nil {
+			return nil
+		}
+		return pb.ForEach(func(k, _ []byte) error {
+			proposalsMap[string(k)] = struct{}{}
+			return nil
+		})
+	})
 	if err != nil {
-		return fmt.Errorf("stormdb All err: %w", err)
+		return fmt.Errorf("bbolt scan err: %w", err)
 	}
-	log.Infof("Loaded %d proposal records from DB...", len(proposals))
+	log.Infof("Loaded %d proposal records from DB...", len(proposalsMap))
 
-	// Create proposals map from local stormdb proposals.
-	proposalsMap := make(map[string]struct{}, len(proposals))
-	for _, prop := range proposals {
-		proposalsMap[prop.Token] = struct{}{}
-	}
-
-	// Empty db so first time fetching proposals, fetch all vetted tokens.
+	// Fetch all vetted tokens.
 	log.Infof("Fetching all proposal tokens...")
 	tokens, err := db.fetchVettedTokensInventory()
 	if err != nil {
@@ -614,18 +762,40 @@ func (db *ProposalsDB) proposalsNewUpdate() error {
 }
 
 // proposalsInProgressUpdate retrieves proposals with the vote status equal to
-// unauthorized, authorized and started. Afterwords, it proceeds to check with
-// newly fetched data if any of them need to be updated on stormdb.
+// unauthorized, authorized and started. Afterwards, it checks with newly
+// fetched data if any of them need to be updated in the local DB.
 func (db *ProposalsDB) proposalsInProgressUpdate() error {
 	var propsInProgress []*pitypes.ProposalRecord
-	err := db.dbP.Select(
-		q.Or(
-			q.Eq("VoteStatus", ticketvotev1.VoteStatusUnauthorized),
-			q.Eq("VoteStatus", ticketvotev1.VoteStatusAuthorized),
-			q.Eq("VoteStatus", ticketvotev1.VoteStatusStarted),
-		),
-	).Find(&propsInProgress)
-	if err != nil && !errors.Is(err, storm.ErrNotFound) {
+	err := db.dbP.View(func(tx *bolt.Tx) error {
+		pb := tx.Bucket(proposalsBucket)
+		if pb == nil {
+			return nil
+		}
+		cb := tx.Bucket(chartsBucket)
+		return pb.ForEach(func(k, v []byte) error {
+			var p pitypes.ProposalRecord
+			if err := json.Unmarshal(v, &p); err != nil {
+				return err
+			}
+			switch p.VoteStatus {
+			case ticketvotev1.VoteStatusUnauthorized,
+				ticketvotev1.VoteStatusAuthorized,
+				ticketvotev1.VoteStatusStarted:
+				if cb != nil {
+					if chartRaw := cb.Get(k); chartRaw != nil {
+						var cd pitypes.ProposalChartData
+						if err := json.Unmarshal(chartRaw, &cd); err != nil {
+							return err
+						}
+						p.ChartData = &cd
+					}
+				}
+				propsInProgress = append(propsInProgress, &p)
+			}
+			return nil
+		})
+	})
+	if err != nil {
 		return err
 	}
 
@@ -669,12 +839,10 @@ func (db *ProposalsDB) proposalsInProgressUpdate() error {
 			continue
 		}
 
-		// Insert ID from storm DB to update proposal.
 		proposal.ID = prop.ID
 
-		err = db.dbP.Update(proposal)
-		if err != nil {
-			return fmt.Errorf("storm db Update failed with err: %w", err)
+		if err = db.updateProposal(proposal); err != nil {
+			return fmt.Errorf("bbolt update failed with err: %w", err)
 		}
 	}
 
@@ -688,23 +856,29 @@ func (db *ProposalsDB) proposalsInProgressUpdate() error {
 func (db *ProposalsDB) proposalsVoteResultsUpdate() error {
 	// Get proposals that need to be synced
 	var propsVotingComplete []*pitypes.ProposalRecord
-	err := db.dbP.Select(
-		q.Or(
-			q.And(
-				q.Eq("VoteStatus", ticketvotev1.VoteStatusFinished),
-				q.Eq("Synced", false),
-			),
-			q.And(
-				q.Eq("VoteStatus", ticketvotev1.VoteStatusApproved),
-				q.Eq("Synced", false),
-			),
-			q.And(
-				q.Eq("VoteStatus", ticketvotev1.VoteStatusRejected),
-				q.Eq("Synced", false),
-			),
-		),
-	).Find(&propsVotingComplete)
-	if err != nil && !errors.Is(err, storm.ErrNotFound) {
+	err := db.dbP.View(func(tx *bolt.Tx) error {
+		pb := tx.Bucket(proposalsBucket)
+		if pb == nil {
+			return nil
+		}
+		return pb.ForEach(func(_, v []byte) error {
+			var p pitypes.ProposalRecord
+			if err := json.Unmarshal(v, &p); err != nil {
+				return err
+			}
+			if p.Synced {
+				return nil
+			}
+			switch p.VoteStatus {
+			case ticketvotev1.VoteStatusFinished,
+				ticketvotev1.VoteStatusApproved,
+				ticketvotev1.VoteStatusRejected:
+				propsVotingComplete = append(propsVotingComplete, &p)
+			}
+			return nil
+		})
+	})
+	if err != nil {
 		return err
 	}
 
@@ -720,9 +894,8 @@ func (db *ProposalsDB) proposalsVoteResultsUpdate() error {
 		prop.ChartData = voteResults
 		prop.Synced = true
 
-		err = db.dbP.Update(prop)
-		if err != nil {
-			return fmt.Errorf("storm db Update failed with err: %w", err)
+		if err = db.updateProposal(prop); err != nil {
+			return fmt.Errorf("bbolt update failed with err: %w", err)
 		}
 		log.Infof("Retrieved vote results for proposal %v in %v.", prop.Token, time.Since(t0))
 	}

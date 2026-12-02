@@ -1006,7 +1006,7 @@ func _main(ctx context.Context) error {
 	}
 
 	// Retrieve updates and newly added proposals from Politeia and store them
-	// on our stormdb. This call is made asynchronously to not block execution
+	// on our local bbolt DB. This call is made asynchronously to not block execution
 	// while the proposals db is syncing.
 	log.Info("Syncing proposals data with Politeia...")
 	go func() {

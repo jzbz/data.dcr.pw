@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/asdine/storm/v3"
 	"github.com/decred/dcrd/dcrjson/v4"
 	chainjson "github.com/decred/dcrd/rpc/jsonrpc/types/v4"
 	"github.com/decred/dcrdata/v8/db/dbtypes"
+	bolt "go.etcd.io/bbolt"
 )
 
-var db *storm.DB
+var db *bolt.DB
 var tempDir string
 
 var firstAgendaInfo = &AgendaTagged{
@@ -53,14 +53,16 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 
-	db, err = storm.Open(filepath.Join(tempDir, "test.db"))
+	db, err = bolt.Open(filepath.Join(tempDir, "test.db"), 0600, &bolt.Options{Timeout: 5 * time.Second})
 	if err != nil {
 		panic(err)
 	}
+	if err = initAgendasBolt(db); err != nil {
+		panic(err)
+	}
 
-	//  Save the first sample agendaInfo
-	err = db.Save(firstAgendaInfo)
-	if err != nil {
+	// Save the first sample agendaInfo
+	if err = (&AgendaDB{sdb: db}).storeAgenda(firstAgendaInfo); err != nil {
 		panic(err)
 	}
 
@@ -289,7 +291,7 @@ func TestNewAgendasDBClosesDBOnInitError(t *testing.T) {
 
 	reopened := make(chan error, 1)
 	go func() {
-		sdb, err := storm.Open(dbPath)
+		sdb, err := bolt.Open(dbPath, 0600, &bolt.Options{Timeout: 250 * time.Millisecond})
 		if err == nil {
 			_ = sdb.Close()
 		}

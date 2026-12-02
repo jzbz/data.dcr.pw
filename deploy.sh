@@ -566,7 +566,7 @@ ok "Checked out $(git -C "$APP_DIR" log -1 --format='%h %s')"
 # so a broken build never takes down the running service. Both checkout and
 # binary stay root-owned (read/exec for DATA_USER, never writable by it).
 log "Building dcrdata"
-( cd "$APP_CMD" && GOTOOLCHAIN=local "$GO" build -buildvcs=false -o "${APP_CMD}/dcrdata.new" . )
+( cd "$APP_CMD" && CGO_ENABLED=0 GOTOOLCHAIN=local "$GO" build -trimpath -buildvcs=false -ldflags="-s -w" -o "${APP_CMD}/dcrdata.new" . )
 chmod 755 "${APP_CMD}/dcrdata.new"
 ok "dcrdata built"
 
@@ -631,6 +631,16 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
 ReadWritePaths=${APPDATA}
 
 [Install]

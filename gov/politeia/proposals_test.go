@@ -2,6 +2,7 @@ package politeia
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/asdine/storm/v3"
 	pitypes "github.com/decred/dcrdata/gov/v6/politeia/types"
 	recordsv1 "github.com/decred/politeia/politeiawww/api/records/v1"
 	ticketvotev1 "github.com/decred/politeia/politeiawww/api/ticketvote/v1"
 	piclient "github.com/decred/politeia/politeiawww/client"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestPaginateTokens(t *testing.T) {
@@ -166,27 +167,15 @@ func TestFetchTicketVoteResultsNilVoteDetails(t *testing.T) {
 
 func TestNewProposalsDBClosesDBOnInitError(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "proposals.db")
-	// Pre-seed an incompatible type for the version key so db.Get fails after
-	// storm.Open has already acquired the exclusive BoltDB file lock.
-	seedDB, err := storm.Open(dbPath)
-	if err != nil {
-		t.Fatalf("storm.Open seed DB: %v", err)
-	}
-	if err := seedDB.Set(dbinfo, "version", 12345); err != nil {
-		_ = seedDB.Close()
-		t.Fatalf("seedDB.Set: %v", err)
-	}
-	if err := seedDB.Close(); err != nil {
-		t.Fatalf("seedDB.Close: %v", err)
-	}
-
-	if _, err := NewProposalsDB("https://proposals.decred.org", dbPath); err == nil {
-		t.Fatal("expected error when reading corrupted version entry, got nil")
+	// Use an invalid URL so piclient.New fails after bolt.Open has already
+	// acquired the exclusive BoltDB file lock.
+	if _, err := NewProposalsDB("://bad-url", dbPath); err == nil {
+		t.Fatal("expected error from invalid Politeia URL, got nil")
 	}
 
 	reopened := make(chan error, 1)
 	go func() {
-		sdb, err := storm.Open(dbPath)
+		sdb, err := bolt.Open(dbPath, 0600, &bolt.Options{Timeout: 250 * time.Millisecond})
 		if err == nil {
 			_ = sdb.Close()
 		}
@@ -261,10 +250,15 @@ func TestProposalRecordIndexesAndUpsert(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 
-	if _, err := db.ProposalByToken("missing"); err != storm.ErrNotFound {
-		t.Fatalf("ProposalByToken on empty DB = %v, want storm.ErrNotFound", err)
+	if _, err := db.ProposalByToken("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ProposalByToken on empty DB = %v, want ErrNotFound", err)
 	}
 
+	chart := &pitypes.ProposalChartData{
+		Yes:  []uint64{10, 20},
+		No:   []uint64{1, 2},
+		Time: []int64{1000, 2000},
+	}
 	initial := []*pitypes.ProposalRecord{
 		{
 			Token:      "tok-approved",
@@ -272,6 +266,7 @@ func TestProposalRecordIndexesAndUpsert(t *testing.T) {
 			Timestamp:  100,
 			VoteStatus: ticketvotev1.VoteStatusApproved,
 			Synced:     true,
+			ChartData:  chart,
 		},
 		{
 			Token:      "tok-started",
@@ -292,6 +287,9 @@ func TestProposalRecordIndexesAndUpsert(t *testing.T) {
 	if got.Name != "Proposal One" {
 		t.Fatalf("ProposalByToken Name = %q, want %q", got.Name, "Proposal One")
 	}
+	if !reflect.DeepEqual(got.ChartData, chart) {
+		t.Fatalf("ProposalByToken ChartData = %+v, want %+v", got.ChartData, chart)
+	}
 
 	filtered, count, err := db.ProposalsAll(0, 10, int(ticketvotev1.VoteStatusApproved))
 	if err != nil {
@@ -299,6 +297,9 @@ func TestProposalRecordIndexesAndUpsert(t *testing.T) {
 	}
 	if count != 1 || len(filtered) != 1 || filtered[0].Token != "tok-approved" {
 		t.Fatalf("ProposalsAll filtered = (%d, %+v), want 1 approved proposal", count, filtered)
+	}
+	if filtered[0].ChartData != nil {
+		t.Fatalf("ProposalsAll should not load ChartData into listing records, got %+v", filtered[0].ChartData)
 	}
 
 	// Saving a record with an existing unique Token must update in place.

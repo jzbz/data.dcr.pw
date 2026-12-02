@@ -9,7 +9,7 @@
 FROM golang:1.27.4-trixie AS build
 COPY . /go/src
 WORKDIR /go/src/cmd/dcrdata
-RUN GOTOOLCHAIN=local go build -buildvcs=false -o /dcrdata .
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -buildvcs=false -ldflags="-s -w" -o /dcrdata .
 
 FROM debian:trixie-slim
 # ca-certificates is needed for outbound HTTPS (exchange and Politeia APIs).

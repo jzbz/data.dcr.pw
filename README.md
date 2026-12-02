@@ -70,7 +70,7 @@ This is a multi-module Go repository. The web explorer executable lives in
 │   ├── rateserver        MODULE for the standalone gRPC exchange rate server.
 │   └── ratesproto        Protobuf definitions and generated Go package (dcrrates).
 ├── explorer/types        Types used by the explorer web UI and WebSocket feeds.
-├── gov                   MODULE for on- and off-chain governance data (StormDB/bbolt).
+├── gov                   MODULE for on- and off-chain governance data (bbolt).
 │   ├── agendas           Consensus deployment/agenda tracking.
 │   └── politeia          Politeia proposal sync and local database.
 ├── mempool               Mempool monitor, data collection, and live notifications.
@@ -207,8 +207,9 @@ Automatic migrations run on startup when needed:
   automatically migrates it atomically to `ticket_pool.bolt` on first startup
   without requiring a resync. Once verified, the old `ticket_pool.bdgr`
   directory can be removed.
-- **Politeia proposals DB** (`proposals.db`) automatically rebuilds its StormDB
-  bucket and indexes when the schema version changes.
+- **Politeia proposals DB** (`proposals.db`) and **agendas DB** (`agendas.db`)
+  now use `bbolt` directly and automatically rebuild their buckets when the
+  schema version changes.
 
 ## Web Server & Reverse Proxy
 

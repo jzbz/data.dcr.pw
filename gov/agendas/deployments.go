@@ -7,48 +7,52 @@ package agendas
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"strings"
+	"sort"
+	"time"
 
-	"github.com/asdine/storm/v3"
-	"github.com/asdine/storm/v3/q"
 	"github.com/decred/dcrd/dcrjson/v4"
 	chainjson "github.com/decred/dcrd/rpc/jsonrpc/types/v4"
 	"github.com/decred/dcrdata/v8/db/dbtypes"
 	"github.com/decred/dcrdata/v8/semver"
+	bolt "go.etcd.io/bbolt"
 )
+
+// ErrNotFound is returned when an agenda is not present in the database.
+var ErrNotFound = errors.New("not found")
 
 // AgendaDB represents the data for the stored DB.
 type AgendaDB struct {
-	sdb           *storm.DB
+	sdb           *bolt.DB
 	stakeVersions []uint32
 	deploySource  DeploymentSource
 }
 
 // AgendaTagged has the same fields as chainjson.Agenda plus the VoteVersion
-// field, but with the ID field marked as the primary key via the `storm:"id"`
-// tag. Fields tagged for indexing by the DB are: StartTime, ExpireTime, Status,
-// and QuorumProgress.
+// field.
 type AgendaTagged struct {
-	ID             string                   `json:"id" storm:"id"`
+	ID             string                   `json:"id"`
 	Description    string                   `json:"description"`
 	Mask           uint16                   `json:"mask"`
-	StartTime      uint64                   `json:"starttime" storm:"index"`
-	ExpireTime     uint64                   `json:"expiretime" storm:"index"`
-	Status         dbtypes.AgendaStatusType `json:"status" storm:"index"`
-	QuorumProgress float64                  `json:"quorumprogress" storm:"index"`
+	StartTime      uint64                   `json:"starttime"`
+	ExpireTime     uint64                   `json:"expiretime"`
+	Status         dbtypes.AgendaStatusType `json:"status"`
+	QuorumProgress float64                  `json:"quorumprogress"`
 	Choices        []chainjson.Choice       `json:"choices"`
 	VoteVersion    uint32                   `json:"voteversion"`
 }
 
 var (
 	// dbVersion is the current required version of the agendas.db.
-	dbVersion = semver.NewSemver(1, 0, 0)
-)
+	dbVersion = semver.NewSemver(2, 0, 0)
 
-// dbInfo defines the property that holds the db version.
-const dbInfo = "_agendas.db_"
+	metaBucket    = []byte("meta")
+	agendasBucket = []byte("agendas")
+	versionKey    = []byte("version")
+)
 
 // DeploymentSource provides a cleaner way to track the rpcclient methods used
 // in this package. It also allows usage of alternative implementations to
@@ -57,9 +61,67 @@ type DeploymentSource interface {
 	GetVoteInfo(ctx context.Context, version uint32) (*chainjson.GetVoteInfoResult, error)
 }
 
-// NewAgendasDB opens an existing database or create a new one using with the
-// specified file name. It also checks the DB version, reindexes the DB if need
-// be, and sets the required DB version.
+func initAgendasBolt(db *bolt.DB) error {
+	var version string
+	err := db.View(func(tx *bolt.Tx) error {
+		if mb := tx.Bucket(metaBucket); mb != nil {
+			if v := mb.Get(versionKey); v != nil {
+				version = string(v)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if version == dbVersion.String() {
+		return db.Update(func(tx *bolt.Tx) error {
+			if _, err := tx.CreateBucketIfNotExists(agendasBucket); err != nil {
+				return err
+			}
+			return nil
+		})
+	}
+
+	// Schema mismatch (including legacy StormDB format): wipe all buckets and
+	// initialize fresh bbolt buckets.
+	err = db.Update(func(tx *bolt.Tx) error {
+		var existing [][]byte
+		if err := tx.ForEach(func(name []byte, _ *bolt.Bucket) error {
+			cp := make([]byte, len(name))
+			copy(cp, name)
+			existing = append(existing, cp)
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, name := range existing {
+			if err := tx.DeleteBucket(name); err != nil {
+				return err
+			}
+		}
+
+		mb, err := tx.CreateBucket(metaBucket)
+		if err != nil {
+			return err
+		}
+		if err := mb.Put(versionKey, []byte(dbVersion.String())); err != nil {
+			return err
+		}
+		_, err = tx.CreateBucket(agendasBucket)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	log.Infof("agendas.db version %v was set", dbVersion)
+	return nil
+}
+
+// NewAgendasDB opens an existing database or creates a new one using the
+// specified file name. It checks the DB version, recreates buckets on schema
+// change, and discovers stake versions from the deployment source.
 func NewAgendasDB(client DeploymentSource, dbPath string) (*AgendaDB, error) {
 	if dbPath == "" {
 		return nil, fmt.Errorf("empty db Path found")
@@ -74,7 +136,7 @@ func NewAgendasDB(client DeploymentSource, dbPath string) (*AgendaDB, error) {
 		return nil, err
 	}
 
-	db, err := storm.Open(dbPath)
+	db, err := bolt.Open(dbPath, 0600, &bolt.Options{Timeout: 5 * time.Second})
 	if err != nil {
 		return nil, err
 	}
@@ -85,29 +147,8 @@ func NewAgendasDB(client DeploymentSource, dbPath string) (*AgendaDB, error) {
 		}
 	}()
 
-	// Check if the correct DB version has been set.
-	var version string
-	err = db.Get(dbInfo, "version", &version)
-	if err != nil && err != storm.ErrNotFound {
+	if err = initAgendasBolt(db); err != nil {
 		return nil, err
-	}
-
-	// Check if the versions match.
-	if version != dbVersion.String() {
-		// Attempt to delete AgendaTagged bucket.
-		if err = db.Drop(&AgendaTagged{}); err != nil {
-			// If error due bucket not found was returned ignore it.
-			if !strings.Contains(err.Error(), "not found") {
-				return nil, fmt.Errorf("delete bucket struct failed: %v", err)
-			}
-		}
-
-		// Set the required db version.
-		err = db.Set(dbInfo, "version", dbVersion.String())
-		if err != nil {
-			return nil, err
-		}
-		log.Infof("agendas.db version %v was set", dbVersion)
 	}
 
 	// Determine stake versions known by dcrd.
@@ -187,14 +228,26 @@ func (db *AgendaDB) Close() error {
 }
 
 // loadAgenda retrieves an agenda corresponding to the specified unique agenda
-// ID, or returns nil if it does not exist.
+// ID, or returns ErrNotFound if it does not exist.
 func (db *AgendaDB) loadAgenda(agendaID string) (*AgendaTagged, error) {
-	agenda := new(AgendaTagged)
-	if err := db.sdb.One("ID", agendaID, agenda); err != nil {
-		return nil, err
-	}
-
-	return agenda, nil
+	var agenda *AgendaTagged
+	err := db.sdb.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(agendasBucket)
+		if b == nil {
+			return ErrNotFound
+		}
+		raw := b.Get([]byte(agendaID))
+		if raw == nil {
+			return ErrNotFound
+		}
+		var a AgendaTagged
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return err
+		}
+		agenda = &a
+		return nil
+	})
+	return agenda, err
 }
 
 // agendasForVoteVersion fetches the agendas using the vote versions provided.
@@ -240,13 +293,25 @@ func (db *AgendaDB) updateDB() (int, error) {
 		agendas = append(agendas, taggedAgendas...)
 	}
 
-	for i := range agendas {
-		agenda := &agendas[i]
-		err := db.storeAgenda(agenda)
+	err := db.sdb.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(agendasBucket)
 		if err != nil {
-			return -1, fmt.Errorf("agenda '%s' was not saved: %v",
-				agenda.Description, err)
+			return err
 		}
+		for i := range agendas {
+			agenda := &agendas[i]
+			raw, err := json.Marshal(agenda)
+			if err != nil {
+				return fmt.Errorf("agenda '%s' marshal failed: %w", agenda.Description, err)
+			}
+			if err := b.Put([]byte(agenda.ID), raw); err != nil {
+				return fmt.Errorf("agenda '%s' was not saved: %w", agenda.Description, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return -1, err
 	}
 
 	return len(agendas), nil
@@ -254,7 +319,17 @@ func (db *AgendaDB) updateDB() (int, error) {
 
 // storeAgenda saves an agenda in the database.
 func (db *AgendaDB) storeAgenda(agenda *AgendaTagged) error {
-	return db.sdb.Save(agenda)
+	raw, err := json.Marshal(agenda)
+	if err != nil {
+		return err
+	}
+	return db.sdb.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(agendasBucket)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(agenda.ID), raw)
+	})
 }
 
 // UpdateAgendas updates agenda data for all configured vote versions.
@@ -287,15 +362,37 @@ func (db *AgendaDB) AgendaInfo(agendaID string) (*AgendaTagged, error) {
 	return agenda, nil
 }
 
-// AllAgendas returns all agendas and their info in the db.
+// AllAgendas returns all agendas and their info in the db ordered by
+// VoteVersion descending, then ID descending.
 func (db *AgendaDB) AllAgendas() (agendas []*AgendaTagged, err error) {
 	if db.stakeVersions == nil {
 		return []*AgendaTagged{}, nil
 	}
 
-	err = db.sdb.Select(q.True()).OrderBy("VoteVersion", "ID").Reverse().Find(&agendas)
+	err = db.sdb.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(agendasBucket)
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(_, v []byte) error {
+			var a AgendaTagged
+			if err := json.Unmarshal(v, &a); err != nil {
+				return err
+			}
+			agendas = append(agendas, &a)
+			return nil
+		})
+	})
 	if err != nil {
 		log.Errorf("Failed to fetch data from Agendas DB: %v", err)
+		return nil, err
 	}
-	return
+
+	sort.Slice(agendas, func(i, j int) bool {
+		if agendas[i].VoteVersion != agendas[j].VoteVersion {
+			return agendas[i].VoteVersion > agendas[j].VoteVersion
+		}
+		return agendas[i].ID > agendas[j].ID
+	})
+	return agendas, nil
 }

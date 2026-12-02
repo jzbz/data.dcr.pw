@@ -9,17 +9,17 @@ import (
 )
 
 // ProposalRecord is the struct that holds all politeia data that dcrdata needs
-// for each proposal. This is the object that is saved to stormdb. It uses data
+// for each proposal. This is the object that is saved to bbolt. It uses data
 // from three politeia API's: records, comments and ticketvote.
 type ProposalRecord struct {
-	ID int `json:"id" storm:"id,increment"`
+	ID int `json:"id"`
 
 	// Record API data
 	State     recordsv1.RecordStateT  `json:"state"`
 	Status    recordsv1.RecordStatusT `json:"status"`
-	Token     string                  `json:"token" storm:"unique"`
+	Token     string                  `json:"token"`
 	Version   uint32                  `json:"version"`
-	Timestamp uint64                  `json:"timestamp" storm:"index"`
+	Timestamp uint64                  `json:"timestamp"`
 	Username  string                  `json:"username"`
 
 	// Pi metadata
@@ -32,7 +32,7 @@ type ProposalRecord struct {
 	CommentsCount int32 `json:"commentscount"`
 
 	// Ticketvote API data
-	VoteStatus       ticketvotev1.VoteStatusT  `json:"votestatus" storm:"index"`
+	VoteStatus       ticketvotev1.VoteStatusT  `json:"votestatus"`
 	VoteResults      []ticketvotev1.VoteResult `json:"voteresults"`
 	StatusChangeMsg  string                    `json:"statuschangemsg"`
 	EligibleTickets  uint32                    `json:"eligibletickets"`
@@ -46,10 +46,10 @@ type ProposalRecord struct {
 	// Synced is used to indicate that this proposal is already fully
 	// synced with politeia server, and does not need to make any more
 	// http requests for this proposal
-	Synced bool `json:"synced" storm:"index"`
+	Synced bool `json:"synced"`
 
 	// Timestamps
-	PublishedAt uint64 `json:"publishedat" storm:"index"`
+	PublishedAt uint64 `json:"publishedat"`
 	CensoredAt  uint64 `json:"censoredat"`
 	AbandonedAt uint64 `json:"abandonedat"`
 }

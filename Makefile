@@ -25,7 +25,7 @@ help: ## Show this help.
 	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z_-]+:.*## /{printf "  \033[36m%-10s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
 
 build: ## Build the dcrdata binary into cmd/dcrdata/.
-	cd $(APP_DIR) && $(GO) build $(GOFLAGS) -o $(BIN) .
+	cd $(APP_DIR) && CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w" $(GOFLAGS) -o $(BIN) .
 
 run: build ## Build and run dcrdata (serves assets from cmd/dcrdata).
 	cd $(APP_DIR) && ./$(BIN)
