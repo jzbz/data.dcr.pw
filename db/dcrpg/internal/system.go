@@ -17,7 +17,7 @@ const (
 			OR name='port'
 			OR name='data_directory'
 			OR name='config_file'
-			OR name='listen_address';`
+			OR name='listen_addresses';`
 
 	RetrieveSysSettingsPerformance = `SELECT name, setting, unit, short_desc, source, sourcefile, sourceline
 		FROM pg_settings

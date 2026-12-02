@@ -67,6 +67,10 @@ const (
 
 	IndexOfTreasuryTableOnTxHash = "uix_treasury_tx_hash"
 	IndexOfTreasuryTableOnHeight = "idx_treasury_height"
+
+	// swaps table
+
+	IndexOfSwapsTableOnHeight = "idx_swaps_height"
 )
 
 // AddressesIndexNames are the names of the indexes on the addresses table.
@@ -78,6 +82,7 @@ var AddressesIndexNames = []string{IndexOfAddressTableOnAddress,
 var IndexDescriptions = map[string]string{
 	IndexOfBlocksTableOnHash:              "blocks on hash",
 	IndexOfBlocksTableOnHeight:            "blocks on height",
+	IndexOfBlocksTableOnTime:              "blocks on time",
 	IndexOfTransactionsTableOnHashes:      "transactions on block hash and transaction hash",
 	IndexOfTransactionsTableOnBlockInd:    "transactions on block hash, block index, and tx tree",
 	IndexOfTransactionsTableOnBlockHeight: "transactions on block height",
@@ -104,4 +109,5 @@ var IndexDescriptions = map[string]string{
 	IndexOfAgendaVotesTableOnRowIDs:       "agenda_votes on votes table row ID and agendas table row ID",
 	IndexOfTreasuryTableOnTxHash:          "treasury table on tx hash",
 	IndexOfTreasuryTableOnHeight:          "treasury table on block height",
+	IndexOfSwapsTableOnHeight:             "swaps table on spend height",
 }

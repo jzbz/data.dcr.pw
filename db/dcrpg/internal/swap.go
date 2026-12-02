@@ -24,7 +24,7 @@ const (
 	ON CONFLICT (spend_tx, spend_vin)
 		DO UPDATE SET spend_height = $5;`
 
-	IndexSwapsOnHeightV0 = `CREATE INDEX idx_swaps_height ON swaps (spend_height);`
+	IndexSwapsOnHeightV0 = `CREATE INDEX ` + IndexOfSwapsTableOnHeight + ` ON swaps (spend_height);`
 	IndexSwapsOnHeight   = IndexSwapsOnHeightV0
-	DeindexSwapsOnHeight = `DROP INDEX idx_swaps_height;`
+	DeindexSwapsOnHeight = `DROP INDEX ` + IndexOfSwapsTableOnHeight + `;`
 )
