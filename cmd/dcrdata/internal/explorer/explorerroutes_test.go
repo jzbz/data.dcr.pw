@@ -54,9 +54,6 @@ func (ws *ChainDBStub) GetTip(_ context.Context) (*types.WebBasicBlock, error) {
 }
 
 func TestStatusPageResponseCodes(t *testing.T) {
-	// req := httptest.NewRequest("GET", "/", nil)
-	rr := httptest.NewRecorder()
-
 	var chainDBStub ChainDBStub
 
 	exp := New(&ExplorerConfig{
@@ -74,19 +71,19 @@ func TestStatusPageResponseCodes(t *testing.T) {
 		TestnetLink:   "/",
 	})
 
-	// handler := http.HandlerFunc()
-	// handler.ServeHTTP(rr, req)
-
 	io := []struct {
 		ExpStatus expStatus
 		RespCode  int
 	}{
-		{
-			ExpStatusNotSupported, http.StatusUnprocessableEntity,
-		},
+		{ExpStatusNotSupported, http.StatusUnprocessableEntity},
+		{ExpStatusNotFound, http.StatusNotFound},
+		{ExpStatusBadRequest, http.StatusBadRequest},
+		{ExpStatusDBTimeout, http.StatusServiceUnavailable},
+		{ExpStatusError, http.StatusInternalServerError},
 	}
 
 	for _, oi := range io {
+		rr := httptest.NewRecorder()
 		exp.StatusPage(rr, "code", "msg", "junk", oi.ExpStatus)
 
 		resp := rr.Result()
