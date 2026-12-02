@@ -1,719 +1,342 @@
 # dcrdata
 
-[![Build Status](https://github.com/jzbz/data.dcr.pw/workflows/Build%20and%20Test/badge.svg)](https://github.com/jzbz/data.dcr.pw/actions)
-[![Latest tag](https://img.shields.io/github/tag/jzbz/data.dcr.pw.svg)](https://github.com/jzbz/data.dcr.pw/tags)
-[![Go Report Card](https://goreportcard.com/badge/github.com/decred/dcrdata)](https://goreportcard.com/report/github.com/decred/dcrdata)
-[![ISC License](https://img.shields.io/badge/license-ISC-blue.svg)](http://copyfree.org)
+dcrdata is a [Decred](https://www.decred.org/) block explorer with packages and
+applications for blockchain indexing, data collection, presentation, and API
+serving. The backend, indexers, and middleware are written in Go. The front end
+is hand-authored modern CSS and native ES modules — no Node.js, npm, or bundler
+— served directly from disk.
 
-## Overview
+## Production Deployment
 
-dcrdata is an original [Decred](https://www.decred.org/) block explorer, with
-packages and apps for data collection, presentation, and storage. The backend
-and middleware are written in Go. The front end is hand-authored modern CSS and
-native ES modules — no bundler, no Node.js — served directly from disk.
+For a turnkey Linux VPS setup (Ubuntu 24.04 LTS or Debian 13 "Trixie", `amd64`
+or `arm64`), see [DEPLOY.md](DEPLOY.md) and [deploy.sh](deploy.sh). The deploy
+script installs and configures Go, PostgreSQL, `dcrd`, `dcrdata`, and Caddy
+(automatic HTTPS) as hardened systemd services, and doubles as an idempotent
+in-place updater.
 
-- [dcrdata](#dcrdata)
-  - [Overview](#overview)
-  - [Release Status](#release-status)
-  - [Repository Overview](#repository-overview)
-  - [Requirements](#requirements)
-  - [Docker Support](#docker-support)
-  - [Building](#building)
-    - [Preparation](#preparation)
-    - [Building dcrdata with Go](#building-dcrdata-with-go)
-    - [Setting build version flags](#setting-build-version-flags)
-    - [Runtime Resources](#runtime-resources)
-  - [Updating](#updating)
-  - [Upgrading Instructions](#upgrading-instructions)
-    - [From v3.x or later](#from-v3x-or-later)
-    - [From v2.x or earlier](#from-v2x-or-earlier)
-  - [Getting Started](#getting-started)
-    - [Configuring PostgreSQL (**IMPORTANT!** Seriously, read this.)](#configuring-postgresql-important-seriously-read-this)
-    - [Creating the dcrdata Configuration File](#creating-the-dcrdata-configuration-file)
-    - [Indexing the Blockchain](#indexing-the-blockchain)
-    - [Starting dcrdata](#starting-dcrdata)
-  - [System Hardware Requirements](#system-hardware-requirements)
-    - [dcrdata only (PostgreSQL on other host)](#dcrdata-only-postgresql-on-other-host)
-    - [dcrdata and PostgreSQL on same host](#dcrdata-and-postgresql-on-same-host)
-  - [dcrdata Daemon](#dcrdata-daemon)
-    - [Block Explorer](#block-explorer)
-  - [APIs](#apis)
-    - [Insight API](#insight-api)
-    - [dcrdata API](#dcrdata-api)
-      - [Endpoint List](#endpoint-list)
-  - [Important Note About Mempool](#important-note-about-mempool)
-  - [Front End Development](#front-end-development)
-    - [CSS](#css)
-    - [HTML](#html)
-    - [Javascript](#javascript)
-    - [Web Performance](#web-performance)
-  - [Helper Packages](#helper-packages)
-  - [Internal-use Packages](#internal-use-packages)
-  - [Plans](#plans)
-  - [Contributing](#contributing)
-  - [License](#license)
-
-## Release Status
-
-Always run the Current release or on the Current stable branch. Do not use `master` in production.
-
-|             | Series  | Branch       | Latest release tag | `dcrd` RPC server version required |
-| ----------- | ------- | ------------ | ------------------ | ---------------------------------- |
-| Development | 6.1     | `master`     | N/A                | ^7.0.0 (dcrd v1.7 release)         |
-| Current     | 6.0     | `6.0-stable` | `release-v6.0`     | ^6.2.0 (dcrd v1.6 release)         |
-
-## Repository Overview
-
-```none
-../dcrdata                The main Go MODULE. See cmd/dcrdata for the explorer executable.
-├── api/types             The exported structures used by the dcrdata and Insight APIs.
-├── blockdata             Package blockdata is the primary data collection and
-|                           storage hub, and chain monitor.
-├── cmd
-│   └── dcrdata           MODULE for the dcrdata explorer executable.
-│       ├── internal
-│       │   ├── api       dcrdata's own HTTP API
-│       │   │   └── insight   The Insight API
-│       │   ├── explorer  Powers the block explorer pages.
-│       │   ├── middleware HTTP router middleware used by the explorer
-│       │   └── notification Manages dcrd notifications synchronous data collection.
-│       ├── public        Public resources for block explorer (css, js, etc.)
-│       └── views_v2      HTML templates for block explorer
-├── db
-│   ├── cache             Package cache provides a caching layer that is used by dcrpg.
-│   ├── dbtypes           Package dbtypes with common data types.
-│   └── dcrpg             MODULE and package dcrpg providing PostgreSQL backend.
-├── dev                   Shell scripts for maintenance and deployment.
-├── docs                  Extra documentation.
-├── exchanges             MODULE and package for gathering data from public exchange APIs
-│   ├── rateserver        rateserver app, which runs an exchange bot for collecting
-│   |                       exchange rate data, and a gRPC server for providing this
-│   |                       data to multiple clients like dcrdata.
-|   └── ratesproto        Package dcrrates implementing a gRPC protobuf service for
-|                           communicating exchange rate data with a rateserver.
-├── explorer/types        Types used primarily by the explorer pages.
-├── gov                   MODULE for the on- and off-chain governance packages.
-│   ├── agendas           Package agendas defines a consensus deployment/agenda DB.
-│   └── politeia          Package politeia defines a Politeia proposal DB.
-│       ├── piclient      Package piclient provides functions for retrieving data
-|       |                   from the Politeia web API.
-│       └── types         Package types provides several JSON-tagged structs for
-|                           dealing with Politeia data exchange.
-├── mempool               Package mempool for monitoring mempool for transactions,
-|                           data collection, distribution, and storage.
-├── netparams             Package netparams defines the TCP port numbers for the
-|                           various networks (mainnet, testnet, simnet).
-├── pubsub                Package pubsub implements a websocket-based pub-sub server
-|   |                       for blockchain data.
-│   ├── democlient        democlient app provides an example for using psclient to
-|   |                       register for and receive messages from a pubsub server.
-│   ├── psclient          Package psclient is a basic client for the pubsub server.
-│   └── types             Package types defines types used by the pubsub client
-|                           and server.
-├── rpcutils              Package rpcutils contains helper types and functions for
-|                           interacting with a chain server via RPC.
-├── semver                Defines the semantic version types.
-├── stakedb               Package stakedb, for tracking tickets
-├── testutil
-│   ├── apiload           An HTTP API load testing application
-|   └── dbload            A DB load testing application
-└── txhelpers             Package txhelpers provides many functions and types for
-                            processing blocks, transactions, voting, etc.
+```sh
+git clone https://github.com/jzbz/data.dcr.pw
+sudo ./data.dcr.pw/deploy.sh --domain explorer.example.com
 ```
+
+Docker support (multi-stage Debian Trixie build, running as a non-root
+`dcrdata` user) is documented in [docs/docker.md](docs/docker.md). Note that
+`deploy.sh` + systemd is the primary supported deployment method.
 
 ## Requirements
 
-- [Go](https://golang.org) (see `go.mod` for the targeted version)
-- Running `dcrd` running with `--txindex`, and synchronized to the current best
-  block on the network. On startup, dcrdata will verify that the dcrd version is
-  compatible.
-- PostgreSQL 11+
+- **Go** `1.27` (see `go.mod` for the exact targeted version)
+- **`dcrd`** running with `txindex=1`, synchronized to the network tip (RPC API
+  version `7.x` or `8.x`, e.g. `dcrd v2.1.7`)
+- **PostgreSQL** (`15+` recommended; Debian 13 ships PostgreSQL 17) on SSD/NVMe
+  storage
 
-## Docker Support
+### Hardware Guidelines
 
-Dockerfiles are provided for convenience, but NOT SUPPORTED. See [the Docker
-documentation](docs/docker.md) for more information. The supported dcrdata build
-instructions are described below.
+Initial PostgreSQL indexing is CPU- and I/O-intensive. An SSD (preferably NVMe)
+is required for reasonable sync times and query latency.
 
-## Building
+| Deployment | Minimum | Recommended |
+| --- | --- | --- |
+| Full stack (`dcrd` + PostgreSQL + `dcrdata`) | 2 vCPU, 4–6 GB RAM, 120 GB SSD | 4+ vCPU, 8–16 GB RAM, 200 GB+ NVMe SSD |
+| `dcrdata` only (remote PostgreSQL & `dcrd`) | 1 vCPU, 2 GB RAM, 8 GB disk | 2 vCPU, 4 GB RAM, SSD |
 
-The front end is hand-authored CSS + native ES modules served directly from
-`cmd/dcrdata/public` — there is no bundler, so building dcrdata is just building
-the Go binary. A [`Makefile`](Makefile) wraps the common tasks (`make build`,
-`make test`, `make lint`, `make run`).
+## Repository Overview
 
-NOTE: The following instructions assume a Unix-like shell (e.g. bash).
+This is a multi-module Go repository. The web explorer executable lives in
+`cmd/dcrdata`.
 
-### Preparation
+```none
+.
+├── api/types             Exported JSON types for the dcrdata and Insight APIs.
+├── blockdata             Primary block data collection, storage hub, and chain monitor.
+├── cmd
+│   ├── dcrdata           MODULE for the dcrdata explorer binary.
+│   │   ├── internal
+│   │   │   ├── api       dcrdata JSON API (/api) and Insight API (/insight/api).
+│   │   │   ├── explorer  Block explorer HTML routes and WebSocket hub.
+│   │   │   ├── middleware HTTP middleware (rate limiting, compression, RealIP, etc.).
+│   │   │   └── notification Synchronous dcrd notification handlers.
+│   │   ├── public        Static assets (CSS, native ES modules, fonts, images).
+│   │   └── views_v2      Go HTML templates for the block explorer.
+│   ├── swapscan          Atomic swap scanner tool (Decred).
+│   └── swapscan-btc      MODULE for Bitcoin atomic swap scanning.
+├── db
+│   ├── cache             In-memory address and chart caching layer used by dcrpg.
+│   ├── dbtypes           Shared database model types.
+│   └── dcrpg             MODULE providing the PostgreSQL storage backend (and chkdcrpg).
+├── dev                   Developer helper scripts (simnet harness, build helpers).
+├── docs                  Additional documentation (Docker, Insight API, contributing).
+├── exchanges             MODULE for public exchange rate collection.
+│   ├── rateserver        MODULE for the standalone gRPC exchange rate server.
+│   └── ratesproto        Protobuf definitions and generated Go package (dcrrates).
+├── explorer/types        Types used by the explorer web UI and WebSocket feeds.
+├── gov                   MODULE for on- and off-chain governance data (StormDB/bbolt).
+│   ├── agendas           Consensus deployment/agenda tracking.
+│   └── politeia          Politeia proposal sync and local database.
+├── mempool               Mempool monitor, data collection, and live notifications.
+├── netparams             Network TCP port definitions (mainnet, testnet, simnet).
+├── pubsub                WebSocket pub-sub server for live blockchain/address events.
+│   ├── democlient        MODULE for an interactive pubsub CLI client.
+│   ├── psclient          Go client library for the pubsub server.
+│   └── types             Shared pubsub message types.
+├── rpcutils              Helper wrappers for dcrd JSON-RPC clients.
+├── semver                Semantic version types and compatibility checks.
+├── stakedb               Live ticket pool tracker (ffldb stake nodes + bbolt pool diffs).
+├── testutil
+│   ├── apiload           MODULE for HTTP API load testing.
+│   ├── apiperf           API performance helpers.
+│   ├── dbconfig          Test database configuration helpers.
+│   └── dbload            MODULE for PostgreSQL test fixture loading.
+├── trylock               Non-blocking lock helpers.
+├── txhelpers             Block, transaction, script, and voting helper functions.
+├── DEPLOY.md             Production VPS deployment guide.
+├── deploy.sh             Automated VPS provisioning and upgrade script.
+├── Dockerfile            Multi-stage Debian Trixie container build.
+└── Makefile              Common build, test, vet, lint, fmt, and tidy targets.
+```
 
-- [Install Go](https://golang.org/doc/install)
+## Building and Development
 
-- Verify Go installation:
+A [`Makefile`](Makefile) wraps the common multi-module tasks:
 
-  ```sh
-  go env GOROOT GOPATH
-  ```
+```sh
+make build      # Build cmd/dcrdata/dcrdata
+make run        # Build and run dcrdata from cmd/dcrdata/
+make test       # Run unit tests across all offline Go modules
+make test-all   # Run unit tests across every module (db/dcrpg offline + online)
+make vet        # Run go vet across all 10 modules
+make lint       # Run golangci-lint across all 10 modules (.golangci.yml)
+make fmt        # Format all tracked Go files with gofmt
+make tidy       # Run go mod tidy across all 10 modules
+```
 
-- Ensure `$GOPATH/bin` is on your `$PATH`.
-
-- Clone the dcrdata repository. It is conventional to put it under `GOPATH`, but
-  this is no longer necessary (or recommend) with Go modules. For example:
-
-  ```sh
-  git clone https://github.com/jzbz/data.dcr.pw $HOME/go-work/github/jzbz/data.dcr.pw
-  ```
-
-### Building dcrdata with Go
-
-Change to the `cmd/dcrdata` folder and build:
+Or build directly with `go`:
 
 ```sh
 cd cmd/dcrdata
-go build -v
+go build -v .
 ```
 
-The go tool will process the source code and automatically download
-dependencies. If the dependencies are configured correctly, there will be no
-modifications to the `go.mod` and `go.sum` files.
+### Setting Build Version Flags
 
-Note that performing the above commands with older versions of Go within
-`$GOPATH` may require setting `GO111MODULE=on`.
-
-As a reward for reading this far, you may use the [build.sh](dev/build.sh)
-script to mostly automate the build steps.
-
-### Setting build version flags
-
-By default, the version string will be postfixed with "-pre+dev".  For example,
-`dcrdata version 5.1.0-pre+dev (Go version go1.12.7)`.  However, it may be
-desirable to set the "pre" and "dev" values to different strings, such as
-"beta" or the actual commit hash.  To set these values, build with the
-`-ldflags` switch as follows:
+By default, `dcrdata --version` prints a `-pre+dev` suffix (e.g.
+`dcrdata version 6.2.0-pre+dev (Go version go1.27.4)`). Override the pre-release
+and build metadata at build time with `-ldflags`:
 
 ```sh
+cd cmd/dcrdata
 go build -v -ldflags \
-  "-X main.appPreRelease=beta -X main.appBuild=`git rev-parse --short HEAD`"
+  "-X main.appPreRelease= -X main.appBuild=$(git rev-parse --short HEAD)" .
 ```
-
-This produces a string like `dcrdata version 6.0.0-beta+750fd6c2 (Go version go1.16.2)`.
 
 ### Runtime Resources
 
-The config file, logs, and data files are stored in the application data folder,
-which may be specified via the `-A/--appdata` and `-b/--datadir` settings.
-However, the location of the config file may also be set with `-C/--configfile`.
-The default paths for your system are shown in the `--help` description.
-If encountering errors involving file system paths, check the permissions on these
-folders to ensure that _the user running dcrdata_ is able to access these paths.
+Configuration, logs, and local data (`stakenodes/`, `ticket_pool.bolt`,
+`agendas.db`, `proposals.db`) live under the application data directory
+(`-A`/`--appdata`, overridable via `-C`/`--configfile` and `-b`/`--datadir`).
 
-The "public" and "views_v2" folders _must_ be in the same folder as the
-`dcrdata` executable. Set read-only permissions as appropriate.
+The `public/` and `views_v2/` directories are resolved relative to the process
+working directory, so run `dcrdata` from `cmd/dcrdata/` (or keep `public/` and
+`views_v2/` alongside the binary).
 
-## Updating
+## Getting Started (Manual Setup)
 
-Update the repository:
+### 1. Tune PostgreSQL
 
-```sh
-cd $HOME/go-work/github/jzbz/data.dcr.pw
-git pull
-```
+PostgreSQL's default settings are far too conservative for blockchain indexing.
+Review [db/dcrpg/postgresql-tuning.conf](db/dcrpg/postgresql-tuning.conf) and
+[DEPLOY.md](DEPLOY.md#3-install-and-tune-postgresql) to size `shared_buffers`,
+`effective_cache_size`, `work_mem`, and WAL parameters for your host. Leave
+1.5–2 GB of RAM headroom for `dcrdata` itself.
 
-Look carefully for errors with `git pull`, and reset locally modified files if
-necessary.
+On Linux, connecting over the local Unix socket (`pghost=/run/postgresql`) with
+peer authentication avoids managing a PostgreSQL password.
 
-Next, rebuild `dcrdata`:
+### 2. Enable `txindex` on `dcrd`
 
-```sh
-cd cmd/dcrdata
-go build -v
-```
-
-## Upgrading Instructions
-
-### From v3.x or later
-
-No special actions are required. Simply start the new dcrdata and automatic
-database schema upgrades and table data patches will begin.
-
-### From v2.x or earlier
-
-The database scheme change from dcrdata v2.x to v3.x does not permit an
-automatic migration. The tables must be rebuilt from scratch:
-
-1. Drop the old dcrdata database, and create a new empty dcrdata database.
-
-   ```sql
-   -- Drop the old database.
-   DROP DATABASE dcrdata;
-
-   -- Create a new database with the same "pguser" set in the dcrdata.conf.
-   CREATE DATABASE dcrdata OWNER dcrdata;
-   ```
-
-2. Delete the dcrdata data folder (i.e. corresponding to the `datadir` setting).
-   By default, `datadir` is in `{appdata}/data`:
-
-   - Linux: `~/.dcrdata/data`
-   - Mac: `~/Library/Application Support/Dcrdata/data`
-   - Windows: `C:\Users\<your-username>\AppData\Local\Dcrdata\data` (`%localappdata%\Dcrdata\data`)
-
-3. With dcrd synchronized to the network's best block, start dcrdata to begin
-   the initial block data sync.
-
-## Getting Started
-
-### Configuring PostgreSQL (**IMPORTANT!** Seriously, read this.)
-
-It is crucial that you configure your PostgreSQL server for your hardware and
-the dcrdata workload.
-
-Read [postgresql-tuning.conf](./db/dcrpg/postgresql-tuning.conf) carefully for
-details on how to make the necessary changes to your system. A helpful online
-tool for determining good settings for your system is called
-[PGTune](https://pgtune.leopard.in.ua/). Note that when using this tool,
-subtract 1.5-2GB from your system RAM so dcrdata itself will have plenty of
-memory. **DO NOT** simply use this file in place of your existing
-postgresql.conf. **DO NOT** simply copy and paste these settings into the
-existing postgresql.conf. It is necessary to *edit the existing
-postgresql.conf*, reviewing all the settings to ensure the same configuration
-parameters are not set in two different places in the file (postgres will not
-complain).
-
-If you tune PostgreSQL to fully utilize remaining RAM, you are limiting
-the RAM available to the dcrdata process, which will increase as request
-volume increases and its cache becomes fully utilized. Allocate sufficient
-memory to dcrdata for your application, and use a reverse proxy such as nginx
-with cache locking features to prevent simultaneous requests to the same
-resource.
-
-On Linux, you may wish to use a unix domain socket instead of a TCP connection.
-The path to the socket depends on the system, but it is commonly
-`/var/run/postgresql`. Just set this path in `pghost`.
-
-### Creating the dcrdata Configuration File
-
-Begin with the sample configuration file. With the default `appdata` directory
-for the current user on Linux:
-
-```sh
-cp sample-dcrdata.conf ~/.dcrdata/dcrdata.conf
-```
-
-Then edit dcrdata.conf with your dcrd RPC settings. See the output of `dcrdata
---help` for a list of all options and their default values.
-
-### Indexing the Blockchain
-
-If dcrdata has not previously been run with the PostgreSQL database backend, it
-is necessary to perform a bulk import of blockchain data and generate table
-indexes. _This will be done automatically by `dcrdata`_ on a fresh startup.
-**Do NOT interrupt the initial sync or use the browser interface until it is
-completed.**
-
-Note that dcrdata requires that
-[dcrd](https://docs.decred.org/wallets/cli/dcrd-setup/) is
-running with some optional indexes enabled. By default, these indexes are not
-turned on when dcrd is installed. To enable them, set the following in
-dcrd.conf:
+`dcrdata` requires `dcrd` to maintain a transaction index. Add to `dcrd.conf`:
 
 ```ini
 txindex=1
 ```
 
-If these parameters are not set, dcrdata will be unable to retrieve transaction
-details and perform address searches, and will exit with an error mentioning
-these indexes.
+### 3. Create `dcrdata.conf`
 
-### Starting dcrdata
-
-Launch the dcrdata daemon and allow the databases to process new blocks.
-Concurrent synchronization of both stake and PostgreSQL databases is performed,
-typically requiring between 1.5 to 8 hours. See [System Hardware
-Requirements](#System-Hardware-Requirements) for more information. Please reread
-[Configuring PostgreSQL (**IMPORTANT!** Seriously, read
-this.)](#configuring-postgresql-important-seriously-read-this) of you have
-performance issues.
-
-On subsequent launches, only blocks new to dcrdata are processed.
+Start from the sample configuration file:
 
 ```sh
-./dcrdata    # don't forget to configure dcrdata.conf in the appdata folder!
+mkdir -p ~/.dcrdata
+cp cmd/dcrdata/sample-dcrdata.conf ~/.dcrdata/dcrdata.conf
 ```
 
-**Do NOT interrupt the initial sync or use the browser interface until it is
-completed.** Follow the messages carefully, and if you are uncertain of the
-current sync status, check system resource utilization. Interrupting the
-initial sync can leave dcrdata and it's databases in an unrecoverable or
-suboptimal state. The main steps of the initial sync process are:
+Edit `~/.dcrdata/dcrdata.conf` with your `dcrd` RPC credentials/certificate and
+PostgreSQL connection settings. Run `./dcrdata --help` to see all CLI flags and
+environment variable overrides (`DCRDATA_*`).
 
-1. Initial block data import
-2. Indexing
-3. Spending transaction relationship updates
-4. Final DB analysis and indexing
-5. Catch-up to network in normal sync mode
-6. Populate charts historical data
-7. Update Pi repo and parse proposal records (git will be running)
-8. Final catch-up and UTXO cache pre-warming
-9. Update project fund data and then idle
+### 4. Start `dcrdata`
 
-Unlike dcrdata.conf, which must be placed in the `appdata` folder or explicitly
-set with `-C`, the "public" and "views_v2" folders _must_ be in the same folder
-as the `dcrdata` executable.
+```sh
+cd cmd/dcrdata
+./dcrdata
+```
 
-## System Hardware Requirements
+On first launch, `dcrdata` automatically imports the blockchain into PostgreSQL,
+builds the `stakedb` ticket pool store, creates table indexes, populates chart
+data, and syncs Politeia proposals via the Politeia HTTP API. The web server
+starts immediately and serves a live syncing status page until initial sync
+completes.
 
-The time required to sync varies greatly with system hardware and software
-configuration. The most important factor is the storage medium on the database
-machine. An SSD (preferably NVMe, not SATA) is REQUIRED. The PostgreSQL
-operations are extremely disk intensive, especially during the initial
-synchronization process. Both high throughput and low latencies for fast
-random accesses are essential.
+Wait for the initial sync to finish before stopping `dcrdata` so the PostgreSQL
+and stake databases stay aligned. On subsequent restarts, only new blocks are
+indexed.
 
-### dcrdata only (PostgreSQL on other host)
+## Upgrading
 
-Without PostgreSQL, the dcrdata process can get by with:
+Pull the latest changes, rebuild, and restart `dcrdata` (or simply re-run
+`sudo ./deploy.sh` on scripted VPS installs):
 
-- 1 CPU core
-- 2 GB RAM
-- HDD with 8GB free space
+```sh
+git pull
+make build
+```
 
-### dcrdata and PostgreSQL on same host
+Automatic migrations run on startup when needed:
 
-These specifications assume dcrdata and postgres are running on the same machine.
+- **PostgreSQL schema upgrades** (including composite index migrations) are
+  applied automatically by `db/dcrpg`.
+- **Ticket pool store (`stakedb`)** now uses `bbolt` (`ticket_pool.bolt`). If
+  an existing Badger directory (`ticket_pool.bdgr`) is present, `dcrdata`
+  automatically migrates it atomically to `ticket_pool.bolt` on first startup
+  without requiring a resync. Once verified, the old `ticket_pool.bdgr`
+  directory can be removed.
+- **Politeia proposals DB** (`proposals.db`) automatically rebuilds its StormDB
+  bucket and indexes when the schema version changes.
 
-Minimum:
+## Web Server & Reverse Proxy
 
-- 2 CPU core
-- 6 GB RAM
-- SSD with 120GB free space (no spinning hard drive for the DB!)
+By default, `dcrdata` listens on `http://127.0.0.1:7777/`. In production, place
+a TLS-terminating reverse proxy in front of it:
 
-Recommend:
+- **Caddy** (recommended; automatic HTTPS) — see [DEPLOY.md](DEPLOY.md#8-reverse-proxy--automatic-https-with-caddy).
+- **Nginx** — see [cmd/dcrdata/sample-nginx.conf](cmd/dcrdata/sample-nginx.conf).
 
-- 3+ CPU cores
-- 12+ GB RAM
-- NVMe SSD with 120 GB free space
-
-## dcrdata Daemon
-
-The `cmd/dcrdata` folder contains the `main` package for the `dcrdata` app, which
-has several components including:
-
-1. Block explorer (web interface).
-2. Blockchain monitoring and data collection.
-3. Mempool monitoring and reporting.
-4. Database backend interfaces.
-5. RESTful JSON API (custom and Insight) over HTTP(S).
-6. Websocket-based pub-sub server.
-7. Exchange rate bot and gRPC server.
-
-### Block Explorer
-
-After dcrdata syncs with the blockchain server via RPC, by default it will begin
-listening for HTTP connections on `http://127.0.0.1:7777/`. This means it starts
-a web server listening on IPv4 localhost, port 7777. Both the interface and port
-are configurable. The block explorer and the JSON APIs are both provided by the
-server on this port.
-
-Note that while dcrdata can be started with HTTPS support, it is recommended to
-employ a reverse proxy such as Nginx ("engine x"). See sample-nginx.conf for an
-example Nginx configuration.
+When running behind a reverse proxy, set `userealip=true`, `trustproxy=true`,
+and `allowedhost=<your-domain>` in `dcrdata.conf`, and have the proxy strip
+untrusted `True-Client-IP` / `X-Real-IP` headers so client IPs cannot be
+spoofed for rate limiting.
 
 ## APIs
 
-The dcrdata block explorer is exposed by two APIs: a Decred implementation of
-the [Insight API](https://github.com/bitpay/insight-api), and its
-own JSON HTTP API. The Insight API uses the path prefix `/insight/api`. The
-dcrdata API uses the path prefix `/api`.
-File downloads are served from the `/download` path.
+`dcrdata` exposes two HTTP JSON APIs plus WebSocket feeds and CSV downloads:
 
-### Insight API
+- **dcrdata JSON API:** `/api` (per-IP rate limit configurable via `--api-limit-rps`)
+- **Insight API:** `/insight/api` and `/insight/socket.io/` (per-IP rate limit
+  configurable via `--insight-limit-rps`; see
+  [docs/Insight_API_documentation.md](docs/Insight_API_documentation.md))
+- **CSV downloads:** `/download/address/io/{address}`
+- **WebSocket feeds:** `/ws` (explorer updates) and `/ps` (pubsub API)
 
-The [Insight API](https://github.com/bitpay/insight-api) is accessible via HTTP
-via REST or WebSocket.
+All JSON endpoints accept `?indent=[true|false]` (default `false`; indentation
+string configurable via `indentjson`).
 
-See the [Insight API documentation](docs/Insight_API_documentation.md) for
-further details.
+### dcrdata API Endpoints (`/api`)
 
-### dcrdata API
+| Best block | Path | Type |
+| --- | --- | --- |
+| Summary | `/block/best?txtotals=[true\|false]` | `types.BlockDataBasic` |
+| Stake info | `/block/best/pos` | `types.StakeInfoExtended` |
+| Header | `/block/best/header` | `dcrjson.GetBlockHeaderVerboseResult` |
+| Raw header (hex) | `/block/best/header/raw` | `string` |
+| Hash | `/block/best/hash` | `string` |
+| Height | `/block/best/height` | `int` |
+| Raw block (hex) | `/block/best/raw` | `string` |
+| Size | `/block/best/size` | `int32` |
+| Subsidy | `/block/best/subsidy` | `types.BlockSubsidies` |
+| Transactions | `/block/best/tx` | `types.BlockTransactions` |
+| Transaction counts | `/block/best/tx/count` | `types.BlockTransactionCounts` |
+| Verbose block | `/block/best/verbose` | `dcrjson.GetBlockVerboseResult` |
 
-The dcrdata API is a REST API accessible via HTTP. To call the dcrdata API, use
-the `/api` path prefix.
+| Block `X` (height) / `H` (hash) | Path | Type |
+| --- | --- | --- |
+| Summary | `/block/X`, `/block/hash/H` | `types.BlockDataBasic` |
+| Stake info | `/block/X/pos`, `/block/hash/H/pos` | `types.StakeInfoExtended` |
+| Header / raw header | `/block/X/header[/raw]`, `/block/hash/H/header[/raw]` | `GetBlockHeaderVerboseResult` / `string` |
+| Hash / height | `/block/X/hash`, `/block/hash/H/height` | `string` / `int` |
+| Raw block / size / subsidy | `/block/X/{raw,size,subsidy}`, `/block/hash/H/{raw,size,subsidy}` | `string` / `int32` / `types.BlockSubsidies` |
+| Transactions / counts / verbose | `/block/X/{tx,tx/count,verbose}`, `/block/hash/H/{tx,tx/count,verbose}` | `BlockTransactions` / `BlockTransactionCounts` / `GetBlockVerboseResult` |
+| Block range `[X, Y]` (optional step `S`) | `/block/range/X/Y[/S][/size]` | `[]types.BlockDataBasic` / `[]int32` |
 
-#### Endpoint List
+| Transaction `T` | Path | Type |
+| --- | --- | --- |
+| Details | `/tx/T?spends=[true\|false]` | `types.Tx` |
+| Trimmed / decoded | `/tx/trimmed/T`, `/tx/decoded/T` | `types.TrimmedTx` |
+| Inputs / input `X` | `/tx/T/in`, `/tx/T/in/X` | `[]types.TxIn` / `types.TxIn` |
+| Outputs / output `X` | `/tx/T/out`, `/tx/T/out/X` | `[]types.TxOut` / `types.TxOut` |
+| Vote / ticket info | `/tx/T/vinfo`, `/tx/T/tinfo` | `types.VoteInfo` / `types.TicketInfo` |
+| Raw hex | `/tx/hex/T` | `string` |
+| Batch lookup (POST `types.Txns`) | `/txs?spends=[true\|false]`, `/txs/trimmed` | `[]types.Tx` / `[]types.TrimmedTx` |
 
-| Best block           | Path                                 | Type                                  |
-| -------------------- | ------------------------------------ | ------------------------------------- |
-| Summary              | `/block/best?txtotals=[true\|false]` | `types.BlockDataBasic`                |
-| Stake info           | `/block/best/pos`                    | `types.StakeInfoExtended`             |
-| Header               | `/block/best/header`                 | `dcrjson.GetBlockHeaderVerboseResult` |
-| Raw Header (hex)     | `/block/best/header/raw`             | `string`                              |
-| Hash                 | `/block/best/hash`                   | `string`                              |
-| Height               | `/block/best/height`                 | `int`                                 |
-| Raw Block (hex)      | `/block/best/raw`                    | `string`                              |
-| Size                 | `/block/best/size`                   | `int32`                               |
-| Subsidy              | `/block/best/subsidy`                | `types.BlockSubsidies`                |
-| Transactions         | `/block/best/tx`                     | `types.BlockTransactions`             |
-| Transactions Count   | `/block/best/tx/count`               | `types.BlockTransactionCounts`        |
-| Verbose block result | `/block/best/verbose`                | `dcrjson.GetBlockVerboseResult`       |
+| Address `A` | Path | Type |
+| --- | --- | --- |
+| Last 10 transactions | `/address/A` | `types.Address` |
+| Totals (spent/unspent) | `/address/A/totals` | `types.AddressTotals` |
+| Paginated summary | `/address/A/count/N[/skip/M]` | `types.Address` |
+| Verbose transactions | `/address/A[/count/N[/skip/M]]/raw` | `types.AddressTxRaw` |
+| CSV export (outside `/api`) | `/download/address/io/A` | CSV file |
 
-| Block X (block index) | Path                  | Type                                  |
-| --------------------- | --------------------- | ------------------------------------- |
-| Summary               | `/block/X`            | `types.BlockDataBasic`                |
-| Stake info            | `/block/X/pos`        | `types.StakeInfoExtended`             |
-| Header                | `/block/X/header`     | `dcrjson.GetBlockHeaderVerboseResult` |
-| Raw Header (hex)      | `/block/X/header/raw` | `string`                              |
-| Hash                  | `/block/X/hash`       | `string`                              |
-| Raw Block (hex)       | `/block/X/raw`        | `string`                              |
-| Size                  | `/block/X/size`       | `int32`                               |
-| Subsidy               | `/block/X/subsidy`    | `types.BlockSubsidies`                |
-| Transactions          | `/block/X/tx`         | `types.BlockTransactions`             |
-| Transactions Count    | `/block/X/tx/count`   | `types.BlockTransactionCounts`        |
-| Verbose block result  | `/block/X/verbose`    | `dcrjson.GetBlockVerboseResult`       |
+| Stake, Tickets, Agendas & Treasury | Path | Type |
+| --- | --- | --- |
+| Treasury balance | `/treasury/balance` | `dbtypes.TreasuryBalance` |
+| Stake difficulty (current / estimates / block / range) | `/stake/diff`, `/stake/diff/{current,estimates}`, `/stake/diff/b/X`, `/stake/diff/r/X/Y` | `types.StakeDiff` / `[]float64` |
+| Ticket pool info (current / block / range) | `/stake/pool`, `/stake/pool/b/X`, `/stake/pool/r/X/Y?arrays=[true\|false]` | `types.TicketPoolInfo` / `[]types.TicketPoolInfo` |
+| Full ticket pool (`?sort=[true\|false]`) | `/stake/pool/full`, `/stake/pool/b/H/full` | `[]string` |
+| Vote info & agendas | `/stake/vote/info`, `/agendas`, `/agendas/{agendaid}` | `GetVoteInfoResult` / `[]types.AgendasInfo` / `types.AgendaAPIResponse` |
 
-| Block H (block hash) | Path                       | Type                                  |
-| -------------------- | -------------------------- | ------------------------------------- |
-| Summary              | `/block/hash/H`            | `types.BlockDataBasic`                |
-| Stake info           | `/block/hash/H/pos`        | `types.StakeInfoExtended`             |
-| Header               | `/block/hash/H/header`     | `dcrjson.GetBlockHeaderVerboseResult` |
-| Raw Header (hex)     | `/block/hash/H/header/raw` | `string`                              |
-| Height               | `/block/hash/H/height`     | `int`                                 |
-| Raw Block (hex)      | `/block/hash/H/raw`        | `string`                              |
-| Size                 | `/block/hash/H/size`       | `int32`                               |
-| Subsidy              | `/block/hash/H/subsidy`    | `types.BlockSubsidies`                |
-| Transactions         | `/block/hash/H/tx`         | `types.BlockTransactions`             |
-| Transactions count   | `/block/hash/H/tx/count`   | `types.BlockTransactionCounts`        |
-| Verbose block result | `/block/hash/H/verbose`    | `dcrjson.GetBlockVerboseResult`       |
+Notes on ticket pool endpoints:
+- `?sort=false` avoids sorting the full ticket hash slice and reduces latency.
+- Historical `/stake/pool/b/H/full` queries are bounded to the most recent 2048
+  blocks from the tip.
+- Range queries without `arrays=true` may span at most 1000 blocks.
 
-| Block range (X < Y)                     | Path                      | Type                     |
-| --------------------------------------- | ------------------------- | ------------------------ |
-| Summary array for blocks on `[X,Y]`     | `/block/range/X/Y`        | `[]types.BlockDataBasic` |
-| Summary array with block index step `S` | `/block/range/X/Y/S`      | `[]types.BlockDataBasic` |
-| Size (bytes) array                      | `/block/range/X/Y/size`   | `[]int32`                |
-| Size array with step `S`                | `/block/range/X/Y/S/size` | `[]int32`                |
+| Mempool, Exchanges & Status | Path | Type |
+| --- | --- | --- |
+| Mempool ticket summary / fees / details | `/mempool/sstx`, `/mempool/sstx/{fees,details}[/N]` | `MempoolTicketFeeInfo` / `MempoolTicketFees` / `MempoolTicketDetails` |
+| Exchanges (`--exchange-monitor`, `?code=USD`) | `/exchanges`, `/exchanges/codes` | `exchanges.ExchangeBotState` / `[]string` |
+| Status & health (`200` / `503`) | `/status`, `/status/happy` | `types.Status` / `types.Happy` |
+| Coin supply | `/supply`, `/supply/circulating?dcr=[true\|false]` | `types.CoinSupply` / `int` or `float64` |
+| Endpoint list | `/list` | `[]string` |
 
-| Transaction T (transaction id)       | Path                         | Type               |
-| ------------------------------------ | ---------------------------- | ------------------ |
-| Transaction details                  | `/tx/T?spends=[true\|false]` | `types.Tx`         |
-| Transaction details w/o block info   | `/tx/trimmed/T`              | `types.TrimmedTx`  |
-| Inputs                               | `/tx/T/in`                   | `[]types.TxIn`     |
-| Details for input at index `X`       | `/tx/T/in/X`                 | `types.TxIn`       |
-| Outputs                              | `/tx/T/out`                  | `[]types.TxOut`    |
-| Details for output at index `X`      | `/tx/T/out/X`                | `types.TxOut`      |
-| Vote info (ssgen transactions only)  | `/tx/T/vinfo`                | `types.VoteInfo`   |
-| Ticket info (sstx transactions only) | `/tx/T/tinfo`                | `types.TicketInfo` |
-| Serialized bytes of the transaction  | `/tx/hex/T`                  | `string`           |
-| Same as `/tx/trimmed/T`              | `/tx/decoded/T`              | `types.TrimmedTx`  |
+### Note on Mempool Data
 
-| Transactions (batch)                                    | Path                        | Type                |
-| ------------------------------------------------------- | --------------------------- | ------------------- |
-| Transaction details (POST body is JSON of `types.Txns`) | `/txs?spends=[true\|false]` | `[]types.Tx`        |
-| Transaction details w/o block info                      | `/txs/trimmed`              | `[]types.TrimmedTx` |
-
-| Address A                                                               | Path                            | Type                  |
-| ----------------------------------------------------------------------- | ------------------------------- | --------------------- |
-| Summary of last 10 transactions                                         | `/address/A`                    | `types.Address`       |
-| Number and value of spent and unspent outputs                           | `/address/A/totals`             | `types.AddressTotals` |
-| Verbose transaction result for last <br> 10 transactions                | `/address/A/raw`                | `types.AddressTxRaw`  |
-| Summary of last `N` transactions                                        | `/address/A/count/N`            | `types.Address`       |
-| Verbose transaction result for last <br> `N` transactions               | `/address/A/count/N/raw`        | `types.AddressTxRaw`  |
-| Summary of last `N` transactions, skipping `M`                          | `/address/A/count/N/skip/M`     | `types.Address`       |
-| Verbose transaction result for last <br> `N` transactions, skipping `M` | `/address/A/count/N/skip/M/raw` | `types.AddressTxRaw`  |
-| Transaction inputs and outputs as a CSV formatted file.                 | `/download/address/io/A`        | CSV file              |
-
-| Treasury                                                          | Path                  | Type                        |
-| ----------------------------------------------------------------- | --------------------- | --------------------------- |
-| Current treasury info (e.g. spendable/immature/spent balance)     | `/treasury/balance`   | `dbtypes.TreasuryBalance`   |
-
-| Stake Difficulty (Ticket Price)        | Path                    | Type                               |
-| -------------------------------------- | ----------------------- | ---------------------------------- |
-| Current sdiff and estimates            | `/stake/diff`           | `types.StakeDiff`                  |
-| Sdiff for block `X`                    | `/stake/diff/b/X`       | `[]float64`                        |
-| Sdiff for block range `[X,Y] (X <= Y)` | `/stake/diff/r/X/Y`     | `[]float64`                        |
-| Current sdiff separately               | `/stake/diff/current`   | `dcrjson.GetStakeDifficultyResult` |
-| Estimates separately                   | `/stake/diff/estimates` | `dcrjson.EstimateStakeDiffResult`  |
-
-| Ticket Pool                                                                                    | Path                                                  | Type                        |
-| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------- | --------------------------- |
-| Current pool info (size, total value, and average price)                                       | `/stake/pool`                                         | `types.TicketPoolInfo`      |
-| Current ticket pool, in a JSON object with a `"tickets"` key holding an array of ticket hashes | `/stake/pool/full`                                    | `[]string`                  |
-| Pool info for block `X`                                                                        | `/stake/pool/b/X`                                     | `types.TicketPoolInfo`      |
-| Full ticket pool at block height _or_ hash `H`                                                 | `/stake/pool/b/H/full`                                | `[]string`                  |
-| Pool info for block range `[X,Y] (X <= Y)`                                                     | `/stake/pool/r/X/Y?arrays=[true\|false]`<sup>\*</sup> | `[]apitypes.TicketPoolInfo` |
-
-The full ticket pool endpoints accept the URL query `?sort=[true|false]` for
-requesting the tickets array in lexicographical order. If a sorted list or list
-with deterministic order is _not_ required, using `sort=false` will reduce
-server load and latency. However, be aware that the ticket order will be random,
-and will change each time the tickets are requested.
-
-<sup>\*</sup>For the pool info block range endpoint that accepts the `arrays`
-url query, a value of `true` will put all pool values and pool sizes into
-separate arrays, rather than having a single array of pool info JSON objects.
-This may make parsing more efficient for the client. Without `arrays=true`, the
-range may span at most 1000 blocks.
-
-| Votes and Agendas Info            | Path                  | Type                        |
-| --------------------------------- | --------------------- | --------------------------- |
-| The current agenda and its status | `/stake/vote/info`    | `dcrjson.GetVoteInfoResult` |
-| All agendas high level details    | `/agendas`            | `[]types.AgendasInfo`       |
-| Details for agenda {agendaid}     | `/agendas/{agendaid}` | `types.AgendaAPIResponse`   |
-
-| Mempool                                           | Path                      | Type                            |
-| ------------------------------------------------- | ------------------------- | ------------------------------- |
-| Ticket fee rate summary                           | `/mempool/sstx`           | `apitypes.MempoolTicketFeeInfo` |
-| Ticket fee rate list (all)                        | `/mempool/sstx/fees`      | `apitypes.MempoolTicketFees`    |
-| Ticket fee rate list (N highest)                  | `/mempool/sstx/fees/N`    | `apitypes.MempoolTicketFees`    |
-| Detailed ticket list (fee, hash, size, age, etc.) | `/mempool/sstx/details`   | `apitypes.MempoolTicketDetails` |
-| Detailed ticket list (N highest fee rates)        | `/mempool/sstx/details/N` | `apitypes.MempoolTicketDetails` |
-
-| Exchanges                         | Path                | Type                         |
-| ----------------------------------| --------------------| ---------------------------- |
-| Exchange data summary             | `/exchanges`        | `exchanges.ExchangeBotState` |
-| List of available currency codes  | `/exchanges/codes`  | `[]string`                   |
-
-Exchange monitoring is off by default. Server must be started with
-`--exchange-monitor` to enable exchange data.
-The server will set a default currency code. To use a different code, pass URL
-parameter `?code=[code]`. For example, `/exchanges?code=EUR`.
-
-| Other                           | Path                                          | Type                                    |
-| ------------------------------- | --------------------------------------------- | --------------------------------------- |
-| Status                          | `/status`                                     | `types.Status`                          |
-| Health (HTTP 200 or 503)        | `/status/happy`                               | `types.Happy`                           |
-| Coin Supply                     | `/supply`                                     | `types.CoinSupply`                      |
-| Coin Supply Circulating (Mined) | `/supply/circulating?dcr=[true\|false]`       | `int` (default) or `float` (`dcr=true`) |
-| Endpoint list (always indented) | `/list`                                       | `[]string`                              |
-
-All JSON endpoints accept the URL query `indent=[true|false]`. For example,
-`/stake/diff?indent=true`. By default, indentation is off. The characters to use
-for indentation may be specified with the `indentjson` string configuration
-option.
-
-## Important Note About Mempool
-
-Although there is mempool data collection and serving, it is **very important**
-to keep in mind that the mempool in your node (dcrd) is not likely to be exactly
-the same as other nodes' mempool. Also, your mempool is cleared out when you
-shutdown dcrd. So, if you have recently (e.g. after the start of the current
-ticket price window) started dcrd, your mempool _will_ be missing transactions
-that other nodes have.
+Every `dcrd` node maintains its own local mempool, which is cleared when `dcrd`
+restarts. Immediately after a node restart, mempool endpoints may omit
+transactions that other peers already hold.
 
 ## Front End Development
 
-The front end has **no build step**: it is hand-authored CSS and native ES
-modules served straight from `cmd/dcrdata/public`, with the page templates in
-`cmd/dcrdata/views_v2`. There is no Node.js, npm, webpack, SCSS, or Bootstrap —
-just edit the files and reload the page.
+The front end has **no build step**: it consists of hand-authored CSS and native
+ES modules in `cmd/dcrdata/public/` with Go HTML templates in
+`cmd/dcrdata/views_v2/`. Edit files and reload the browser.
 
-### CSS
-
-Styles live in `cmd/dcrdata/public/css/v2/main.css` as plain, modern CSS:
-`@layer` for cascade order, custom properties (CSS variables) for the design
-tokens, nesting, and `light-dark()` for theming. There is a dark and a light
-theme, so make sure changes look good against both backgrounds.
-
-### HTML
-
-Pages are server-side rendered in Go from the templates in `views_v2`, sharing
-the chrome (head/sidebar/topbar) defined in `views_v2/chrome.tmpl`. The core
-functionality works with JavaScript disabled. `.tmpl` files are cached by the
-backend and can be reloaded with `killall -USR1 dcrdata` (or run with
-`--reload-html` during development).
-
-### Javascript
-
-JavaScript enhancements use [Stimulus](https://stimulus.hotwired.dev/)
-controllers, loaded as native ES modules — the bare `@hotwired/stimulus`
-specifier is resolved by an `<script type="importmap">` to the vendored build in
-`public/js/v2/vendor`, and controllers are registered explicitly in
-`public/js/v2/app.js` (no bundler magic). Keep things tightly scoped with
-controllers; when using event handlers, bind and **unbind** them in the
-`connect` and `disconnect` methods so the lifecycle stays clean. Inline-SVG
-charts are generated by the dependency-free toolkit in `public/js/v2/charts.js`.
-
-### Web Performance
-
-The core functionality of dcrdata should perform well in low power device / high
-latency scenarios (eg. a cheap smart phone with poor reception). This means that
-heavy assets should be lazy loaded when they are actually needed. Simple tasks
-like checking a transaction or address should have a very fast initial page
-load.
-
-## Helper Packages
-
-`package dbtypes` defines the data types used by the DB backends to model the
-block, transaction, and related blockchain data structures. Functions for
-converting from standard Decred data types (e.g. `wire.MsgBlock`) are also
-provided.
-
-`package rpcutils` includes helper functions for interacting with a
-`rpcclient.Client`.
-
-`package stakedb` defines the `StakeDatabase` and `ChainMonitor` types for
-efficiently tracking live tickets, with the primary purpose of computing ticket
-pool value quickly. It uses the `database.DB` type from
-`github.com/decred/dcrd/database` with an ffldb storage backend from
-`github.com/decred/dcrd/database/ffldb`. It also makes use of the `stake.Node`
-type from `github.com/decred/dcrd/blockchain/stake`. The `ChainMonitor` type
-handles connecting new blocks and chain reorganization in response to notifications
-from dcrd.
-
-`package txhelpers` includes helper functions for working with the common types
-`dcrutil.Tx`, `dcrutil.Block`, `chainhash.Hash`, and others.
-
-## Internal-use Packages
-
-Some packages are currently designed only for internal
-use by other dcrdata packages, but may be of general value in
-the future.
-
-`blockdata` defines:
-
-- The `chainMonitor` type and its `BlockConnectedHandler()` method that handles
-  block-connected notifications and triggers data collection and storage.
-- The `BlockData` type and methods for converting to API types.
-- The `blockDataCollector` type and its `Collect()` and `CollectHash()` methods
-  that are called by the chain monitor when a new block is detected.
-- The `BlockDataSaver` interface required by `chainMonitor` for storage of
-  collected data.
-
-`dcrpg` defines:
-
-- The `ChainDB` type, which is the primary exported type from `dcrpg`, providing
-  an interface for a PostgreSQL database.
-- A large set of lower-level functions to perform a range of queries given a
-  `*sql.DB` instance and various parameters.
-- The internal package contains the raw SQL statements.
-
-`package mempool` defines a `MempoolMonitor` type that can monitor a node's
-mempool using the `OnTxAccepted` notification handler to send newly received
-transaction hashes via a designated channel. Ticket purchases (SSTx) are
-triggers for mempool data collection, which is handled by the
-`DataCollector` class, and data storage, which is handled by any number
-of objects implementing the `MempoolDataSaver` interface.
-
-## Plans
-
-See the GitHub [issue trackers](https://github.com/jzbz/data.dcr.pw/issues) and
-the [project milestones](https://github.com/jzbz/data.dcr.pw/milestones).
+- **CSS:** `cmd/dcrdata/public/css/v2/main.css` uses `@layer`, CSS custom
+  properties, nesting, and `light-dark()` for dark/light theming.
+- **HTML:** Server-rendered templates in `cmd/dcrdata/views_v2/` share the
+  layout chrome in `chrome.tmpl` and remain functional without JavaScript.
+  Reload cached templates via `killall -USR1 dcrdata` or run with
+  `--reload-html`.
+- **JavaScript:** Progressive enhancement uses vendored
+  [Stimulus](https://stimulus.hotwired.dev/) (`public/js/v2/vendor/stimulus.js`)
+  resolved via `<script type="importmap">`, with controllers explicitly
+  registered in `public/js/v2/app.js`. Charts are rendered as inline SVGs by
+  the dependency-free toolkit in `public/js/v2/charts.js`.
 
 ## Contributing
 
-Yes, please! **See [CONTRIBUTING.md](docs/CONTRIBUTING.md) for details**, but
-here's the gist of it:
-
-1. Fork the repo.
-2. Create a branch for your work (`git checkout -b cool-stuff`).
-3. Code something great.
-4. Commit and push to your repo.
-5. Create a [pull request](https://github.com/jzbz/data.dcr.pw/compare).
-
-**DO NOT merge from master to your feature branch; rebase.**
-
-Also, [come chat with us on Matrix](https://chat.decred.org/) in the
-dcrdata channel!
+See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for guidelines. Pull requests
+and issues are welcome on [GitHub](https://github.com/jzbz/data.dcr.pw).
 
 ## License
 
-This project is licensed under the ISC License. See the [LICENSE](LICENSE) file
-for details.
+This project is licensed under the ISC License. See [LICENSE](LICENSE) for
+details.
