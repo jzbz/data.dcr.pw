@@ -855,7 +855,8 @@ func (db *StakeDatabase) Open(dbName string) error {
 	})
 	if err != nil {
 		if !isFreshDB {
-			log.Errorf("Error reading from database (%v).  Reinitializing.", err)
+			_ = db.StakeDB.Close()
+			return fmt.Errorf("error reading from stake database: %w", err)
 		}
 		err = db.StakeDB.Update(func(dbTx database.Tx) error {
 			var errLocal error
@@ -863,6 +864,10 @@ func (db *StakeDatabase) Open(dbName string) error {
 				&db.params.GenesisHash)
 			return errLocal
 		})
+		if err != nil {
+			_ = db.StakeDB.Close()
+			return err
+		}
 		log.Debug("Initialized new stake db.")
 	} else {
 		log.Debug("Opened existing stake db.")
