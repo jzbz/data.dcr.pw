@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/decred/dcrdata/db/dcrpg/v8"
+	"github.com/decred/dcrdata/v8/db/dbtypes"
 	"github.com/decred/dcrdata/v8/rpcutils"
 	"github.com/decred/dcrdata/v8/txhelpers"
 )
@@ -295,7 +296,7 @@ func mainCore(ctx context.Context) error {
 	} else if len(ids) > 0 {
 		log.Warn("Found ticket txns not labeled as tickets!")
 		for i := range ids {
-			log.Warnf("\ttransactions rowid %d, type %d, hash %s",
+			log.Warnf("\ttransactions rowid %d, type %s, hash %s",
 				ids[i], txhelpers.TxTypeToString(int(types[i])), hashes[i])
 		}
 	}
@@ -312,7 +313,7 @@ func mainCore(ctx context.Context) error {
 	} else if len(ids) > 0 {
 		log.Warn("Found ticket txns missing from tickets table!")
 		for i := range ids {
-			log.Warnf("\ttransactions rowid %d, type %d, hash %s",
+			log.Warnf("\ttransactions rowid %d, type %s, hash %s",
 				ids[i], txhelpers.TxTypeToString(int(types[i])), hashes[i])
 		}
 	}
@@ -345,8 +346,8 @@ func mainCore(ctx context.Context) error {
 	} else if len(ids) > 0 {
 		log.Warn("Found ticket with live pool status but not unspent status!")
 		for i := range ids {
-			log.Warnf("\ttickets rowid %d, hash %s, type %d",
-				ids[i], hashes[i], txhelpers.TxTypeToString(int(types[i])))
+			log.Warnf("\ttickets rowid %d, hash %s, spend type %s",
+				ids[i], hashes[i], dbtypes.TicketSpendType(types[i]).String())
 		}
 	}
 
@@ -362,8 +363,8 @@ func mainCore(ctx context.Context) error {
 	} else if len(ids) > 0 {
 		log.Warn("Found ticket with voted pool status but not voted spend status!")
 		for i := range ids {
-			log.Warnf("\ttickets rowid %d, hash %s, type %d",
-				ids[i], hashes[i], txhelpers.TxTypeToString(int(types[i])))
+			log.Warnf("\ttickets rowid %d, hash %s, spend type %s",
+				ids[i], hashes[i], dbtypes.TicketSpendType(types[i]).String())
 		}
 	}
 
@@ -379,8 +380,8 @@ func mainCore(ctx context.Context) error {
 	} else if len(ids) > 0 {
 		log.Warn("Found ticket with expired pool status but with voted spend status!")
 		for i := range ids {
-			log.Warnf("\ttickets rowid %d, hash %s, type %d",
-				ids[i], hashes[i], txhelpers.TxTypeToString(int(types[i])))
+			log.Warnf("\ttickets rowid %d, hash %s, spend type %s",
+				ids[i], hashes[i], dbtypes.TicketSpendType(types[i]).String())
 		}
 	}
 
@@ -396,8 +397,8 @@ func mainCore(ctx context.Context) error {
 	} else if len(ids) > 0 {
 		log.Warn("Found ticket with missed pool status but with voted spend status!")
 		for i := range ids {
-			log.Warnf("\ttickets rowid %d, hash %s, type %d",
-				ids[i], hashes[i], txhelpers.TxTypeToString(int(types[i])))
+			log.Warnf("\ttickets rowid %d, hash %s, spend type %s",
+				ids[i], hashes[i], dbtypes.TicketSpendType(types[i]).String())
 		}
 	}
 
@@ -413,7 +414,7 @@ func mainCore(ctx context.Context) error {
 	} else if len(hashes) > 0 {
 		log.Warn("Found block with incorrect approval flag!")
 		for i := range hashes {
-			log.Warnf("\tblock hash %s, appr %d, dis %d, tot %d, actual, set",
+			log.Warnf("\tblock hash %s, appr %d, dis %d, tot %d, actual %t, set %t",
 				hashes[i], approvals[i], disapprovals[i], totals[i],
 				approvedActual[i], approvedSet[i])
 		}

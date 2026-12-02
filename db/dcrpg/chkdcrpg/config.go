@@ -48,7 +48,7 @@ var (
 
 type config struct {
 	// General application behavior
-	ConfigPath           string `short:"c" long:"config" description:"Path to a custom configuration file. (~/.chkdcrpg/rateserver.conf)" env:"CHKDCRPG_CONFIG_PATH"`
+	ConfigPath           string `short:"c" long:"config" description:"Path to a custom configuration file. (~/.chkdcrpg/chkdcrpg.conf)" env:"CHKDCRPG_CONFIG_PATH"`
 	AppDirectory         string `long:"appdir" description:"Path to application home directory. (~/.chkdcrpg)" env:"CHKDCRPG_APPDIR_PATH"`
 	DcrdataDataDirectory string `long:"dcrdata-datadir" description:"Path to a dcrdata datadir" env:"DCRDATA_DATA_DIR"`
 	LogPath              string `long:"logpath" description:"Directory to log output. ([appdir]/logs/)" env:"CHKDCRPG_LOG_PATH"`
@@ -163,10 +163,16 @@ func loadConfig() (*config, error) {
 		}
 	}
 
-	if cfg.LogPath == "" {
+	if cfg.LogDir != "" {
+		cfg.LogPath = cleanAndExpandPath(cfg.LogDir)
+	} else if cfg.LogPath == "" {
 		cfg.LogPath = filepath.Join(cfg.AppDirectory, defaultLogDirname)
 	} else {
 		cfg.LogPath = cleanAndExpandPath(cfg.LogPath)
+	}
+
+	if cfg.Quiet {
+		cfg.DebugLevel = "error"
 	}
 
 	// Choose the active network params based on the selected network. Multiple
