@@ -13,6 +13,7 @@ export default class extends Controller {
   }
 
   disconnect () {
+    this.stopPing()
     if (this.ws) {
       this.ws.removeEventListener('message', this.onMessage)
       this.ws.close()
@@ -20,10 +21,18 @@ export default class extends Controller {
     }
   }
 
+  stopPing () {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer)
+      this.pingTimer = null
+    }
+  }
+
   open () {
     // Tear down any previous socket first: the reconnect path in send() can
     // otherwise stack live sockets whose stale close/error handlers stomp the
     // status line after a new connection is already up.
+    this.stopPing()
     if (this.ws) {
       this.ws.removeEventListener('message', this.onMessage)
       this.ws.onclose = null
@@ -41,8 +50,22 @@ export default class extends Controller {
     this.ws = ws
     ws.addEventListener('message', this.onMessage)
     // Guard each status update: only the current socket may speak.
-    ws.addEventListener('open', () => { if (this.ws === ws) this.setStatus('') })
-    ws.addEventListener('close', () => { if (this.ws === ws) this.setStatus('Connection closed.') })
+    ws.addEventListener('open', () => {
+      if (this.ws !== ws) return
+      this.setStatus('')
+      this.stopPing()
+      this.pingTimer = setInterval(() => {
+        if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ event: 'ping', message: '' }))
+        }
+      }, 30000)
+    })
+    ws.addEventListener('close', () => {
+      if (this.ws === ws) {
+        this.stopPing()
+        this.setStatus('Connection closed.')
+      }
+    })
     ws.addEventListener('error', () => { if (this.ws === ws) this.setStatus('Connection error.') })
   }
 
@@ -50,6 +73,12 @@ export default class extends Controller {
     let data
     try { data = JSON.parse(e.data) } catch (_) { return }
     if (!data || !data.event) return
+    if (data.event === 'ping') {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ event: 'ping', message: '' }))
+      }
+      return
+    }
     if (data.event === 'decodetxResp') {
       this.headerTarget.textContent = 'Decoded transaction'
       this.show(data.message)
