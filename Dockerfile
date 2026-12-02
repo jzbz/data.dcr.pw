@@ -15,13 +15,15 @@ FROM debian:trixie-slim
 # ca-certificates is needed for outbound HTTPS (exchange and Politeia APIs).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --create-home --shell /usr/sbin/nologin dcrdata
 
 WORKDIR /app
 COPY --from=build /dcrdata                      /app/dcrdata
 COPY --from=build /go/src/cmd/dcrdata/views_v2  /app/views_v2
 COPY --from=build /go/src/cmd/dcrdata/public    /app/public
 
+USER dcrdata
 EXPOSE 7777
 # dcrdata's default apilisten is localhost:7777, which binds loopback inside
 # the container and makes published ports unreachable; listen on all container

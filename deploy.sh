@@ -350,6 +350,9 @@ if ! id "$DATA_USER" >/dev/null 2>&1; then
   useradd --system --create-home --home-dir "$DATA_HOME" --shell /usr/sbin/nologin "$DATA_USER"
   ok "created ${DATA_USER}"
 fi
+# Keep DATA_HOME itself owned by root so the service user cannot replace
+# APP_DIR or DCRD_CERT_DST; only APPDATA is writable by DATA_USER.
+install -d -m 755 -o root -g root "$DATA_HOME"
 
 log "Ensuring PostgreSQL role and database"
 if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${DATA_USER}'" | grep -q 1; then
@@ -419,7 +422,7 @@ if [[ $SKIP_DCRD -eq 1 ]]; then
     || die "external dcrd parameters incomplete; pass --dcrdserv/--dcrduser/--dcrdpass"
   log "Using existing dcrd at ${DCRD_SERV}"
   if [[ -n "$EXT_DCRDCERT" ]]; then
-    install -m 644 -o "$DATA_USER" -g "$DATA_USER" "$EXT_DCRDCERT" "$DCRD_CERT_DST"
+    install -m 644 -o root -g root "$EXT_DCRDCERT" "$DCRD_CERT_DST"
     ok "external dcrd cert copied to ${DCRD_CERT_DST}"
   else
     [[ -f "$DCRD_CERT_DST" ]] || die "no dcrd cert at ${DCRD_CERT_DST}; pass --dcrdcert"
@@ -525,42 +528,46 @@ EOF
     sleep 1
   done
   [[ -f "${NODE_DCRD_DIR}/rpc.cert" ]] || die "dcrd rpc.cert not generated; check 'journalctl -u dcrd'"
-  install -m 644 -o "$DATA_USER" -g "$DATA_USER" "${NODE_DCRD_DIR}/rpc.cert" "$DCRD_CERT_DST"
+  install -m 644 -o root -g root "${NODE_DCRD_DIR}/rpc.cert" "$DCRD_CERT_DST"
   ok "dcrd RPC cert published to ${DCRD_CERT_DST}"
 fi
 
 # ---- 6. Fetch & build dcrdata ---------------------------------------------
 
+[[ ! -L "$APP_DIR" ]] || die "${APP_DIR} is a symlink; refusing to operate on it"
 if [[ -d "${APP_DIR}/.git" ]]; then
   ACTION="upgrade"
+  # Keep the checkout root-owned so the service user cannot plant untracked
+  # Go files or alter git config/hooks before a root upgrade build.
+  chown -R root:root "$APP_DIR"
   # Honor an explicit --repo change on upgrades; previously the flag was
   # silently ignored and the old origin kept being deployed. An origin still
   # on one of this repository's earlier URLs moves too.
-  CUR_ORIGIN=$(sudo -u "$DATA_USER" git -C "$APP_DIR" remote get-url origin)
+  CUR_ORIGIN=$(git -C "$APP_DIR" remote get-url origin)
   if [[ "$CUR_ORIGIN" != "$REPO_URL" ]] \
      && { [[ $REPO_SET -eq 1 ]] || renamed_repo_url "$CUR_ORIGIN"; }; then
     log "Switching deploy repo: ${CUR_ORIGIN} -> ${REPO_URL}"
-    sudo -u "$DATA_USER" git -C "$APP_DIR" remote set-url origin "$REPO_URL"
+    git -C "$APP_DIR" remote set-url origin "$REPO_URL"
   fi
   log "Updating checkout (force-sync to remote; local edits to tracked files discarded)"
-  sudo -u "$DATA_USER" git -C "$APP_DIR" fetch --depth 1 origin
-  sudo -u "$DATA_USER" git -C "$APP_DIR" reset --hard '@{u}'
+  git -C "$APP_DIR" fetch --depth 1 origin
+  git -C "$APP_DIR" reset --hard '@{u}'
+  git -C "$APP_DIR" clean -fdx -e cmd/dcrdata/dcrdata
 else
   ACTION="install"
   log "Cloning ${REPO_URL}"
   git clone --depth 1 "$REPO_URL" "$APP_DIR"
-  chown -R "$DATA_USER:$DATA_USER" "$DATA_HOME"
+  chown -R root:root "$APP_DIR"
 fi
 # Name the exact revision being deployed, so the log records what was built.
-ok "Checked out $(sudo -u "$DATA_USER" git -C "$APP_DIR" log -1 --format='%h %s')"
+ok "Checked out $(git -C "$APP_DIR" log -1 --format='%h %s')"
 
 # Back end: build to a temp file, swapped into place atomically only on success
-# so a broken build never takes down the running service. -buildvcs=false: the
-# build runs as root over a checkout owned by the service user, which Go's VCS
-# stamping would reject as "dubiously owned".
+# so a broken build never takes down the running service. Both checkout and
+# binary stay root-owned (read/exec for DATA_USER, never writable by it).
 log "Building dcrdata"
 ( cd "$APP_CMD" && GOTOOLCHAIN=local "$GO" build -buildvcs=false -o "${APP_CMD}/dcrdata.new" . )
-chown "$DATA_USER:$DATA_USER" "${APP_CMD}/dcrdata.new"
+chmod 755 "${APP_CMD}/dcrdata.new"
 ok "dcrdata built"
 
 # The front end is plain CSS + native ES modules served straight from
@@ -569,8 +576,9 @@ ok "dcrdata built"
 # ---- 7. Configure dcrdata -------------------------------------------------
 
 log "Writing dcrdata config"
-install -d -o "$DATA_USER" -g "$DATA_USER" "$APPDATA"
-cat > "${APPDATA}/dcrdata.conf" <<EOF
+install -d -m 750 -o "$DATA_USER" -g "$DATA_USER" "$APPDATA"
+DCRDATA_CONF_NEW="$(mktemp)"
+cat > "$DCRDATA_CONF_NEW" <<EOF
 [Application Options]
 $( [[ $TESTNET -eq 1 ]] && echo "testnet=1" )
 
@@ -594,8 +602,8 @@ userealip=true
 trustproxy=true
 $( [[ $HTTP_ONLY -eq 0 ]] && echo "allowedhost=${DOMAIN}" )
 EOF
-chown "$DATA_USER:$DATA_USER" "${APPDATA}/dcrdata.conf"
-chmod 600 "${APPDATA}/dcrdata.conf"
+install -m 600 -o "$DATA_USER" -g "$DATA_USER" "$DCRDATA_CONF_NEW" "${APPDATA}/dcrdata.conf"
+rm -f "$DCRDATA_CONF_NEW"
 ok "config written to ${APPDATA}/dcrdata.conf"
 
 # ---- 8. dcrdata systemd service -------------------------------------------
@@ -623,7 +631,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=${DATA_HOME}
+ReadWritePaths=${APPDATA}
 
 [Install]
 WantedBy=multi-user.target

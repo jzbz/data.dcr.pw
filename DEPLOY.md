@@ -291,7 +291,7 @@ dcrdata reads dcrd's RPC certificate. It is a **public** certificate (only
 
 ```sh
 # Wait for first start to generate it, then:
-sudo install -m 644 -o dcrdata -g dcrdata /opt/dcrd/.dcrd/rpc.cert /opt/dcrdata/dcrd-rpc.cert
+sudo install -m 644 -o root -g root /opt/dcrd/.dcrd/rpc.cert /opt/dcrdata/dcrd-rpc.cert
 ```
 
 ### Connecting to an existing dcrd
@@ -309,10 +309,11 @@ match. With the script: `--skip-dcrd --dcrdserv host:9109 --dcrduser u
 Clone (your fork) into the service user's directory and build the binary:
 
 ```sh
+sudo install -d -m 755 -o root -g root /opt/dcrdata
 sudo git clone https://github.com/jzbz/data.dcr.pw /opt/dcrdata/app
 # -C instead of cd: /opt/dcrdata may not be readable by your own user.
 sudo /usr/local/go/bin/go build -C /opt/dcrdata/app/cmd/dcrdata -o /opt/dcrdata/app/cmd/dcrdata/dcrdata .
-sudo chown -R dcrdata:dcrdata /opt/dcrdata
+sudo chmod 755 /opt/dcrdata/app/cmd/dcrdata/dcrdata
 ```
 
 The front end is plain CSS + native ES modules served directly from `public/`,
@@ -386,7 +387,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/opt/dcrdata
+ReadWritePaths=/opt/dcrdata/appdata
 
 [Install]
 WantedBy=multi-user.target
@@ -500,12 +501,13 @@ To sit dcrdata behind Cloudflare in production:
 ## 10. Updating to a new version
 
 ```sh
-# Built as the service user, which owns the checkout, into a new file that is
-# swapped in only if the build succeeds. Chained so a failed step leaves the
-# running binary alone.
-sudo -u dcrdata git -C /opt/dcrdata/app pull \
-  && sudo -u dcrdata env GOTOOLCHAIN=local /usr/local/go/bin/go build -C /opt/dcrdata/app/cmd/dcrdata -o /opt/dcrdata/app/cmd/dcrdata/dcrdata.new . \
-  && sudo -u dcrdata mv -f /opt/dcrdata/app/cmd/dcrdata/dcrdata.new /opt/dcrdata/app/cmd/dcrdata/dcrdata \
+# Built as root against the root-owned checkout into a new file that is swapped
+# in only if the build succeeds. Chained so a failed step leaves the running
+# binary alone.
+sudo git -C /opt/dcrdata/app pull \
+  && sudo env GOTOOLCHAIN=local /usr/local/go/bin/go build -C /opt/dcrdata/app/cmd/dcrdata -o /opt/dcrdata/app/cmd/dcrdata/dcrdata.new . \
+  && sudo chmod 755 /opt/dcrdata/app/cmd/dcrdata/dcrdata.new \
+  && sudo mv -f /opt/dcrdata/app/cmd/dcrdata/dcrdata.new /opt/dcrdata/app/cmd/dcrdata/dcrdata \
   && sudo systemctl restart dcrdata
 ```
 
