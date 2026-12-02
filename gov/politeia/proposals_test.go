@@ -1,6 +1,8 @@
 package politeia
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/asdine/storm/v3"
+	recordsv1 "github.com/decred/politeia/politeiawww/api/records/v1"
 	piclient "github.com/decred/politeia/politeiawww/client"
 )
 
@@ -195,5 +198,55 @@ func TestNewProposalsDBClosesDBOnInitError(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("timed out reopening proposals DB: NewProposalsDB leaked BoltDB lock on init error")
+	}
+}
+
+func TestFetchVettedTokensInventoryLimits(t *testing.T) {
+	// Test repeated page detection when upstream ignores the page parameter.
+	repeated := make([]string, recordsv1.InventoryPageSize)
+	for i := range repeated {
+		repeated[i] = fmt.Sprintf("tok-%04d", i)
+	}
+	payload, err := json.Marshal(recordsv1.InventoryOrderedReply{Tokens: repeated})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	pc, err := piclient.New(srv.URL, piclient.Opts{})
+	if err != nil {
+		t.Fatalf("piclient.New: %v", err)
+	}
+	db := &ProposalsDB{client: pc}
+	if _, err := db.fetchVettedTokensInventory(); err == nil {
+		t.Fatal("expected error when inventory repeats identical pages, got nil")
+	}
+
+	// Test total token cap when a response exceeds maxVettedInventoryTokens.
+	oversized := make([]string, maxVettedInventoryTokens+1)
+	for i := range oversized {
+		oversized[i] = "t"
+	}
+	bigPayload, err := json.Marshal(recordsv1.InventoryOrderedReply{Tokens: oversized})
+	if err != nil {
+		t.Fatalf("json.Marshal oversized: %v", err)
+	}
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(bigPayload)
+	}))
+	defer bigSrv.Close()
+
+	pc2, err := piclient.New(bigSrv.URL, piclient.Opts{})
+	if err != nil {
+		t.Fatalf("piclient.New (oversized): %v", err)
+	}
+	db2 := &ProposalsDB{client: pc2}
+	if _, err := db2.fetchVettedTokensInventory(); err == nil {
+		t.Fatal("expected error when inventory exceeds maxVettedInventoryTokens, got nil")
 	}
 }

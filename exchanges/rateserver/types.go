@@ -10,8 +10,48 @@ import (
 
 	"github.com/decred/dcrdata/exchanges/v3"
 	dcrrates "github.com/decred/dcrdata/exchanges/v3/ratesproto"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	grpcPeer "google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 )
+
+const (
+	// maxRateClients caps concurrent gRPC subscribers served by RateServer.
+	maxRateClients = 128
+
+	// maxSubscribedExchanges caps the number of exchange tokens in a single
+	// ExchangeSubscription request.
+	maxSubscribedExchanges = 64
+)
+
+func recoverUnaryInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp interface{}, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			method := ""
+			if info != nil {
+				method = info.FullMethod
+			}
+			log.Errorf("panic recovered in unary RPC %s: %v", method, r)
+			err = status.Errorf(codes.Internal, "internal server error")
+		}
+	}()
+	return handler(ctx, req)
+}
+
+func recoverStreamInterceptor(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			method := ""
+			if info != nil {
+				method = info.FullMethod
+			}
+			log.Errorf("panic recovered in stream RPC %s: %v", method, r)
+			err = status.Errorf(codes.Internal, "internal server error")
+		}
+	}()
+	return handler(srv, ss)
+}
 
 // StreamID is a unique ID for gRPC client streams.
 type StreamID uint
@@ -86,10 +126,18 @@ type GRPCStream interface {
 	Context() context.Context
 }
 
+type subscriptionFilter interface {
+	Subscribed(token string) bool
+}
+
 // sendStateList is a helper for parsing the ExchangeBotState when a new client
 // subscription is received.
 func sendStateList(client RateClient, states map[string]map[exchanges.CurrencyPair]*exchanges.ExchangeState) (err error) {
+	filter, hasFilter := client.(subscriptionFilter)
 	for token, xcStates := range states {
+		if hasFilter && !filter.Subscribed(token) {
+			continue
+		}
 		for pair, state := range xcStates {
 			err = client.SendExchangeUpdate(makeExchangeRateUpdate(&exchanges.ExchangeUpdate{
 				Token:        token,
@@ -117,13 +165,23 @@ func (server *RateServer) SubscribeExchanges(hello *dcrrates.ExchangeSubscriptio
 // contexts Done channel closes or the client falls too far behind, and deletes
 // the client from the RateServer.clients map on return.
 func (server *RateServer) ReallySubscribeExchanges(hello *dcrrates.ExchangeSubscription, stream GRPCStream) (err error) {
+	if hello == nil {
+		return status.Error(codes.InvalidArgument, "nil exchange subscription")
+	}
+	if len(hello.GetExchanges()) > maxSubscribedExchanges {
+		return status.Errorf(codes.InvalidArgument, "too many subscribed exchanges (%d > %d)",
+			len(hello.GetExchanges()), maxSubscribedExchanges)
+	}
 	// For now, require the ExchangeBot clients to have the same base currency.
 	// ToDo: Allow any index.
 	if hello.Index != server.index {
 		return fmt.Errorf("Exchange subscription has wrong index. Given: %s, Required: %s", hello.Index, server.index)
 	}
 	// Save the client for use in the main loop.
-	client, sid := server.addClient(stream, hello)
+	client, sid, err := server.addClient(stream, hello)
+	if err != nil {
+		return err
+	}
 	defer server.deleteClient(sid)
 
 	// Get the address for an Infof. Seems like peerInfo is always found, but
@@ -182,13 +240,16 @@ func (server *RateServer) ReallySubscribeExchanges(hello *dcrrates.ExchangeSubsc
 }
 
 // addClient adds a client to the map and advance the streamCounter.
-func (server *RateServer) addClient(stream GRPCStream, hello *dcrrates.ExchangeSubscription) (*subscriber, StreamID) {
+func (server *RateServer) addClient(stream GRPCStream, hello *dcrrates.ExchangeSubscription) (*subscriber, StreamID, error) {
 	server.clientLock.Lock()
 	defer server.clientLock.Unlock()
+	if len(server.clients) >= maxRateClients {
+		return nil, 0, status.Errorf(codes.ResourceExhausted, "maximum concurrent clients (%d) reached", maxRateClients)
+	}
 	client := newSubscriber(NewRateClient(stream, hello.GetExchanges()))
 	streamCounter++
 	server.clients[streamCounter] = client
-	return client, streamCounter
+	return client, streamCounter, nil
 }
 
 // hasClients is whether any clients are subscribed.
@@ -215,19 +276,23 @@ func (server *RateServer) deleteClient(sid StreamID) {
 	delete(server.clients, sid)
 }
 
-// A rateClient stores a client's gRPC stream and a list of exchange tokens
+// A rateClient stores a client's gRPC stream and a set of exchange tokens
 // to which they are subscribed. rateClient satisfies the RateClient interface.
 type rateClient struct {
 	stream    GRPCStream
-	exchanges []string
+	exchanges map[string]struct{}
 }
 
 // NewRateClient is a constructor for rate client. It returns the RateClient
 // interface rather than rateClient itself.
 func NewRateClient(stream GRPCStream, exchanges []string) RateClient {
+	subs := make(map[string]struct{}, len(exchanges))
+	for _, xc := range exchanges {
+		subs[xc] = struct{}{}
+	}
 	return &rateClient{
 		stream:    stream,
-		exchanges: exchanges,
+		exchanges: subs,
 	}
 }
 
@@ -288,13 +353,16 @@ func makeExchangeRateUpdate(update *exchanges.ExchangeUpdate) *dcrrates.Exchange
 	return protoUpdate
 }
 
+// Subscribed reports whether the client is subscribed to token.
+func (client *rateClient) Subscribed(token string) bool {
+	_, ok := client.exchanges[token]
+	return ok
+}
+
 // SendExchangeUpdate sends the update if the client is subscribed to the exchange.
 func (client *rateClient) SendExchangeUpdate(update *dcrrates.ExchangeRateUpdate) (err error) {
-	for i := range client.exchanges {
-		if client.exchanges[i] == update.Token {
-			err = client.stream.Send(update)
-			return
-		}
+	if _, ok := client.exchanges[update.Token]; ok {
+		err = client.stream.Send(update)
 	}
 	return
 }

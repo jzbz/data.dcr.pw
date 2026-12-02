@@ -154,6 +154,9 @@ func ValidateSubscription(event string) (sub HubSignal, msg interface{}, valid b
 
 	switch sub {
 	case SigAddressTx:
+		if len(msgStr) < 25 || len(msgStr) > 64 {
+			return SigUnknown, nil, false
+		}
 		_, _, err := base58.CheckDecode(msgStr)
 		if err != nil {
 			return SigUnknown, nil, false

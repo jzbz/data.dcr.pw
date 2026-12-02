@@ -150,6 +150,8 @@ func (c *client) isSubscribed(msg pstypes.HubMessage) bool {
 	return subd
 }
 
+const maxClientAddrs = 1000
+
 func (c *client) subscribe(msg pstypes.HubMessage) (bool, error) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
@@ -159,6 +161,9 @@ func (c *client) subscribe(msg pstypes.HubMessage) (bool, error) {
 		am, ok := msg.Msg.(*pstypes.AddressMessage)
 		if !ok {
 			return false, fmt.Errorf("msg.Msg not a string (SigAddressTx): %T", msg.Msg)
+		}
+		if _, exists := c.addrs[am.Address]; !exists && len(c.addrs) >= maxClientAddrs {
+			return false, fmt.Errorf("address subscription limit (%d) reached", maxClientAddrs)
 		}
 		c.addrs[am.Address] = struct{}{}
 	case sigPingAndUserCount, sigByeNow, sigDecodeTx, sigSentTx, sigSubscribe, sigUnsubscribe:
@@ -362,6 +367,21 @@ func (wsh *WebsocketHub) unregisterClient(c *hubSpoke) {
 	<-cl.killed
 }
 
+// evictClient unregisters a live slow client and closes its hubSpoke without
+// blocking the run loop on cl.killed. Closing *c causes sendLoop to return and
+// tear down the connection asynchronously.
+func (wsh *WebsocketHub) evictClient(c *hubSpoke) {
+	cl, ok := wsh.clients[c]
+	if !ok {
+		return
+	}
+	wsh.removeAllAddrSubs(c, cl)
+	delete(wsh.clients, c)
+	wsh.setNumClients(len(wsh.clients))
+
+	close(*c)
+}
+
 // unregisterAllClients should only be called from the loop in run() or when no
 // other goroutines are accessing the clients map.
 func (wsh *WebsocketHub) unregisterAllClients() {
@@ -466,8 +486,8 @@ func (wsh *WebsocketHub) Run() {
 
 	// Only use sendMsg and sendToAll from inside the loop.
 	sendMsg := func(spoke *hubSpoke, client *client, hubMsg pstypes.HubMessage) {
-		// Signal or unregister the client.
-		timer := time.NewTimer(5 * time.Second)
+		// Non-blocking send: disconnect slow clients immediately rather than
+		// stalling the hub broadcast loop for other clients.
 		select {
 		case <-client.killed:
 			log.Tracef("Unable to send %s message to client %d: gone (killed)",
@@ -475,10 +495,10 @@ func (wsh *WebsocketHub) Run() {
 			wsh.unregisterClient(spoke)
 		case *spoke <- hubMsg:
 			log.Tracef("Sent %s message to client %d.", hubMsg, client.id)
-		case <-timer.C:
-			// TODO: remove this case (and timer) once we are
-			// confident there is no change of a deadlock.
-			log.Errorf("Timeout sending %s message to client %d.", hubMsg, client.id)
+		default:
+			log.Warnf("Client %d send buffer full for %s; disconnecting slow client.",
+				client.id, hubMsg)
+			wsh.evictClient(spoke)
 		}
 	}
 

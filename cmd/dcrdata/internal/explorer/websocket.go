@@ -5,6 +5,7 @@
 package explorer
 
 import (
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,11 @@ const (
 	wsWriteTimeout = 10 * time.Second
 	wsReadTimeout  = 60 * time.Second
 	pingInterval   = 60 * time.Second
+
+	maxWSClients      = 1024
+	maxWSClientsPerIP = 32
+	wsCmdBurst        = 10
+	wsCmdInterval     = 200 * time.Millisecond
 
 	tickerSigReset int = iota
 	tickerSigStop
@@ -65,6 +71,43 @@ type WebsocketHub struct {
 	quitWSHandler    chan struct{}
 	dbsSyncing       atomic.Value
 	xcChan           exchangeChannel
+	connMtx          sync.Mutex
+	connCount        int
+	ipConns          map[string]int
+}
+
+func (wsh *WebsocketHub) acquireConn(ip string) int {
+	wsh.connMtx.Lock()
+	defer wsh.connMtx.Unlock()
+	if wsh.connCount >= maxWSClients {
+		return http.StatusServiceUnavailable
+	}
+	if wsh.ipConns == nil {
+		wsh.ipConns = make(map[string]int)
+	}
+	if ip != "" && wsh.ipConns[ip] >= maxWSClientsPerIP {
+		return http.StatusTooManyRequests
+	}
+	wsh.connCount++
+	if ip != "" {
+		wsh.ipConns[ip]++
+	}
+	return 0
+}
+
+func (wsh *WebsocketHub) releaseConn(ip string) {
+	wsh.connMtx.Lock()
+	defer wsh.connMtx.Unlock()
+	if wsh.connCount > 0 {
+		wsh.connCount--
+	}
+	if ip != "" && wsh.ipConns != nil {
+		if n := wsh.ipConns[ip]; n <= 1 {
+			delete(wsh.ipConns, ip)
+		} else {
+			wsh.ipConns[ip] = n - 1
+		}
+	}
 }
 
 // AreDBsSyncing is a thread-safe way to fetch the boolean in dbsSyncing.

@@ -98,7 +98,12 @@ func main() {
 		shutdown()
 		return
 	}
-	grpcServer := grpc.NewServer(grpc.Creds(creds))
+	grpcServer := grpc.NewServer(
+		grpc.Creds(creds),
+		grpc.MaxConcurrentStreams(16),
+		grpc.ChainUnaryInterceptor(recoverUnaryInterceptor),
+		grpc.ChainStreamInterceptor(recoverStreamInterceptor),
+	)
 	dcrrates.RegisterDCRRatesServer(grpcServer, rateServer)
 
 	log.Infof("ExchangeBot listening on %s", listener.Addr())

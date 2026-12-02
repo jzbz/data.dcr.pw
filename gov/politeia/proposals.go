@@ -315,6 +315,11 @@ func (db *ProposalsDB) fetchProposalsData(tokens []string) ([]*pitypes.ProposalR
 	return proposals, nil
 }
 
+const (
+	maxVettedInventoryPages  = 1000
+	maxVettedInventoryTokens = 100000
+)
+
 // fetchVettedTokens fetches all vetted tokens ordered by the timestamp of
 // their last status change.
 func (db *ProposalsDB) fetchVettedTokensInventory() ([]string, error) {
@@ -322,6 +327,9 @@ func (db *ProposalsDB) fetchVettedTokensInventory() ([]string, error) {
 	var vettedTokens []string
 	var prevFirstToken string
 	for {
+		if page > maxVettedInventoryPages {
+			return nil, fmt.Errorf("pi client RecordInventoryOrdered exceeded maximum page limit (%d)", maxVettedInventoryPages)
+		}
 		inventoryReq := recordsv1.InventoryOrdered{
 			State: recordsv1.RecordStateVetted,
 			Page:  page,
@@ -340,6 +348,9 @@ func (db *ProposalsDB) fetchVettedTokensInventory() ([]string, error) {
 			prevFirstToken = reply.Tokens[0]
 		}
 
+		if len(vettedTokens)+len(reply.Tokens) > maxVettedInventoryTokens {
+			return nil, fmt.Errorf("pi client RecordInventoryOrdered exceeded maximum token limit (%d)", maxVettedInventoryTokens)
+		}
 		vettedTokens = append(vettedTokens, reply.Tokens...)
 
 		if len(reply.Tokens) < int(recordsv1.InventoryPageSize) {

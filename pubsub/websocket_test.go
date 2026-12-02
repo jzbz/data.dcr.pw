@@ -232,3 +232,59 @@ func TestAddressSubReverseIndexDispatch(t *testing.T) {
 		t.Fatalf("expected addrSubs map to be empty after unsubscribe, got %d entries", remaining)
 	}
 }
+
+func TestWebsocketHubEvictsSlowClientWithoutBlocking(t *testing.T) {
+	wsh := NewWebsocketHub()
+	go wsh.Run()
+	defer wsh.Stop()
+
+	slow := wsh.NewClientHubSpoke()
+	fast := wsh.NewClientHubSpoke()
+	defer func() {
+		close(slow.cl.killed)
+		close(fast.cl.killed)
+	}()
+
+	// Fill slow client's 16-slot buffer without reading.
+	for range cap(*slow.c) {
+		*slow.c <- pstypes.HubMessage{Signal: sigPingAndUserCount}
+	}
+
+	start := time.Now()
+	wsh.HubRelay <- pstypes.HubMessage{Signal: sigPingAndUserCount}
+
+	// Fast client must receive the broadcast immediately (nowhere near 5s).
+	select {
+	case <-*fast.c:
+	case <-time.After(time.Second):
+		t.Fatal("fast client stalled behind slow client")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("broadcast took %v, expected immediate eviction of slow client", elapsed)
+	}
+
+	// Slow client's channel must be closed after eviction.
+	for range cap(*slow.c) {
+		<-*slow.c
+	}
+	if _, ok := <-*slow.c; ok {
+		t.Fatal("expected slow client channel to be closed after eviction")
+	}
+
+	// Per-client address subscription limit must reject excess subscriptions.
+	cl := newClient()
+	for i := 0; i < maxClientAddrs; i++ {
+		if _, err := cl.subscribe(pstypes.HubMessage{
+			Signal: sigAddressTx,
+			Msg:    &pstypes.AddressMessage{Address: strings.Repeat("a", 30) + string(rune(i/100+'0')) + string(rune((i/10)%10+'0')) + string(rune(i%10+'0'))},
+		}); err != nil {
+			t.Fatalf("subscribe %d failed unexpectedly: %v", i, err)
+		}
+	}
+	if _, err := cl.subscribe(pstypes.HubMessage{
+		Signal: sigAddressTx,
+		Msg:    &pstypes.AddressMessage{Address: "overflow-address"},
+	}); err == nil {
+		t.Fatal("expected error when exceeding maxClientAddrs")
+	}
+}

@@ -16,7 +16,10 @@ import (
 
 func TestAddDeleteClient(t *testing.T) {
 	server := NewRateServer("", nil)
-	_, sid := server.addClient(nil, nil)
+	_, sid, err := server.addClient(nil, nil)
+	if err != nil {
+		t.Fatalf("addClient error: %v", err)
+	}
 	if len(server.clients) != 1 {
 		t.Fatalf("client length after addClient: %d, expecting 1", len(server.clients))
 	}
@@ -264,5 +267,36 @@ func TestLoadConfigCertAndKeyEnvTags(t *testing.T) {
 	}
 	if cfg.KeyPath != "/tmp/rates.key" {
 		t.Errorf("KeyPath = %q, want /tmp/rates.key", cfg.KeyPath)
+	}
+}
+
+func TestRateServerCapsAndPanicRecovery(t *testing.T) {
+	server := NewRateServer("USD", nil)
+
+	// Reject subscription lists larger than maxSubscribedExchanges.
+	tooMany := make([]string, maxSubscribedExchanges+1)
+	if err := server.ReallySubscribeExchanges(&dcrrates.ExchangeSubscription{
+		Index:     "USD",
+		Exchanges: tooMany,
+	}, nil); err == nil {
+		t.Fatal("expected error when exceeding maxSubscribedExchanges")
+	}
+
+	// Enforce maxRateClients cap.
+	for i := 0; i < maxRateClients; i++ {
+		if _, _, err := server.addClient(nil, nil); err != nil {
+			t.Fatalf("addClient #%d failed: %v", i, err)
+		}
+	}
+	if _, _, err := server.addClient(nil, nil); err == nil {
+		t.Fatal("expected error when exceeding maxRateClients")
+	}
+
+	// Panic recovery interceptor turns handler panic into an error.
+	_, err := recoverUnaryInterceptor(context.Background(), nil, nil, func(context.Context, interface{}) (interface{}, error) {
+		panic("boom")
+	})
+	if err == nil {
+		t.Fatal("expected error from recovered panic")
 	}
 }

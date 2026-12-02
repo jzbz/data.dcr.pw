@@ -1,6 +1,7 @@
 package types
 
 import (
+	"strings"
 	"testing"
 
 	exptypes "github.com/decred/dcrdata/v8/explorer/types"
@@ -74,5 +75,17 @@ func TestHubMessage_String(t *testing.T) {
 				t.Errorf(`HubMessage.String() = "%v", want "%v"`, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestValidateSubscriptionRejectsOversizedAddress(t *testing.T) {
+	if _, _, ok := ValidateSubscription("address:" + strings.Repeat("1", 10000)); ok {
+		t.Fatal("expected oversized address subscription to be rejected")
+	}
+	if _, _, ok := ValidateSubscription("address:short"); ok {
+		t.Fatal("expected short address subscription to be rejected")
+	}
+	if sig, _, ok := ValidateSubscription("address:DsgRwmcnwLrNaY3gsrn2MXGMmaKAymnnFUR"); !ok || sig != SigAddressTx {
+		t.Fatalf("expected valid address to pass, got sig=%v ok=%v", sig, ok)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,6 +24,16 @@ import (
 // RootWebsocket is the websocket handler for all pages
 func (exp *explorerUI) RootWebsocket(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+
+	clientIP := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		clientIP = host
+	}
+	if statusCode := exp.wsHub.acquireConn(clientIP); statusCode != 0 {
+		http.Error(w, http.StatusText(statusCode), statusCode)
+		return
+	}
+	defer exp.wsHub.releaseConn(clientIP)
 
 	wsHandler := websocket.Handler(func(ws *websocket.Conn) {
 		// Create channel to signal updated data availability
@@ -68,8 +79,12 @@ func (exp *explorerUI) RootWebsocket(w http.ResponseWriter, r *http.Request) {
 
 		// Start listening for websocket messages from client with raw
 		// transaction bytes (hex encoded) to decode or broadcast.
+		readDone := make(chan struct{})
 		go func() {
+			defer close(readDone)
 			defer closeWS()
+			cmdTokens := wsCmdBurst
+			lastRefill := time.Now()
 			for {
 				// Wait to receive a message on the websocket
 				msg := &WebSocketMessage{}
@@ -91,6 +106,26 @@ func (exp *explorerUI) RootWebsocket(w http.ResponseWriter, r *http.Request) {
 					log.Debug("Request size over limit")
 					webData.Message = "Request too large"
 					continue
+				}
+
+				if msg.EventId != "ping" {
+					now := time.Now()
+					if gained := int(now.Sub(lastRefill) / wsCmdInterval); gained > 0 {
+						cmdTokens += gained
+						if cmdTokens > wsCmdBurst {
+							cmdTokens = wsCmdBurst
+						}
+						lastRefill = lastRefill.Add(time.Duration(gained) * wsCmdInterval)
+					}
+					if cmdTokens <= 0 {
+						webData.EventId = msg.EventId + "Resp"
+						webData.Message = "Error: rate limit exceeded"
+						if err = send(webData); err != nil {
+							return
+						}
+						continue
+					}
+					cmdTokens--
 				}
 
 				switch msg.EventId {
@@ -341,6 +376,9 @@ func (exp *explorerUI) RootWebsocket(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					return
 				}
+
+			case <-readDone:
+				break loop
 
 			case <-exp.wsHub.quitWSHandler:
 				break loop

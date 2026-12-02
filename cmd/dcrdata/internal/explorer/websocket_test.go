@@ -115,3 +115,19 @@ func TestWebsocketHubStopDoesNotCloseBufferTickerChan(t *testing.T) {
 	}
 	time.Sleep(20 * time.Millisecond)
 }
+
+func TestWebsocketHubConnLimits(t *testing.T) {
+	wsh := NewWebsocketHub()
+	for i := 0; i < maxWSClientsPerIP; i++ {
+		if code := wsh.acquireConn("192.0.2.10"); code != 0 {
+			t.Fatalf("acquireConn #%d failed with code %d", i, code)
+		}
+	}
+	if code := wsh.acquireConn("192.0.2.10"); code != 429 {
+		t.Fatalf("per-IP overflow returned %d, want 429", code)
+	}
+	wsh.releaseConn("192.0.2.10")
+	if code := wsh.acquireConn("192.0.2.10"); code != 0 {
+		t.Fatalf("acquireConn after release returned %d, want 0", code)
+	}
+}
