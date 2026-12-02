@@ -1,3 +1,16 @@
+.git
+.github
+.gitignore
+.golangci.yml
 Dockerfile
-docker-compose.yml
+.dockerignore
+Makefile
+*.md
+deploy.sh
+run_tests.sh
+docs
+testutil
+stakedb/*.bdgr
+stakedb/*.bolt
+stakedb/*.bolt.tmp
 vendor

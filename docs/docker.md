@@ -10,9 +10,11 @@ this repository and follow the build instructions below.
 ## Building the Image
 
 The repository root `Dockerfile` uses a multi-stage Debian Trixie build: the
-`build` stage compiles `cmd/dcrdata` with `golang:1.27.4-trixie`, and the final
-`debian:trixie-slim` runtime image contains `/app/dcrdata`, `/app/views_v2`,
-`/app/public`, and `ca-certificates` (no Go toolchain or Node.js).
+`build` stage compiles `cmd/dcrdata` statically (`CGO_ENABLED=0 -trimpath
+-ldflags="-s -w"`) with `golang:1.27.4-trixie`, and the final
+`debian:trixie-slim` runtime image runs as the unprivileged `dcrdata` user and
+contains only `/app/dcrdata`, `/app/views_v2`, `/app/public`, and
+`ca-certificates` (no Go toolchain or Node.js).
 
 To build the container image from the repository root:
 
@@ -68,8 +70,10 @@ or CLI flags:
 docker run -ti --rm -p 7777:7777 -e DCRDATA_LISTEN_URL=0.0.0.0:7777 decred/dcrdata
 ```
 
-Please keep in mind these images have not been hardened so review your
-deployment setup carefully before exposing them in production.
+The runtime image runs as the non-root `dcrdata` user; when mounting a host
+volume for `--appdata`, ensure its ownership/permissions allow that user to
+write to it. Review your reverse-proxy and network setup carefully before
+exposing the container in production.
 
 Note: The TLS certificate for `dcrd`'s RPC server may be needed in the
 container. Mount a volume containing the certificate into the container and
