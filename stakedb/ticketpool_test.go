@@ -3,16 +3,51 @@ package stakedb
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/decred/dcrd/chaincfg/chainhash"
 	"github.com/decred/slog"
-	"github.com/dgraph-io/badger"
+	bolt "go.etcd.io/bbolt"
 
 	apitypes "github.com/decred/dcrdata/v8/api/types"
 )
+
+func copyTestFile(src, dst string) error {
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	_, err = io.Copy(out, in)
+	return err
+}
+
+func copyTestDir(src, dst string) error {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dst, 0700); err != nil {
+		return err
+	}
+	for _, fd := range entries {
+		if err := copyTestFile(filepath.Join(src, fd.Name()), filepath.Join(dst, fd.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func randomHash() chainhash.Hash {
 	var hash chainhash.Hash
@@ -85,8 +120,15 @@ func testTicketPoolTraverseFull(t *testing.T, dir string) {
 		t.Skipf("%s not found, skipping TestTicketPoolTraverseFull", dir)
 	}
 
-	t.Logf("Loading entire ticket pool diffs from %s...", dir)
-	p, err := NewTicketPool(".", dir)
+	tmpDir := t.TempDir()
+	boltPath := filepath.Join(tmpDir, DefaultTicketPoolDbFile)
+	t.Logf("Migrating legacy Badger fixture %s to %s...", dir, boltPath)
+	if _, err := migrateBadgerToBolt(dir, boltPath); err != nil {
+		t.Fatalf("migrateBadgerToBolt(%s) failed: %v", dir, err)
+	}
+
+	t.Logf("Loading entire ticket pool diffs from %s...", boltPath)
+	p, err := NewTicketPool(tmpDir, DefaultTicketPoolDbFile)
 	if err != nil {
 		t.Fatalf("NewTicketPool failed: %v", err)
 	}
@@ -151,7 +193,7 @@ func testTicketPoolTraverseFull(t *testing.T, dir string) {
 // tests correct use of AppendAndAdvancePool, verifying that tickets are removed
 // from the pool as expected.
 func TestTicketPoolAppendInvalid(t *testing.T) {
-	p, err := NewTicketPool(t.TempDir(), "pooldiffs.bdgr")
+	p, err := NewTicketPool(t.TempDir(), "pooldiffs.bolt")
 	if err != nil {
 		t.Fatalf("NewTicketPool failed: %v", err)
 	}
@@ -215,7 +257,7 @@ func TestTicketPoolAppendInvalid(t *testing.T) {
 
 // TestTicketPoolRetreat tests retreat.
 func TestTicketPoolRetreat(t *testing.T) {
-	p, err := NewTicketPool(t.TempDir(), "pooldiffs.bdgr")
+	p, err := NewTicketPool(t.TempDir(), "pooldiffs.bolt")
 	if err != nil {
 		t.Fatalf("NewTicketPool failed: %v", err)
 	}
@@ -285,7 +327,7 @@ func TestTicketPoolRetreat(t *testing.T) {
 
 // TestTicketPoolHeight tests Pool(height).
 func TestTicketPoolHeight(t *testing.T) {
-	p, err := NewTicketPool(t.TempDir(), "pooldiffs.bdgr")
+	p, err := NewTicketPool(t.TempDir(), "pooldiffs.bolt")
 	if err != nil {
 		t.Fatalf("NewTicketPool failed: %v", err)
 	}
@@ -370,17 +412,12 @@ func TestTicketPoolHeight(t *testing.T) {
 	}
 }
 
-// TestTicketPoolPersistent tests the persistent DB by loading a reference db,
-// and verifies its state is as expected, and Pool works on it.
+// TestTicketPoolPersistent tests automatic one-time migration from legacy
+// Badger v0 and v1 reference DBs into bbolt, followed by direct bbolt reopen.
 func TestTicketPoolPersistent(t *testing.T) {
-	tmpDir := t.TempDir()
-	err := copyDir(dbFolderRefV0, tmpDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	testDBDir := func(dir string) {
-		p, err := NewTicketPool("", dir)
+	verifyPool := func(t *testing.T, dataDir string) {
+		t.Helper()
+		p, err := NewTicketPool(dataDir, DefaultTicketPoolDbFile)
 		if err != nil {
 			t.Fatalf("NewTicketPool failed: %v", err)
 		}
@@ -390,20 +427,12 @@ func TestTicketPoolPersistent(t *testing.T) {
 		if tip != 2 {
 			t.Fatalf("tip incorrect. expected 2, got %d", tip)
 		}
-		cursor := p.Cursor()
-		if cursor != 0 {
+		if cursor := p.Cursor(); cursor != 0 {
 			t.Errorf("cursor incorrect. expected 0, got %d", cursor)
 		}
-
-		initPoolSize := p.CurrentPoolSize()
-		if initPoolSize != 0 {
+		if initPoolSize := p.CurrentPoolSize(); initPoolSize != 0 {
 			t.Fatalf("initial pool size incorrect. expected 0, got %d", initPoolSize)
 		}
-
-		// Debug ticket pool contents
-		// for i := int64(0); i <= tip; i++ {
-		// 	t.Log(p.Pool(i))
-		// }
 
 		tipPool, err := p.Pool(tip)
 		if err != nil {
@@ -411,28 +440,44 @@ func TestTicketPoolPersistent(t *testing.T) {
 		}
 		t.Logf("tip pool size: %d", len(tipPool))
 
-		tipPoolSize := p.CurrentPoolSize()
-		if tipPoolSize != 6 {
-			t.Fatalf("initial pool size incorrect. expected 4, got %d", tipPoolSize)
+		if tipPoolSize := p.CurrentPoolSize(); tipPoolSize != 6 {
+			t.Fatalf("tip pool size incorrect. expected 6, got %d", tipPoolSize)
 		}
 	}
 
-	// Test the upgrade of the v0 folder in the temp copy.
-	t.Logf("Testing upgrade of v0 DB at %v", tmpDir)
-	testDBDir(tmpDir)
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{name: "v0_gob", src: dbFolderRefV0},
+		{name: "v1_binary", src: dbFolderRefV1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			legacyDir := filepath.Join(dataDir, DefaultTicketPoolDbFolder)
+			if err := copyTestDir(tc.src, legacyDir); err != nil {
+				t.Fatal(err)
+			}
 
-	// Now test the upgraded DB folder.
-	t.Logf("Testing newly upgraded v1 DB at %v", tmpDir)
-	testDBDir(tmpDir)
+			// First open auto-migrates ticket_pool.bdgr -> ticket_pool.bolt.
+			verifyPool(t, dataDir)
 
-	// Copy the reference v1 folder into a temporary directory so Badger never
-	// mutates the tracked fixture in place.
-	tmpDirV1 := t.TempDir()
-	if err := copyDir(dbFolderRefV1, tmpDirV1); err != nil {
-		t.Fatal(err)
+			boltPath := filepath.Join(dataDir, DefaultTicketPoolDbFile)
+			if _, err := os.Stat(boltPath); err != nil {
+				t.Fatalf("expected migrated bbolt file at %s: %v", boltPath, err)
+			}
+
+			// Remove the legacy Badger directory and confirm reopening works
+			// purely from ticket_pool.bolt.
+			if err := os.RemoveAll(legacyDir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(legacyDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected legacy dir removed, got err=%v", err)
+			}
+			verifyPool(t, dataDir)
+		})
 	}
-	t.Logf("Testing reference v1 DB copy at %v", tmpDirV1)
-	testDBDir(tmpDirV1)
 }
 
 // TestTicketPoolCorruptDiffLengths ensures that pool diffs whose length
@@ -473,19 +518,19 @@ func TestTicketPoolCorruptDiffLengths(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
-			p, err := NewTicketPool(dir, "tp")
+			p, err := NewTicketPool(dir, "tp.bolt")
 			if err != nil {
 				t.Fatalf("NewTicketPool failed: %v", err)
 			}
-			err = p.diffDB.Update(func(txn *badger.Txn) error {
-				return txn.Set(uint64Bytes(1), tt.value)
+			err = p.diffDB.Update(func(tx *bolt.Tx) error {
+				return tx.Bucket(diffsBucket).Put(uint64Bytes(1), tt.value)
 			})
 			p.Close()
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			p, err = NewTicketPool(dir, "tp")
+			p, err = NewTicketPool(dir, "tp.bolt")
 			if tt.valid {
 				if err != nil {
 					t.Fatalf("NewTicketPool failed: %v", err)
@@ -509,18 +554,15 @@ func TestTicketPoolCorruptDiffLengths(t *testing.T) {
 // in-memory diffs and tip unchanged.
 func TestTicketPoolAppendStoreFailure(t *testing.T) {
 	dir := t.TempDir()
-	p, err := NewTicketPool(dir, "tp")
+	p, err := NewTicketPool(dir, "tp.bolt")
 	if err != nil {
 		t.Fatalf("NewTicketPool failed: %v", err)
 	}
 	p.Close()
 
-	opts := badger.DefaultOptions(filepath.Join(dir, "tp"))
-	opts.Logger = &badgerLogger{log}
-	opts.ReadOnly = true
-	db, err := badger.Open(opts)
+	db, err := openBoltDB(filepath.Join(dir, "tp.bolt"), true)
 	if err != nil {
-		t.Fatalf("badger.Open failed: %v", err)
+		t.Fatalf("openBoltDB read-only failed: %v", err)
 	}
 	defer db.Close()
 	p = &TicketPool{
@@ -621,7 +663,7 @@ func TestTicketPoolTrimDeletesOnDisk(t *testing.T) {
 	}
 	defer p2.Close()
 	if got := p2.Tip(); got != 1 {
-		t.Fatalf("reopened TicketPool Tip() = %d, want 1 (trimmed diff was not deleted from Badger)", got)
+		t.Fatalf("reopened TicketPool Tip() = %d, want 1 (trimmed diff was not deleted from bbolt)", got)
 	}
 }
 

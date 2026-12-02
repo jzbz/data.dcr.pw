@@ -7,32 +7,30 @@ package stakedb
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
+	"time"
 
 	"github.com/decred/dcrd/chaincfg/chainhash"
-	"github.com/decred/slog"
-	"github.com/dgraph-io/badger"
+	bolt "go.etcd.io/bbolt"
 )
 
 // TicketPool contains the live ticket pool diffs (tickets in/out) between
 // adjacent block heights in a chain. Diffs are applied in sequence by inserting
 // and removing ticket hashes from a pool, represented as a map. A []PoolDiff
 // stores these diffs, with a cursor pointing to the next unapplied diff. An
-// on-disk database of diffs is maintained using the badger database.
+// on-disk database of diffs is maintained using bbolt.
 type TicketPool struct {
 	mtx    sync.RWMutex
 	cursor int64
 	tip    int64
 	diffs  []PoolDiff
 	pool   map[chainhash.Hash]struct{}
-	diffDB *badger.DB
+	diffDB *bolt.DB
 }
 
 // PoolDiff represents the tickets going in and out of the live ticket pool from
@@ -42,278 +40,122 @@ type PoolDiff struct {
 	Out []chainhash.Hash
 }
 
-type badgerLogger struct {
-	slog.Logger
-}
-
-type logLevel int
-
-const (
-	logLevelSquash logLevel = iota
-	logLevelTrace
-	logLevelDebug
-	logLevelInfo
-	logLevelWarn
-	logLevelError
+var (
+	metaBucket  = []byte("meta")
+	diffsBucket = []byte("diffs")
+	versionKey  = []byte("version")
 )
-
-var logLevelOverrides = map[string]logLevel{
-	"Replaying file id:":                logLevelTrace,
-	"Replay took:":                      logLevelTrace,
-	"Storing value log head:":           logLevelTrace,
-	"Force compaction on level":         logLevelTrace,
-	"Value log discard stats":           logLevelTrace,
-	"Got compaction priority":           logLevelDebug,
-	"Compaction for level":              logLevelDebug,
-	"Running for level":                 logLevelTrace,
-	"While forcing compaction on level": logLevelDebug,
-}
-
-// logf is used to filter the log messages from badger. It does the following:
-// removes trailing newlines, overrides the log level if the message is
-// recognized in the logLevelOverrides map, and then adds the prefix "badger: ".
-// If there are no log level overrides for the message, the provided
-// defaultLevel is used.
-func (l *badgerLogger) logf(defaultLevel logLevel, format string, v ...interface{}) {
-	// Badger randomly appends newlines. Strip them.
-	format = strings.TrimSuffix(format, "\n")
-
-	// Generate the log message for filtering.
-	message := fmt.Sprintf(format, v...)
-
-	// Check each known message prefix for a logLevel override.
-	level := defaultLevel
-	for substr, lvl := range logLevelOverrides {
-		if strings.HasPrefix(message, substr) { // consider Contains
-			level = lvl
-			break
-		}
-	}
-
-	message = "badger: " + message
-
-	switch level {
-	case logLevelSquash:
-		// Do not log these messages.
-	case logLevelTrace:
-		l.Logger.Tracef(message)
-	case logLevelDebug:
-		l.Logger.Debugf(message)
-	case logLevelInfo:
-		l.Logger.Infof(message)
-	case logLevelWarn:
-		l.Logger.Warnf(message)
-	case logLevelError:
-		l.Logger.Errorf(message)
-	default:
-		// Unknown log levels are logged as warnings.
-		l.Logger.Warnf(message)
-	}
-}
-
-// Debugf filters messages through logf with logLevelDebug before sending the
-// message to the slog.Logger.
-func (l *badgerLogger) Debugf(format string, v ...interface{}) {
-	l.logf(logLevelDebug, format, v...)
-}
-
-// Infof filters messages through logf with logLevelInfo before sending the
-// message to the slog.Logger.
-func (l *badgerLogger) Infof(format string, v ...interface{}) {
-	l.logf(logLevelInfo, format, v...)
-}
-
-// Warningf filters messages through logf with logLevelWarn before sending the
-// message to the slog.Logger.
-func (l *badgerLogger) Warningf(format string, v ...interface{}) {
-	l.logf(logLevelWarn, format, v...)
-}
-
-// Errorf filters messages through logf with logLevelError before sending the
-// message to the slog.Logger.
-func (l *badgerLogger) Errorf(format string, v ...interface{}) {
-	l.logf(logLevelError, format, v...)
-}
-
-var versionKey = []byte("version")
 
 const currentVersion uint32 = 1
 
-func setVersion(db *badger.DB) error {
-	var verB [4]byte
-	binary.BigEndian.PutUint32(verB[:], currentVersion)
-	return db.Update(func(txn *badger.Txn) error {
-		return txn.SetEntry(badger.NewEntry(versionKey, verB[:]).WithMeta(1))
+func openBoltDB(dbPath string, readOnly bool) (*bolt.DB, error) {
+	return bolt.Open(dbPath, 0600, &bolt.Options{
+		Timeout:        5 * time.Second,
+		ReadOnly:       readOnly,
+		NoFreelistSync: true,
 	})
 }
 
-func dbVersion(db *badger.DB) (uint32, error) {
-	var ver uint32
-	err := db.View(func(txn *badger.Txn) error {
-		verItem, err := txn.Get(versionKey)
+func initBoltBuckets(db *bolt.DB) error {
+	return db.Update(func(tx *bolt.Tx) error {
+		mb, err := tx.CreateBucketIfNotExists(metaBucket)
 		if err != nil {
-			if errors.Is(err, badger.ErrKeyNotFound) {
-				log.Debug("Detected v0 pool db with no version key.")
-				return nil // ver = 0
-			}
 			return err
 		}
-
-		if sz := verItem.ValueSize(); sz != 4 {
-			return fmt.Errorf("invalid version value size %d", sz)
+		if mb.Get(versionKey) == nil {
+			var verB [4]byte
+			binary.BigEndian.PutUint32(verB[:], currentVersion)
+			if err := mb.Put(versionKey, verB[:]); err != nil {
+				return err
+			}
 		}
+		_, err = tx.CreateBucketIfNotExists(diffsBucket)
+		return err
+	})
+}
 
-		return verItem.Value(func(v []byte) error {
-			ver = binary.BigEndian.Uint32(v) // should not be 0
-			return nil
-		})
+func dbVersion(db *bolt.DB) (uint32, error) {
+	var ver uint32
+	err := db.View(func(tx *bolt.Tx) error {
+		mb := tx.Bucket(metaBucket)
+		if mb == nil {
+			return errors.New("missing meta bucket in ticket pool DB")
+		}
+		v := mb.Get(versionKey)
+		if v == nil {
+			return errors.New("missing version key in ticket pool DB")
+		}
+		if len(v) != 4 {
+			return fmt.Errorf("invalid version value size %d", len(v))
+		}
+		ver = binary.BigEndian.Uint32(v)
+		return nil
 	})
 	return ver, err
 }
 
-func copyFile(src, dst string) error {
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
+// NewTicketPool constructs a TicketPool by opening the persistent bbolt diff
+// db, loading all known diffs, and initializing the TicketPool values. If the
+// default bbolt DB file does not exist yet and a legacy Badger directory is
+// present in dataDir, it is automatically migrated in place to bbolt.
+func NewTicketPool(dataDir, dbFile string) (tp *TicketPool, err error) {
+	dbPath := filepath.Join(dataDir, dbFile)
 
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	_, err = io.Copy(out, in)
-	return err
-}
-
-func copyDir(src, dst string) error {
-	entries, err := os.ReadDir(src)
-	if err != nil {
-		return err
-	}
-	fi, err := os.Stat(dst)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		err = os.MkdirAll(dst, 0700)
-		if err != nil {
-			return err
-		}
-	} else if !fi.IsDir() {
-		return fmt.Errorf("%q is not a directory", dst)
-	}
-
-	for _, fd := range entries {
-		fName := fd.Name()
-		srcFile := filepath.Join(src, fName)
-		dstFile := filepath.Join(dst, fName)
-		log.Debugf("Copying %v to %v", srcFile, dstFile)
-		err := copyFile(srcFile, dstFile)
-		if err != nil {
-			return err
+	// Automatic one-time migration from legacy Badger ticket_pool.bdgr.
+	if _, statErr := os.Stat(dbPath); errors.Is(statErr, os.ErrNotExist) && dbFile == DefaultTicketPoolDbFile {
+		legacyPath := filepath.Join(dataDir, DefaultTicketPoolDbFolder)
+		if lfi, lErr := os.Stat(legacyPath); lErr == nil && lfi.IsDir() {
+			log.Infof("Migrating legacy Badger ticket pool DB (%s) to bbolt (%s)...",
+				legacyPath, dbPath)
+			n, migErr := migrateBadgerToBolt(legacyPath, dbPath)
+			if migErr != nil {
+				return nil, fmt.Errorf("failed migrating legacy Badger ticket pool DB: %w", migErr)
+			}
+			log.Infof("Successfully migrated %d ticket pool diffs to %s. "+
+				"The legacy Badger directory (%s) is no longer used and may be removed.",
+				n, dbPath, legacyPath)
 		}
 	}
-	return nil
-}
 
-// NewTicketPool constructs a TicketPool by opening the persistent diff db,
-// loading all known diffs, initializing the TicketPool values.
-func NewTicketPool(dataDir, dbSubDir string) (tp *TicketPool, err error) {
-	// Open ticket pool diffs database
-	badgerDbPath := filepath.Join(dataDir, dbSubDir)
-	opts := badger.DefaultOptions(badgerDbPath)
-	opts.Logger = &badgerLogger{log}
-	db, err := badger.Open(opts)
-	if err == badger.ErrTruncateNeeded {
-		log.Warnf("NewTicketPool badger db: %v", err)
-		// Try again with value log truncation enabled.
-		opts.Truncate = true
-		log.Warnf("Attempting to reopening ticket pool db with the Truncate option set...")
-		db, err = badger.Open(opts)
+	if parent := filepath.Dir(dbPath); parent != "" && parent != "." {
+		if err = os.MkdirAll(parent, 0700); err != nil {
+			return nil, fmt.Errorf("failed creating ticket pool DB directory: %w", err)
+		}
 	}
+
+	db, err := openBoltDB(dbPath, false)
 	if err != nil {
-		return nil, fmt.Errorf("failed badger.Open: %v", err)
+		return nil, fmt.Errorf("failed bbolt.Open: %w", err)
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			db.Close()
+			_ = db.Close()
 			panic(r)
 		}
 		if err != nil {
-			db.Close()
+			_ = db.Close()
 		}
 	}()
 
-	// Detect a new DB by looking at the tables count.
-	newDB := len(db.Tables(false)) == 0
-	if newDB {
-		log.Debugf("Creating new pool DB version %d", currentVersion)
-		if err = setVersion(db); err != nil {
-			return nil, err
-		}
+	if err = initBoltBuckets(db); err != nil {
+		return nil, fmt.Errorf("failed initializing ticket pool DB buckets: %w", err)
 	}
 
-	// Check the DB version, 0 if not set.
 	ver, err := dbVersion(db)
 	if err != nil {
 		return nil, err
 	}
-	if ver > currentVersion {
-		return nil, fmt.Errorf("unsupported db version %d", ver)
-	}
-	if ver < currentVersion {
-		// Backup: close, copy, reopen
-		if err = db.Close(); err != nil {
-			return nil, err
-		}
-		// Split joined DB path because input args can be anything.
-		root, base := filepath.Split(badgerDbPath)
-		backupPath := filepath.Join(root, base+"-bak")
-		log.Infof("Backing up current database to %v before upgrading...", backupPath)
-		err = copyDir(badgerDbPath, backupPath)
-		if err != nil {
-			return nil, err
-		}
-		log.Infof("Backup created. Reopening original DB...")
-		db, err = badger.Open(opts)
-		if err != nil {
-			return nil, fmt.Errorf("failed badger.Open: %v", err)
-		}
-		// Assume ver hasn't changed.
-	}
-
-	// Attempt garbage collection of badger value log. If greater than
-	// rewriteThreshold of the space was discarded, rewrite the entire value
-	// log. However, there should be few discards as chain reorgs that cause
-	// data to be deleted are a small percentage of the ticket pool data.
-	rewriteThreshold := 0.5
-	err = db.RunValueLogGC(rewriteThreshold)
-	if err != nil {
-		if err != badger.ErrNoRewrite {
-			return nil, fmt.Errorf("failed badger.RunValueLogGC: %v", err)
-		}
-		log.Debugf("badger value log not rewritten (OK).")
+	if ver != currentVersion {
+		return nil, fmt.Errorf("unsupported ticket pool db version %d", ver)
 	}
 
 	// Load all diffs
-	log.Infof("Loading all ticket pool diffs from DB version %d...", ver)
-	poolDiffs, heights, err := LoadAllPoolDiffs(db, ver)
+	log.Infof("Loading all ticket pool diffs from bbolt DB version %d...", ver)
+	poolDiffs, _, err := LoadAllPoolDiffs(db)
 	if err != nil {
-		return nil, fmt.Errorf("failed LoadAllPoolDiffs: %v", err)
+		return nil, fmt.Errorf("failed LoadAllPoolDiffs: %w", err)
 	}
 	log.Infof("Successfully loaded %d ticket pool diffs", len(poolDiffs))
-
-	// Perform an upgrade by rewriting all the diffs.
-	if ver != currentVersion {
-		err = rewriteDB(db, poolDiffs, heights)
-		if err != nil {
-			return nil, fmt.Errorf("storeDiffs: %w", err)
-		}
-		log.Infof("Successfully rewrote DB at version %d", currentVersion)
-	}
 
 	// Construct TicketPool with loaded diffs and diff DB
 	return &TicketPool{
@@ -324,191 +166,120 @@ func NewTicketPool(dataDir, dbSubDir string) (tp *TicketPool, err error) {
 	}, nil
 }
 
-// LoadAllPoolDiffs loads all found ticket pool diffs from badger DB.
-func LoadAllPoolDiffs(db *badger.DB, ver uint32) ([]PoolDiff, []uint64, error) {
-	switch ver {
-	case 0:
-		return loadAllPoolDiffsV0(db)
-	case 1:
-		return loadAllPoolDiffsV1(db)
-	default:
-		return nil, nil, fmt.Errorf("unrecognized pool DB version %d", ver)
+// decodeDiff decodes and validates a binary-encoded PoolDiff value.
+func decodeDiff(height uint64, v []byte) (PoolDiff, error) {
+	hashReader := bytes.NewReader(v)
+
+	// The value is an 8-byte In count, the In hashes, an 8-byte Out count, and
+	// the Out hashes. Bound both counts by the value size before using them as
+	// an offset or an allocation size.
+	valLen := uint64(hashReader.Len())
+	if valLen < 16 || (valLen-16)%chainhash.HashSize != 0 {
+		return PoolDiff{}, fmt.Errorf("pool diff at height %d has invalid length %d", height, valLen)
 	}
+	numHashes := (valLen - 16) / chainhash.HashSize
+
+	var inLenBytes [8]byte
+	n, err := hashReader.Read(inLenBytes[:])
+	if err != nil {
+		return PoolDiff{}, fmt.Errorf("failed to read In length: %w", err)
+	}
+	if n != 8 {
+		return PoolDiff{}, fmt.Errorf("failed to read 8-bytes of In length, got %d", n)
+	}
+	inLen := binary.BigEndian.Uint64(inLenBytes[:])
+	if inLen > numHashes {
+		return PoolDiff{}, fmt.Errorf("pool diff at height %d has In length %d, but only %d hashes fit",
+			height, inLen, numHashes)
+	}
+
+	var outLenBytes [8]byte
+	n, err = hashReader.ReadAt(outLenBytes[:], 8+int64(inLen)*chainhash.HashSize)
+	if err != nil {
+		return PoolDiff{}, fmt.Errorf("failed to read Out length: %w", err)
+	}
+	if n != 8 {
+		return PoolDiff{}, fmt.Errorf("failed to read 8-bytes of Out length, got %d", n)
+	}
+	outLen := binary.BigEndian.Uint64(outLenBytes[:])
+	if outLen != numHashes-inLen {
+		return PoolDiff{}, fmt.Errorf("pool diff at height %d has Out length %d, expected %d",
+			height, outLen, numHashes-inLen)
+	}
+
+	poolDiff := PoolDiff{
+		In:  make([]chainhash.Hash, inLen),
+		Out: make([]chainhash.Hash, outLen),
+	}
+
+	for i := range poolDiff.In {
+		n, err = hashReader.Read(poolDiff.In[i][:])
+		if err != nil {
+			return PoolDiff{}, fmt.Errorf("failed to read In[%d] Hash: %w", i, err)
+		}
+		if n != chainhash.HashSize {
+			return PoolDiff{}, fmt.Errorf("failed to read %d bytes of In Hash, got %d", chainhash.HashSize, n)
+		}
+	}
+
+	if _, err = hashReader.Seek(8, io.SeekCurrent); err != nil { // skip over outLenBytes
+		return PoolDiff{}, err
+	}
+	for i := range poolDiff.Out {
+		n, err = hashReader.Read(poolDiff.Out[i][:])
+		if err != nil {
+			return PoolDiff{}, fmt.Errorf("failed to read Out[%d] Hash: %w", i, err)
+		}
+		if n != chainhash.HashSize {
+			return PoolDiff{}, fmt.Errorf("failed to read %d bytes of Out Hash, got %d", chainhash.HashSize, n)
+		}
+	}
+
+	if remaining := hashReader.Len(); remaining != 0 {
+		return PoolDiff{}, fmt.Errorf("not at the end of the value; %d left", remaining)
+	}
+	return poolDiff, nil
 }
 
-func loadAllPoolDiffsV0(db *badger.DB) ([]PoolDiff, []uint64, error) {
+// LoadAllPoolDiffs loads all ticket pool diffs from the bbolt DB in height
+// order.
+func LoadAllPoolDiffs(db *bolt.DB) ([]PoolDiff, []uint64, error) {
 	var poolDiffs []PoolDiff
 	var heights []uint64
-	err := db.View(func(txn *badger.Txn) error {
-		// Create the badger iterator
-		opts := badger.IteratorOptions{
-			PrefetchValues: true,
-			PrefetchSize:   1000,
-			Reverse:        false,
-			AllVersions:    false,
+	err := db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(diffsBucket)
+		if b == nil {
+			return errors.New("missing diffs bucket in ticket pool DB")
 		}
-		it := txn.NewIterator(opts)
-		defer it.Close()
+		if n := b.Stats().KeyN; n > 0 {
+			poolDiffs = make([]PoolDiff, 0, n)
+			heights = make([]uint64, 0, n)
+		}
 
-		var lastheight uint64
-		for it.Rewind(); it.Valid(); it.Next() {
-			item := it.Item()
-			height := binary.BigEndian.Uint64(item.Key())
+		c := b.Cursor()
+		var lastHeight uint64
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			if len(k) != 8 {
+				return fmt.Errorf("invalid pool diff key length %d", len(k))
+			}
+			height := binary.BigEndian.Uint64(k)
 
-			var poolDiff PoolDiff
-			errTx := item.Value(func(v []byte) error {
-				if err := gob.NewDecoder(bytes.NewReader(v)).Decode(&poolDiff); err != nil {
-					log.Errorf("failed to decode PoolDiff[%d]: %v", height, err)
-					return err
-				}
-				return nil
-			})
-			if errTx != nil {
-				return fmt.Errorf("key [%x / %d]. Error while fetching value [%v]",
-					item.Key(), height, errTx)
+			poolDiff, err := decodeDiff(height, v)
+			if err != nil {
+				return fmt.Errorf("key [%x / %d]. Error while fetching value [%w]",
+					k, height, err)
 			}
 
+			if lastHeight+1 != height {
+				return fmt.Errorf("non-contiguous pool diff height: %d after %d", height, lastHeight)
+			}
+			lastHeight = height
 			poolDiffs = append(poolDiffs, poolDiff)
-			if lastheight+1 != height {
-				panic(fmt.Sprintf("height: %d, lastheight: %d", height, lastheight))
-			}
-			lastheight = height
 			heights = append(heights, height)
 		}
-		// extra sanity check
-		poolDiffLen := uint64(len(poolDiffs))
-		if poolDiffLen > 0 {
-			if poolDiffLen != lastheight {
-				panic(fmt.Sprintf("last poolDiff Height (%d) != %d", lastheight, poolDiffLen))
-			}
+		if poolDiffLen := uint64(len(poolDiffs)); poolDiffLen > 0 && poolDiffLen != lastHeight {
+			return fmt.Errorf("last poolDiff Height (%d) != %d", lastHeight, poolDiffLen)
 		}
-
-		return nil
-	})
-	return poolDiffs, heights, err
-}
-
-func loadAllPoolDiffsV1(db *badger.DB) ([]PoolDiff, []uint64, error) {
-	var poolDiffs []PoolDiff
-	var heights []uint64
-	err := db.View(func(txn *badger.Txn) error {
-		// Create the badger iterator
-		opts := badger.IteratorOptions{
-			PrefetchValues: true,
-			PrefetchSize:   1000,
-			Reverse:        false,
-			AllVersions:    false,
-		}
-		it := txn.NewIterator(opts)
-		defer it.Close()
-
-		var lastheight uint64
-		for it.Rewind(); it.Valid(); it.Next() {
-			item := it.Item()
-			if item.UserMeta() == 1 {
-				continue
-			}
-			key := item.Key()
-			height := binary.BigEndian.Uint64(key)
-
-			var poolDiff PoolDiff
-			errTx := item.Value(func(v []byte) error {
-				hashReader := bytes.NewReader(v)
-
-				// The value is an 8-byte In count, the In hashes, an 8-byte Out
-				// count, and the Out hashes. Bound both counts by the value size
-				// before using them as an offset or an allocation size.
-				valLen := uint64(hashReader.Len())
-				if valLen < 16 || (valLen-16)%chainhash.HashSize != 0 {
-					return fmt.Errorf("pool diff at height %d has invalid length %d", height, valLen)
-				}
-				numHashes := (valLen - 16) / chainhash.HashSize
-
-				// Number of hashes in.
-				var inLenBytes [8]byte
-				n, err := hashReader.Read(inLenBytes[:])
-				if err != nil {
-					return fmt.Errorf("failed to read In length: %w", err)
-				}
-				if n != 8 {
-					return fmt.Errorf("failed to read 8-bytes of In length, got %d", n)
-				}
-				inLen := binary.BigEndian.Uint64(inLenBytes[:])
-				if inLen > numHashes {
-					return fmt.Errorf("pool diff at height %d has In length %d, but only %d hashes fit",
-						height, inLen, numHashes)
-				}
-
-				// Number of hashes out, skipping over the input hashes themselves.
-				var outLenBytes [8]byte
-				n, err = hashReader.ReadAt(outLenBytes[:], 8+int64(inLen)*chainhash.HashSize)
-				if err != nil {
-					return fmt.Errorf("failed to read Out length: %w", err)
-				}
-				if n != 8 {
-					return fmt.Errorf("failed to read 8-bytes of Out length, got %d", n)
-				}
-				outLen := binary.BigEndian.Uint64(outLenBytes[:])
-				if outLen != numHashes-inLen {
-					return fmt.Errorf("pool diff at height %d has Out length %d, expected %d",
-						height, outLen, numHashes-inLen)
-				}
-
-				poolDiff = PoolDiff{
-					In:  make([]chainhash.Hash, inLen),
-					Out: make([]chainhash.Hash, outLen),
-				}
-
-				for i := range poolDiff.In {
-					n, err = hashReader.Read(poolDiff.In[i][:])
-					if err != nil {
-						return fmt.Errorf("failed to read In[%d] Hash: %w", i, err)
-					}
-					if n != chainhash.HashSize {
-						return fmt.Errorf("failed to read %d bytes of In Hash, got %d", chainhash.HashSize, n)
-					}
-				}
-
-				_, err = hashReader.Seek(8, io.SeekCurrent) // skip over outLenBytes
-				if err != nil {
-					return err
-				}
-				for i := range poolDiff.Out {
-					n, err = hashReader.Read(poolDiff.Out[i][:])
-					if err != nil {
-						return fmt.Errorf("failed to read Out[%d] Hash: %w", i, err)
-					}
-					if n != chainhash.HashSize {
-						return fmt.Errorf("failed to read %d bytes of Out Hash, got %d", chainhash.HashSize, n)
-					}
-				}
-
-				remaining := hashReader.Len()
-				if remaining != 0 {
-					return fmt.Errorf("not at the end of the value; %d left", remaining)
-				}
-				return nil
-			})
-			if errTx != nil {
-				return fmt.Errorf("key [%x / %d]. Error while fetching value [%v]",
-					key, height, errTx)
-			}
-
-			poolDiffs = append(poolDiffs, poolDiff)
-			if lastheight+1 != height {
-				panic(fmt.Sprintf("height: %d, lastheight: %d", height, lastheight))
-			}
-			lastheight = height
-			heights = append(heights, height)
-		}
-		// extra sanity check
-		poolDiffLen := uint64(len(poolDiffs))
-		if poolDiffLen > 0 {
-			if poolDiffLen != lastheight {
-				panic(fmt.Sprintf("last poolDiff Height (%d) != %d", lastheight, poolDiffLen))
-			}
-		}
-
 		return nil
 	})
 	return poolDiffs, heights, err
@@ -516,6 +287,9 @@ func loadAllPoolDiffsV1(db *badger.DB) ([]PoolDiff, []uint64, error) {
 
 // Close closes the persistent diff DB.
 func (tp *TicketPool) Close() error {
+	if tp.diffDB == nil {
+		return nil
+	}
 	return tp.diffDB.Close()
 }
 
@@ -556,8 +330,12 @@ func (tp *TicketPool) trim() (int64, PoolDiff) {
 	undo := tp.diffs[len(tp.diffs)-1]
 	tp.diffs = tp.diffs[:len(tp.diffs)-1]
 	if tp.diffDB != nil {
-		if err := tp.diffDB.Update(func(txn *badger.Txn) error {
-			return txn.Delete(uint64Bytes(uint64(oldTip)))
+		if err := tp.diffDB.Update(func(tx *bolt.Tx) error {
+			b := tx.Bucket(diffsBucket)
+			if b == nil {
+				return errors.New("missing diffs bucket in ticket pool DB")
+			}
+			return b.Delete(uint64Bytes(uint64(oldTip)))
 		}); err != nil {
 			log.Errorf("failed to delete trimmed pool diff at height %d: %v", oldTip, err)
 		}
@@ -601,62 +379,18 @@ func encodeDiff(diff *PoolDiff) []byte {
 	return dataBuff.Bytes()
 }
 
-// storeDiffTx stores the input diff for the specified height in the on-disk DB.
-func storeDiffTx(txn *badger.Txn, diff *PoolDiff, height uint64) error {
-	heightBytes := uint64Bytes(height)
-	diffData := encodeDiff(diff)
-	return txn.Set(heightBytes, diffData)
-}
-
 // storeDiff stores the input diff for the specified height in the on-disk DB.
-func storeDiff(db *badger.DB, diff *PoolDiff, height uint64) error {
+func storeDiff(db *bolt.DB, diff *PoolDiff, height uint64) error {
 	heightBytes := uint64Bytes(height)
 	diffData := encodeDiff(diff)
-	return db.Update(func(txn *badger.Txn) error {
-		return txn.Set(heightBytes, diffData)
+	return db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(diffsBucket)
+		if b == nil {
+			return errors.New("missing diffs bucket in ticket pool DB")
+		}
+		b.FillPercent = 0.9
+		return b.Put(heightBytes, diffData)
 	})
-}
-
-// rewriteDB drops all entries, sets the current DB version, and stores the
-// input diffs for the specified heights in the on-disk DB.
-func rewriteDB(db *badger.DB, diffs []PoolDiff, heights []uint64) error {
-	err := db.DropAll()
-	if err != nil {
-		return err
-	}
-
-	txn := db.NewTransaction(true)
-
-	var verB [4]byte
-	binary.BigEndian.PutUint32(verB[:], currentVersion)
-	err = txn.SetEntry(badger.NewEntry(versionKey, verB[:]).WithMeta(1))
-	if err != nil {
-		txn.Discard()
-		return err
-	}
-
-	for i, h := range heights {
-		err := storeDiffTx(txn, &diffs[i], h)
-		// If this transaction got too big, commit and make a new one.
-		if errors.Is(err, badger.ErrTxnTooBig) {
-			if err = txn.Commit(); err != nil {
-				txn.Discard()
-				return err
-			}
-			log.Infof("Starting new transaction for pool diff %d", i)
-			txn = db.NewTransaction(true)
-			if err = storeDiffTx(txn, &diffs[i], h); err != nil {
-				txn.Discard()
-				return err
-			}
-		}
-		if err != nil {
-			txn.Discard()
-			return err
-		}
-	}
-
-	return txn.Commit()
 }
 
 func (tp *TicketPool) storeDiff(diff *PoolDiff, height int64) error {

@@ -3,3 +3,5 @@ ticket_pool.bdgr/
 test_ticket_pool.bdgr/
 test_ticket_pool.bdgr-bak/
 test_ticket_pool_v1.bdgr/
+*.bolt
+*.bolt.tmp

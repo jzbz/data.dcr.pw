@@ -540,7 +540,7 @@ the data. A hand-customized `/etc/caddy/Caddyfile` (e.g. the Cloudflare edits in
 ### Stake database desync
 
 dcrdata keeps a stake database alongside the PostgreSQL index — an ffldb stake
-node store (`stakenodes`) plus a badger ticket pool (`ticket_pool.bdgr`) — and
+node store (`stakenodes`) plus a bbolt ticket pool (`ticket_pool.bolt`) — and
 the sync loop can only connect the block exactly one above it. Two things can
 leave it further behind than that: an unclean stop (the stake node store's
 metadata is cached and flushed lazily, while PostgreSQL has already committed),
@@ -588,7 +588,7 @@ a million blocks. So the last resort is a **full resync**, both stores together:
 
 ```bash
 systemctl stop dcrdata
-rm -rf /opt/dcrdata/appdata/data/mainnet/stakenodes /opt/dcrdata/appdata/data/mainnet/ticket_pool.bdgr
+rm -rf /opt/dcrdata/appdata/data/mainnet/stakenodes /opt/dcrdata/appdata/data/mainnet/ticket_pool.bolt /opt/dcrdata/appdata/data/mainnet/ticket_pool.bdgr
 sudo -u dcrdata psql -d dcrdata -c 'DROP OWNED BY dcrdata;'
 systemctl start dcrdata
 ```

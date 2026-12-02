@@ -18,6 +18,7 @@ require (
 	github.com/decred/slog v1.2.0
 	github.com/dgraph-io/badger v1.6.2
 	github.com/lib/pq v1.12.3
+	go.etcd.io/bbolt v1.5.0
 	golang.org/x/net v0.63.0
 )
 

@@ -132,7 +132,12 @@ const (
 	dbType = "ffldb"
 	// DefaultStakeDbName is the default name of the stakedb database folder
 	DefaultStakeDbName = "stakenodes"
-	// DefaultTicketPoolDbFolder is the default name of the ticket pool database
+	// DefaultTicketPoolDbFile is the default filename of the bbolt ticket pool
+	// database.
+	DefaultTicketPoolDbFile = "ticket_pool.bolt"
+	// DefaultTicketPoolDbFolder is the legacy Badger ticket pool database
+	// folder name, retained for automatic one-time migration to
+	// DefaultTicketPoolDbFile.
 	DefaultTicketPoolDbFolder = "ticket_pool.bdgr"
 )
 
@@ -149,7 +154,7 @@ func LoadAndRecover(client NodeClient, params *chaincfg.Params,
 	log.Infof("Recovery: rewinding to %d", toHeight)
 
 	log.Infof("Loading ticket pool DB. This may take a minute...")
-	poolDB, err := NewTicketPool(dataDir, DefaultTicketPoolDbFolder)
+	poolDB, err := NewTicketPool(dataDir, DefaultTicketPoolDbFile)
 	if err != nil {
 		return nil, fmt.Errorf("unable to open ticket pool DB: %v", err)
 	}
@@ -265,7 +270,7 @@ func NewStakeDatabase(client NodeClient, params *chaincfg.Params,
 		return nil, height, fmt.Errorf("unable to create DB folder: %v", err)
 	}
 	log.Infof("Loading ticket pool DB. This may take a minute...")
-	poolDB, err := NewTicketPool(dataDir, DefaultTicketPoolDbFolder)
+	poolDB, err := NewTicketPool(dataDir, DefaultTicketPoolDbFile)
 	if err != nil {
 		return nil, height, fmt.Errorf("unable to open ticket pool DB: %v", err)
 	}
