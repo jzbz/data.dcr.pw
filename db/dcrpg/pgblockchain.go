@@ -4195,7 +4195,7 @@ txns:
 		}
 
 		// Update tickets table with spending info.
-		_, err = setSpendingForTickets(pgb.db, ticketDbIDs, spendingTxDbIDs,
+		err = setSpendingForTickets(pgb.db, ticketDbIDs, spendingTxDbIDs,
 			blockHeights, spendTypes, poolStatuses)
 		if err != nil {
 			log.Error("SetSpendingForTickets:", err)
@@ -4258,7 +4258,7 @@ txns:
 		}
 
 		// Update status of the unspent expired and missed tickets.
-		_, err = setPoolStatusForTickets(pgb.db,
+		err = setPoolStatusForTickets(pgb.db,
 			unspentEnMRowIDs, missStatuses)
 		if err != nil {
 			log.Errorf("SetPoolStatusForTicketsByHash: %v", err)

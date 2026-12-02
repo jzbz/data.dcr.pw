@@ -338,7 +338,9 @@ func TestAnonymitySetEmptyAndAheadNoUnderflow(t *testing.T) {
 		t.Fatalf("anonymitySet(empty) returned error: %v", err)
 	}
 	if rows != nil {
-		t.Fatalf("anonymitySet(empty) expected nil rows, got %v", rows)
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		t.Fatalf("anonymitySet(empty) expected nil rows, got %v (err=%v)", rows, rowsErr)
 	}
 	cancel()
 	if err := pgb.appendAnonymitySet(emptyCharts, nil); err != nil {
@@ -355,7 +357,9 @@ func TestAnonymitySetEmptyAndAheadNoUnderflow(t *testing.T) {
 		t.Fatalf("anonymitySet(ahead) returned error: %v", err)
 	}
 	if rows != nil {
-		t.Fatalf("anonymitySet(ahead) expected nil rows, got %v", rows)
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		t.Fatalf("anonymitySet(ahead) expected nil rows, got %v (err=%v)", rows, rowsErr)
 	}
 	cancel()
 	if err := pgb.appendAnonymitySet(aheadCharts, nil); err != nil {
@@ -371,7 +375,7 @@ func TestSetTicketsPreservesSQLErrorOnRollback(t *testing.T) {
 	})
 	defer dbPool.Close()
 
-	_, err := setPoolStatusForTickets(dbPool, []uint64{1}, []dbtypes.TicketPoolStatus{dbtypes.PoolStatusVoted})
+	err := setPoolStatusForTickets(dbPool, []uint64{1}, []dbtypes.TicketPoolStatus{dbtypes.PoolStatusVoted})
 	if err == nil {
 		t.Fatal("setPoolStatusForTickets swallowed SQL exec error after successful rollback")
 	}
@@ -386,7 +390,7 @@ func TestSetTicketsPreservesSQLErrorOnRollback(t *testing.T) {
 	})
 	defer dbSpend.Close()
 
-	_, err = setSpendingForTickets(dbSpend, []uint64{1}, []uint64{2}, []int64{10},
+	err = setSpendingForTickets(dbSpend, []uint64{1}, []uint64{2}, []int64{10},
 		[]dbtypes.TicketSpendType{dbtypes.TicketVoted}, []dbtypes.TicketPoolStatus{dbtypes.PoolStatusVoted})
 	if err == nil {
 		t.Fatal("setSpendingForTickets swallowed SQL exec error after successful rollback")

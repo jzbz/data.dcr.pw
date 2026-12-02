@@ -446,7 +446,8 @@ func (iapi *InsightApi) getAddressesTxnOutput(w http.ResponseWriter, r *http.Req
 		// Account for in-flight UTXOs before error checking.
 		newInflightUTXOs := int64(len(confirmedTxnOutputs))
 		totalInflight := atomic.AddInt64(&iapi.inflightUTXOs, newInflightUTXOs)
-		apiLog.Tracef("Adding %d inflight (confirmed) UTXOs to the total.", newInflightUTXOs)
+		apiLog.Tracef("Adding %d inflight (confirmed) UTXOs for a total of %d.",
+			newInflightUTXOs, totalInflight)
 		inflightUTXOs += newInflightUTXOs
 
 		if dbtypes.IsTimeoutErr(err) {
@@ -1355,7 +1356,7 @@ func (iapi *InsightApi) getAddressInfo(w http.ResponseWriter, r *http.Request) {
 				apiLog.Errorf("A transaction spending the outpoint of an unconfirmed transaction is unexpectedly confirmed.")
 				continue
 			}
-			if int(f.InputIndex) >= len(spendingTx.Tx.TxIn) {
+			if f.InputIndex < 0 || f.InputIndex >= len(spendingTx.Tx.TxIn) {
 				apiLog.Errorf("Input index %d out of range for %s.", f.InputIndex, f.TxSpending)
 				continue
 			}

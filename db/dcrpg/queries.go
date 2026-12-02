@@ -1226,13 +1226,13 @@ func retrieveTicketsGroupedByType(ctx context.Context, db *sql.DB) (*dbtypes.Poo
 
 // setPoolStatusForTickets sets the ticket pool status for the tickets specified
 // by db row ID.
-func setPoolStatusForTickets(db *sql.DB, ticketDbIDs []uint64, poolStatuses []dbtypes.TicketPoolStatus) (int64, error) {
+func setPoolStatusForTickets(db *sql.DB, ticketDbIDs []uint64, poolStatuses []dbtypes.TicketPoolStatus) error {
 	if len(ticketDbIDs) == 0 {
-		return 0, nil
+		return nil
 	}
 	dbtx, err := db.Begin()
 	if err != nil {
-		return 0, fmt.Errorf("unable to begin database transaction: %w", err)
+		return fmt.Errorf("unable to begin database transaction: %w", err)
 	}
 
 	var stmt *sql.Stmt
@@ -1240,31 +1240,28 @@ func setPoolStatusForTickets(db *sql.DB, ticketDbIDs []uint64, poolStatuses []db
 	if err != nil {
 		// Already up a creek. Just return error from Prepare.
 		_ = dbtx.Rollback()
-		return 0, fmt.Errorf("tickets SELECT prepare failed: %w", err)
+		return fmt.Errorf("tickets SELECT prepare failed: %w", err)
 	}
 
-	var totalTicketsUpdated int64
-	rowsAffected := make([]int64, len(ticketDbIDs))
 	for i, ticketDbID := range ticketDbIDs {
-		rowsAffected[i], err = sqlExecStmt(stmt, "failed to set ticket spending info: ",
+		rowsAffected, err := sqlExecStmt(stmt, "failed to set ticket spending info: ",
 			ticketDbID, poolStatuses[i])
 		if err != nil {
 			_ = stmt.Close()
 			if rbErr := dbtx.Rollback(); rbErr != nil {
 				log.Errorf("Rollback failed: %v", rbErr)
 			}
-			return 0, err
+			return err
 		}
-		totalTicketsUpdated += rowsAffected[i]
-		if rowsAffected[i] != 1 {
+		if rowsAffected != 1 {
 			log.Warnf("Updated pool status for %d tickets, expecting just 1 (%d, %v)!",
-				rowsAffected[i], ticketDbID, poolStatuses[i])
+				rowsAffected, ticketDbID, poolStatuses[i])
 		}
 	}
 
 	_ = stmt.Close()
 
-	return totalTicketsUpdated, dbtx.Commit()
+	return dbtx.Commit()
 }
 
 // SetPoolStatusForTicketsByHash sets the ticket pool status for the tickets
@@ -1319,10 +1316,10 @@ func SetPoolStatusForTicketsByHash(db *sql.DB, tickets []string,
 // the given tickets specified by their db row IDs.
 func setSpendingForTickets(db *sql.DB, ticketDbIDs, spendDbIDs []uint64,
 	blockHeights []int64, spendTypes []dbtypes.TicketSpendType,
-	poolStatuses []dbtypes.TicketPoolStatus) (int64, error) {
+	poolStatuses []dbtypes.TicketPoolStatus) error {
 	dbtx, err := db.Begin()
 	if err != nil {
-		return 0, fmt.Errorf("unable to begin database transaction: %w", err)
+		return fmt.Errorf("unable to begin database transaction: %w", err)
 	}
 
 	var stmt *sql.Stmt
@@ -1330,31 +1327,28 @@ func setSpendingForTickets(db *sql.DB, ticketDbIDs, spendDbIDs []uint64,
 	if err != nil {
 		// Already up a creek. Just return error from Prepare.
 		_ = dbtx.Rollback()
-		return 0, fmt.Errorf("tickets SELECT prepare failed: %w", err)
+		return fmt.Errorf("tickets SELECT prepare failed: %w", err)
 	}
 
-	var totalTicketsUpdated int64
-	rowsAffected := make([]int64, len(ticketDbIDs))
 	for i, ticketDbID := range ticketDbIDs {
-		rowsAffected[i], err = sqlExecStmt(stmt, "failed to set ticket spending info: ",
+		rowsAffected, err := sqlExecStmt(stmt, "failed to set ticket spending info: ",
 			ticketDbID, blockHeights[i], spendDbIDs[i], spendTypes[i], poolStatuses[i])
 		if err != nil {
 			_ = stmt.Close()
 			if rbErr := dbtx.Rollback(); rbErr != nil {
 				log.Errorf("Rollback failed: %v", rbErr)
 			}
-			return 0, err
+			return err
 		}
-		totalTicketsUpdated += rowsAffected[i]
-		if rowsAffected[i] != 1 {
+		if rowsAffected != 1 {
 			log.Warnf("Updated spending info for %d tickets, expecting just 1!",
-				rowsAffected[i])
+				rowsAffected)
 		}
 	}
 
 	_ = stmt.Close()
 
-	return totalTicketsUpdated, dbtx.Commit()
+	return dbtx.Commit()
 }
 
 // --- addresses table ---
