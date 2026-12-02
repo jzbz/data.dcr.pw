@@ -39,7 +39,7 @@ for MODPATH in $MODPATHS; do
     module=$(dirname "${MODPATH}")
     pushd "$module" > /dev/null
     echo "Linting: $MODPATH"
-    golangci-lint run
+    golangci-lint run -c "$ROOT/.golangci.yml"
     if [[ "$GV" =~ ^1.27 ]]; then
 		MOD_STATUS=$(git status --porcelain go.mod go.sum)
 		go mod tidy
