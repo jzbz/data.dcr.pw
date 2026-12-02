@@ -212,7 +212,7 @@ As soon as you push, your changes will be ready for review. There is typically n
 
 ## Go Development Tips
 
-Use code linters. `golangci-lint` (via `./lint.sh`) is suggested to run the whole lot.
+Use code linters. `golangci-lint` (via `make lint`) is suggested to run the whole lot.
 
 Always `go fmt` your code before committing.
 

@@ -65,7 +65,6 @@ This is a multi-module Go repository. The web explorer executable lives in
 │   ├── cache             In-memory address and chart caching layer used by dcrpg.
 │   ├── dbtypes           Shared database model types.
 │   └── dcrpg             MODULE providing the PostgreSQL storage backend (and chkdcrpg).
-├── dev                   Developer helper scripts (simnet harness, build helpers).
 ├── docs                  Additional documentation (Docker, Insight API, contributing).
 ├── exchanges             MODULE for public exchange rate collection.
 │   ├── rateserver        MODULE for the standalone gRPC exchange rate server.
@@ -85,10 +84,8 @@ This is a multi-module Go repository. The web explorer executable lives in
 ├── stakedb               Live ticket pool tracker (ffldb stake nodes + bbolt pool diffs).
 ├── testutil
 │   ├── apiload           MODULE for HTTP API load testing.
-│   ├── apiperf           API performance helpers.
 │   ├── dbconfig          Test database configuration helpers.
 │   └── dbload            MODULE for PostgreSQL test fixture loading.
-├── trylock               Non-blocking lock helpers.
 ├── txhelpers             Block, transaction, script, and voting helper functions.
 ├── DEPLOY.md             Production VPS deployment guide.
 ├── deploy.sh             Automated VPS provisioning and upgrade script.
@@ -216,10 +213,9 @@ Automatic migrations run on startup when needed:
 ## Web Server & Reverse Proxy
 
 By default, `dcrdata` listens on `http://127.0.0.1:7777/`. In production, place
-a TLS-terminating reverse proxy in front of it:
-
-- **Caddy** (recommended; automatic HTTPS) — see [DEPLOY.md](DEPLOY.md#8-reverse-proxy--automatic-https-with-caddy).
-- **Nginx** — see [cmd/dcrdata/sample-nginx.conf](cmd/dcrdata/sample-nginx.conf).
+a TLS-terminating reverse proxy such as Caddy (automatic HTTPS — see
+[DEPLOY.md](DEPLOY.md#8-reverse-proxy--automatic-https-with-caddy)) in front of
+it.
 
 When running behind a reverse proxy, set `userealip=true`, `trustproxy=true`,
 and `allowedhost=<your-domain>` in `dcrdata.conf`, and have the proxy strip
