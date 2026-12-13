@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod assets;
+pub mod compat;
 pub mod pages;
 pub mod ratelimit;
 pub mod state;
@@ -67,6 +68,40 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
             "/api/v1/tools/verify-message",
             post(api::api_tool_verify_message),
         )
+        // Go decred/dcrdata compatibility API (/api/*)
+        .route("/api/block/best/height", get(compat::dcrdata_best_height))
+        .route("/api/block/best/hash", get(compat::dcrdata_best_hash))
+        .route(
+            "/api/block/hash/{blockhash}/header",
+            get(compat::dcrdata_block_header_by_hash),
+        )
+        .route(
+            "/api/block/hash/{blockhash}/verbose",
+            get(compat::dcrdata_block_verbose_by_hash),
+        )
+        .route(
+            "/api/block/hash/{blockhash}/tx",
+            get(compat::dcrdata_block_tx_by_hash),
+        )
+        .route("/api/block/{idx}/header", get(compat::dcrdata_block_header))
+        .route(
+            "/api/block/{idx}/verbose",
+            get(compat::dcrdata_block_verbose),
+        )
+        .route("/api/block/{idx}/tx", get(compat::dcrdata_block_tx))
+        .route("/api/tx/{txid}", get(compat::dcrdata_tx))
+        // BitPay Insight compatibility API (/insight/api/*)
+        .route(
+            "/insight/api/addr/{address}/{command}",
+            get(compat::insight_addr_command),
+        )
+        .route("/insight/api/tx/{txid}", get(compat::insight_tx))
+        .route("/insight/api/rawtx/{txid}", get(compat::insight_rawtx))
+        .route("/insight/api/tx/send", post(compat::insight_tx_send))
+        .route(
+            "/insight/api/utils/estimatefee",
+            get(compat::insight_estimate_fee),
+        )
         // Live WebSocket feed
         .route("/ws", get(api::ws_handler))
         .layer(Extension(ws_limiter))
@@ -76,6 +111,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
             limiter,
             ratelimit::rate_limit_middleware,
         ))
+        .layer(middleware::from_fn(compat::api_cors_middleware))
         .layer(CompressionLayer::new())
         .layer(SetResponseHeaderLayer::overriding(
             header::CONTENT_SECURITY_POLICY,
@@ -1170,5 +1206,550 @@ mod tests {
             "map_nodes.html emitted unencoded IPv6 brackets in href"
         );
         assert!(html.contains(r#"href="/map/node/%5B2606%3A4700%3A%3A1%5D%3A9108""#));
+    }
+
+    #[tokio::test]
+    async fn dcrdata_and_insight_compat_endpoints_cors_and_disapproval() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let genesis = &DcrNetwork::Mainnet.params().genesis_block;
+
+        let hash20 = [0x55; 20];
+        let alice =
+            new_address_pub_key_hash_ecdsa_secp256k1_v0(&hash20, DcrNetwork::Mainnet.params())
+                .unwrap()
+                .encode();
+        let mut p2pkh = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+        p2pkh.extend_from_slice(&hash20);
+        p2pkh.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+
+        let cb1 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![1, 2, 3, 4],
+            }],
+            tx_out: vec![TxOut {
+                value: 3_000_000_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let spend1 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1.tx_hash(),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 2_999_990_000,
+                    version: 0,
+                    pk_script: p2pkh.clone(),
+                },
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef],
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let blk1 = MsgBlock {
+            header: BlockHeader {
+                version: 1,
+                prev_block: genesis.block_hash(),
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits: 0x0001,
+                final_state: [0xaa; 6],
+                voters: 5,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 40_960,
+                bits: 0x1d00_ffff,
+                sbits: 200_000_000,
+                height: 1,
+                size: 0,
+                timestamp: genesis.header.timestamp + 300,
+                nonce: 1,
+                extra_data: [0; 32],
+                stake_version: 0,
+            },
+            transactions: vec![cb1.clone(), spend1.clone()],
+            stransactions: Vec::new(),
+        };
+        let blk2_approve = MsgBlock {
+            header: BlockHeader {
+                version: 1,
+                prev_block: blk1.block_hash(),
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits: 0x0001,
+                final_state: [0xbb; 6],
+                voters: 5,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 40_960,
+                bits: 0x1d00_ffff,
+                sbits: 200_000_000,
+                height: 2,
+                size: 0,
+                timestamp: genesis.header.timestamp + 600,
+                nonce: 2,
+                extra_data: [0; 32],
+                stake_version: 0,
+            },
+            transactions: Vec::new(),
+            stransactions: Vec::new(),
+        };
+        store
+            .connect_blocks_batch(&[(0, genesis), (1, &blk1), (2, &blk2_approve)])
+            .unwrap();
+
+        let app = build_router(test_state(
+            Arc::clone(&store),
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+        ));
+
+        // 1. CORS OPTIONS preflight on /insight/api/tx/send
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/insight/api/tx/send")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        // 2. Native Go dcrdata /api/block/best/height & /hash
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/block/best/height")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        let height_txt = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(height_txt, "2");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/block/best/hash")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let hash_txt = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(hash_txt, blk2_approve.block_hash().to_string());
+
+        // 3. /api/block/{idx}/header, /api/block/hash/{hash}/verbose, /api/block/hash/{hash}/tx
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/block/2/header")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let hdr: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hdr["votebits"].as_u64(), Some(1));
+        assert_eq!(
+            hdr["previousblockhash"].as_str(),
+            Some(blk1.block_hash().to_string().as_str())
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/block/hash/{}/verbose", blk1.block_hash()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let verbose: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            verbose["nextblockhash"].as_str(),
+            Some(blk2_approve.block_hash().to_string().as_str())
+        );
+        assert_eq!(verbose["tx"].as_array().map(Vec::len), Some(2));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/block/hash/{}/tx", blk1.block_hash()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let btx: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(btx["tx"].as_array().map(Vec::len), Some(2));
+        assert_eq!(btx["stx"].as_array().map(Vec::len), Some(0));
+
+        // 4. Native /api/tx/{txid} includes output script version and OP_RETURN asm
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tx/{}", spend1.tx_hash()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let tx_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tx_json["confirmations"].as_i64(), Some(2));
+        assert_eq!(tx_json["tree"].as_i64(), Some(0));
+        assert_eq!(tx_json["vout"][0]["version"].as_u64(), Some(0));
+        assert_eq!(tx_json["vout"][1]["version"].as_u64(), Some(0));
+        assert_eq!(
+            tx_json["vout"][1]["scriptPubKey"]["type"].as_str(),
+            Some("nulldata")
+        );
+        assert_eq!(
+            tx_json["vout"][1]["scriptPubKey"]["asm"].as_str(),
+            Some("OP_RETURN deadbeef")
+        );
+
+        // 5. Insight /insight/api/addr/{address}/{balance,utxo}, /tx, /rawtx, /estimatefee, /tx/send
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/insight/api/addr/{alice}/balance"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bal: u64 = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bal, 2_999_990_000);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/insight/api/addr/{alice}/utxo"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let utxos: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(utxos.as_array().map(Vec::len), Some(1));
+        assert_eq!(utxos[0]["satoshis"].as_u64(), Some(2_999_990_000));
+        assert_eq!(utxos[0]["atoms"].as_u64(), Some(2_999_990_000));
+        assert_eq!(utxos[0]["confirmations"].as_i64(), Some(2));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/insight/api/tx/{}", cb1.tx_hash()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cb_insight: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cb_insight["vout"][0]["spentTxId"].as_str(),
+            Some(spend1.tx_hash().to_string().as_str())
+        );
+        assert_eq!(cb_insight["vout"][0]["spentIndex"].as_u64(), Some(0));
+        assert_eq!(cb_insight["vout"][0]["spentHeight"].as_i64(), Some(1));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/insight/api/tx/{}", spend1.tx_hash()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let spend_insight: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(spend_insight["vout"][0]["spentTxId"].is_null());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/insight/api/rawtx/{}", spend1.tx_hash()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rawtx_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            rawtx_json["rawtx"].as_str(),
+            Some(hex::encode(spend1.serialize()).as_str())
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/insight/api/utils/estimatefee?nbBlocks=6")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let fee_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fee_json["6"].as_f64(), Some(0.0001));
+
+        // Broadcast via POST /insight/api/tx/send (JSON & form-encoded)
+        let relay_hex = hex::encode(spend1.serialize());
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/insight/api/tx/send")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"rawtx":"{relay_hex}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sent_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sent_json["txid"].as_str(),
+            Some(spend1.tx_hash().to_string().as_str())
+        );
+
+        // 6. Stakeholder regular-tree disapproval (vote_bits = 0x0000 at child block)
+        let dir2 = tempdir().unwrap();
+        let store2 = Arc::new(
+            ChainStore::open(dir2.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap(),
+        );
+        let blk2_disapprove = MsgBlock {
+            header: BlockHeader {
+                vote_bits: 0x0000,
+                nonce: 3,
+                ..blk2_approve.header
+            },
+            transactions: Vec::new(),
+            stransactions: Vec::new(),
+        };
+        store2
+            .connect_blocks_batch(&[(0, genesis), (1, &blk1), (2, &blk2_disapprove)])
+            .unwrap();
+        let app2 = build_router(test_state(
+            store2,
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+        ));
+
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/block/hash/{}/verbose", blk2_disapprove.block_hash()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let dis_verbose: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dis_verbose["votebits"].as_u64(), Some(0));
+
+        // Disapproved regular tx (not in mempool) reports confirmations = -1, not 0 or >= 1.
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tx/{}", spend1.tx_hash()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let dis_tx: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dis_tx["confirmations"].as_i64(), Some(-1));
+
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/insight/api/addr/{alice}/utxo"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let dis_utxos: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dis_utxos.as_array().map(Vec::len), Some(0));
+
+        let resp = app2
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/insight/api/addr/{alice}/balance"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let dis_bal: u64 = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dis_bal, 0);
     }
 }

@@ -65,7 +65,18 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
             { "method": "POST", "path": "/api/v1/tools/broadcast",      "description": "Validate and relay a signed raw Decred transaction over P2P" },
             { "method": "POST", "path": "/api/v1/tools/verify-message", "description": "Verify a signed Decred message" },
             { "method": "GET",  "path": "/ws",                          "description": "WebSocket live event stream" },
-            { "method": "GET",  "path": "/download/address/{addr}.csv", "description": "Address transaction history CSV export" }
+            { "method": "GET",  "path": "/download/address/{addr}.csv", "description": "Address transaction history CSV export" },
+            { "method": "GET",  "path": "/api/block/best/height",       "description": "Go dcrdata compat: best indexed block height (text/plain)" },
+            { "method": "GET",  "path": "/api/block/best/hash",         "description": "Go dcrdata compat: best indexed block hash (text/plain)" },
+            { "method": "GET",  "path": "/api/block/{idx}/header",      "description": "Go dcrdata compat: verbose block header JSON" },
+            { "method": "GET",  "path": "/api/block/hash/{hash}/verbose", "description": "Go dcrdata compat: verbose block JSON with tx/stx lists" },
+            { "method": "GET",  "path": "/api/block/hash/{hash}/tx",    "description": "Go dcrdata compat: block regular and stake txids" },
+            { "method": "GET",  "path": "/api/tx/{txid}",               "description": "Go dcrdata compat: decoded transaction JSON with output script versions" },
+            { "method": "GET",  "path": "/insight/api/addr/{addr}/{command}", "description": "Insight compat: address utxo, balance, totalReceived, totalSent, unconfirmedBalance" },
+            { "method": "GET",  "path": "/insight/api/tx/{txid}",       "description": "Insight compat: transaction JSON with spentTxId/spentIndex/spentHeight" },
+            { "method": "GET",  "path": "/insight/api/rawtx/{txid}",    "description": "Insight compat: raw full-serialized hex transaction" },
+            { "method": "POST", "path": "/insight/api/tx/send",         "description": "Insight compat: validate and relay a signed raw transaction" },
+            { "method": "GET",  "path": "/insight/api/utils/estimatefee", "description": "Insight compat: relay fee rate estimate (DCR/kB)" }
         ]
     }))
     .into_response()
