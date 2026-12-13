@@ -17,6 +17,7 @@ use crate::checkpoints::{
     add_u256_be, block_work_from_bits, highest_checkpoint_at_or_below, verify_checkpoint,
 };
 use crate::error::{Result, SyncError};
+use crate::peer_pool::is_routable_clearnet;
 use crate::wire_io::{PeerConnection, net_addr_to_socket};
 
 /// Maximum number of clearnet peers harvested into [`HeaderSyncReport::discovered_peers`].
@@ -173,7 +174,9 @@ pub async fn sync_headers_from_peer(
                                 if report.discovered_peers.len() >= MAX_DISCOVERED_PEERS {
                                     break;
                                 }
-                                if let Some(sock) = net_addr_to_socket(&a) {
+                                if let Some(sock) = net_addr_to_socket(&a)
+                                    && is_routable_clearnet(sock.ip())
+                                {
                                     report.discovered_peers.push(sock);
                                 }
                             }
@@ -194,14 +197,14 @@ pub async fn sync_headers_from_peer(
                                             a.encoded_addr[2],
                                             a.encoded_addr[3],
                                         );
-                                        (!ip.is_unspecified())
+                                        is_routable_clearnet(IpAddr::V4(ip))
                                             .then_some(SocketAddr::new(IpAddr::V4(ip), a.port))
                                     }
                                     NetAddressType::IPV6 if a.encoded_addr.len() == 16 => {
                                         let mut octets = [0u8; 16];
                                         octets.copy_from_slice(&a.encoded_addr);
                                         let ip = Ipv6Addr::from(octets);
-                                        (!ip.is_unspecified())
+                                        is_routable_clearnet(IpAddr::V6(ip))
                                             .then_some(SocketAddr::new(IpAddr::V6(ip), a.port))
                                     }
                                     _ => None,

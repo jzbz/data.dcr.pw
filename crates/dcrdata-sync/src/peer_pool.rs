@@ -95,27 +95,49 @@ fn split_host_port(s: &str) -> Option<(&str, &str)> {
     Some((host, port))
 }
 
-fn is_routable_clearnet(ip: IpAddr) -> bool {
+/// Returns `true` if `ip` is globally routable on the public clearnet Internet (rejecting
+/// loopback, RFC1918 private ranges, link-local, CGNAT, documentation, benchmarking, ULA,
+/// multicast, and reserved addresses).
+pub fn is_routable_clearnet(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            !v4.is_private()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_broadcast()
-                && !v4.is_documentation()
-                && !v4.is_unspecified()
-                && !v4.is_multicast()
-                && !(v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+            let o = v4.octets();
+            if v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+            {
+                return false;
+            }
+            if o[0] == 0 || o[0] >= 240 {
+                return false;
+            }
+            if o[0] == 100 && (o[1] & 0xc0) == 64 {
+                return false;
+            }
+            if (o[0] == 192 && o[1] == 0 && o[2] == 0) || (o[0] == 198 && (o[1] & 0xfe) == 18) {
+                return false;
+            }
+            true
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_routable_clearnet(IpAddr::V4(v4));
             }
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && (v6.segments()[0] & 0xfe00) != 0xfc00
-                && (v6.segments()[0] & 0xffc0) != 0xfe80
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let seg = v6.segments();
+            if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 {
+                return false;
+            }
+            if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+                return false;
+            }
+            true
         }
     }
 }
@@ -215,7 +237,8 @@ pub async fn discover_candidates(
             match tokio::time::timeout(Duration::from_secs(4), lookup_host(&target)).await {
                 Ok(Ok(addrs)) => {
                     for addr in addrs {
-                        if seen.insert(addr) {
+                        if addr.port() != 0 && is_routable_clearnet(addr.ip()) && seen.insert(addr)
+                        {
                             out.push(addr);
                             if out.len() >= limit {
                                 break;

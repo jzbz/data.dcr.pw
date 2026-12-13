@@ -37,7 +37,7 @@ pub use live::{LiveEvent, LivePeerPoolConfig, TxBroadcaster, run_live_peer, run_
 pub use mempool::{Mempool, MempoolEntry, MempoolSnapshot, MempoolSummary};
 pub use peer_pool::{
     ConnectedPeerInfo, connect_best_full_node, connect_peer, discover_candidates,
-    parse_seeder_response, query_https_seeders, sync_peer_config,
+    is_routable_clearnet, parse_seeder_response, query_https_seeders, sync_peer_config,
 };
 pub use wire_io::{
     AsyncStream, BoxedStream, PeerConfig, PeerConnection, net_addr_to_socket, socket_to_net_addr,
@@ -535,6 +535,186 @@ mod tests {
         assert!(
             !mempool.contains(&extra_txid),
             "confirmed tx must be evicted from mempool"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_headers_filters_non_routable_addr_and_addrv2_gossip() {
+        use std::net::Ipv6Addr;
+
+        use dcroxide_wire::{MsgAddr, MsgAddrV2, NetAddressType, NetAddressV2};
+
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let net = network.currency_net();
+        let store = ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap();
+
+        // 1. Protocol v11 peer sending legacy `MsgAddr`.
+        let listener_v11 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr_v11 = listener_v11.local_addr().unwrap();
+        tokio::spawn(async move {
+            let pver = 11u32;
+            let Ok((mut sock, _)) = listener_v11.accept().await else {
+                return;
+            };
+            let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            let reply_ver = Message::Version(MsgVersion {
+                protocol_version: pver as i32,
+                services: ServiceFlag::NODE_NETWORK,
+                timestamp: v.timestamp,
+                addr_you: NetAddress::default(),
+                addr_me: NetAddress::default(),
+                nonce: v.nonce.wrapping_add(1),
+                user_agent: "/mock-dcrd:1.8.0/".into(),
+                last_block: 0,
+                disable_relay_tx: false,
+            });
+            let _ = sock
+                .write_all(&write_message(&reply_ver, pver, net).unwrap())
+                .await;
+            let _ = sock
+                .write_all(&write_message(&Message::VerAck, pver, net).unwrap())
+                .await;
+            while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                if matches!(msg, Message::GetHeaders(_)) {
+                    let legacy_addrs = [
+                        "127.0.0.1:9108",
+                        "10.0.0.5:9108",
+                        "192.0.0.1:9108",
+                        "198.18.0.1:9108",
+                        "240.0.0.1:9108",
+                        "95.179.153.189:9108",
+                    ]
+                    .into_iter()
+                    .map(|s| crate::socket_to_net_addr(s.parse().unwrap()))
+                    .collect();
+                    let _ = sock
+                        .write_all(
+                            &write_message(
+                                &Message::Addr(MsgAddr {
+                                    addr_list: legacy_addrs,
+                                }),
+                                pver,
+                                net,
+                            )
+                            .unwrap(),
+                        )
+                        .await;
+                    let _ = sock
+                        .write_all(
+                            &write_message(
+                                &Message::Headers(MsgHeaders {
+                                    headers: Vec::new(),
+                                }),
+                                pver,
+                                net,
+                            )
+                            .unwrap(),
+                        )
+                        .await;
+                    break;
+                }
+            }
+        });
+
+        // 2. Protocol v12 peer sending `MsgAddrV2`.
+        let listener_v12 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr_v12 = listener_v12.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener_v12.accept().await else {
+                return;
+            };
+            let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            let reply_ver = Message::Version(MsgVersion {
+                protocol_version: PROTOCOL_VERSION as i32,
+                services: ServiceFlag::NODE_NETWORK,
+                timestamp: v.timestamp,
+                addr_you: NetAddress::default(),
+                addr_me: NetAddress::default(),
+                nonce: v.nonce.wrapping_add(1),
+                user_agent: "/mock-dcrd:2.0.0/".into(),
+                last_block: 0,
+                disable_relay_tx: false,
+            });
+            write_wire_msg(&mut sock, &reply_ver, net).await;
+            write_wire_msg(&mut sock, &Message::VerAck, net).await;
+
+            while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                if matches!(msg, Message::GetHeaders(_)) {
+                    let v2_addrs = [
+                        "::1",
+                        "fe80::1",
+                        "fc00::1",
+                        "2001:db8::1",
+                        "2606:4700:4700::1111",
+                    ]
+                    .into_iter()
+                    .map(|s| {
+                        let v6: Ipv6Addr = s.parse().unwrap();
+                        NetAddressV2 {
+                            timestamp: 1_700_000_000,
+                            services: ServiceFlag::NODE_NETWORK,
+                            addr_type: NetAddressType::IPV6,
+                            encoded_addr: v6.octets().to_vec(),
+                            port: 9108,
+                        }
+                    })
+                    .collect();
+                    write_wire_msg(
+                        &mut sock,
+                        &Message::AddrV2(MsgAddrV2 {
+                            addr_list: v2_addrs,
+                        }),
+                        net,
+                    )
+                    .await;
+                    write_wire_msg(
+                        &mut sock,
+                        &Message::Headers(MsgHeaders {
+                            headers: Vec::new(),
+                        }),
+                        net,
+                    )
+                    .await;
+                    break;
+                }
+            }
+        });
+
+        let (_stop_tx, stop_rx) = watch::channel(false);
+
+        let (mut peer11, _) =
+            crate::connect_peer(peer_addr_v11, network, 0, Duration::from_secs(3))
+                .await
+                .unwrap();
+        let report11 = crate::sync_headers_from_peer(&store, &mut peer11, None, &stop_rx)
+            .await
+            .unwrap();
+        assert_eq!(
+            report11.discovered_peers,
+            vec!["95.179.153.189:9108".parse::<SocketAddr>().unwrap()]
+        );
+
+        let (mut peer12, _) =
+            crate::connect_peer(peer_addr_v12, network, 0, Duration::from_secs(3))
+                .await
+                .unwrap();
+        let report12 = crate::sync_headers_from_peer(&store, &mut peer12, None, &stop_rx)
+            .await
+            .unwrap();
+        assert_eq!(
+            report12.discovered_peers,
+            vec!["[2606:4700:4700::1111]:9108".parse::<SocketAddr>().unwrap()]
+        );
+
+        let seeder_body = br#"{"host":"198.18.0.1:9108","services":1}{"host":"[2001:db8::1]:9108","services":1}{"host":"95.179.153.189:9108","services":1}"#;
+        assert_eq!(
+            crate::parse_seeder_response(seeder_body),
+            vec!["95.179.153.189:9108".parse::<SocketAddr>().unwrap()]
         );
     }
 }
