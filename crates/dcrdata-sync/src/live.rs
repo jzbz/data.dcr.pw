@@ -96,13 +96,16 @@ impl TxBroadcaster {
             .and_then(|g| g.txs.get(txid).cloned())
     }
 
-    /// Removes a queued broadcast transaction (for example after a peer `reject`).
-    pub fn remove(&self, txid: &Hash) {
+    /// Removes a queued broadcast transaction (for example after a peer `reject`), returning
+    /// `true` if `txid` was queued in this broadcaster.
+    pub fn remove(&self, txid: &Hash) -> bool {
         if let Ok(mut guard) = self.pending.write()
             && guard.txs.remove(txid).is_some()
         {
             guard.order.retain(|h| h != txid);
+            return true;
         }
+        false
     }
 
     /// Subscribes a live peer task to broadcast announcements.
@@ -304,16 +307,7 @@ fn record_mempool_tx(
     tx: MsgTx,
 ) {
     if let Some(entry) = mempool.insert(tx, store) {
-        let summary = MempoolSummary {
-            txid: entry.txid.to_string(),
-            tx_kind: entry.tx_kind.api_name(),
-            tx_kind_label: entry.tx_kind.label(),
-            size: entry.size,
-            total_out_atoms: entry.total_out_atoms,
-            fee_atoms: entry.fee_atoms,
-            first_seen: entry.first_seen,
-        };
-        let _ = events_tx.send(LiveEvent::MempoolTx(summary));
+        let _ = events_tx.send(LiveEvent::MempoolTx(entry.summary()));
     }
 }
 
@@ -537,12 +531,16 @@ async fn run_live_peer_worker(
                                     }
                                 }
                                 Message::Reject(r) => {
+                                    const REJECT_DUPLICATE: u8 = 0x12;
                                     warn!(
-                                        "live peer {addr} sent reject for {} ({:?}): {}",
+                                        "live peer {addr} sent reject for {} (0x{:02x}): {}",
                                         r.cmd, r.code, r.reason
                                     );
-                                    if r.cmd.eq_ignore_ascii_case("tx") && r.hash != Hash::ZERO {
-                                        broadcaster.remove(&r.hash);
+                                    if r.cmd.eq_ignore_ascii_case("tx")
+                                        && r.hash != Hash::ZERO
+                                        && r.code != REJECT_DUPLICATE
+                                        && broadcaster.remove(&r.hash)
+                                    {
                                         mempool.evict_confirmed(&[r.hash]);
                                     }
                                 }

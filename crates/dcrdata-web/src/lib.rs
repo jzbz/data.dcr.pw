@@ -749,12 +749,109 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_endpoint_rejects_insane_and_coinbase_transactions() {
+        use dcroxide_dcrec::secp256k1::PrivateKey;
+        use dcroxide_txscript::SIG_HASH_ALL;
+        use dcroxide_txscript::sign::{SignatureType, signature_script};
+
         let dir = tempdir().unwrap();
         let store =
             Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let genesis = &DcrNetwork::Mainnet.params().genesis_block;
+
+        let priv_bytes = [0x42u8; 32];
+        let pub_compressed = PrivateKey::from_bytes(&priv_bytes)
+            .unwrap()
+            .public_key()
+            .serialize_compressed();
+        let hash20 = hash160(&pub_compressed);
+        let mut p2pkh = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+        p2pkh.extend_from_slice(&hash20);
+        p2pkh.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+
+        let cb1 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![1, 2, 3, 4],
+            }],
+            tx_out: vec![TxOut {
+                value: 3_000_000_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let fund_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1.tx_hash(),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 200_000_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let blk1 = MsgBlock {
+            header: BlockHeader {
+                version: 1,
+                prev_block: genesis.block_hash(),
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits: 0x0001,
+                final_state: [0xaa; 6],
+                voters: 5,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 40_960,
+                bits: 0x1d00_ffff,
+                sbits: 200_000_000,
+                height: 1,
+                size: 0,
+                timestamp: genesis.header.timestamp + 300,
+                nonce: 1,
+                extra_data: [0; 32],
+                stake_version: 0,
+            },
+            transactions: vec![cb1.clone(), fund_tx.clone()],
+            stransactions: Vec::new(),
+        };
+        store
+            .connect_blocks_batch(&[(0, genesis), (1, &blk1)])
+            .unwrap();
+
         let state = test_state(store, DcrNetwork::Mainnet, NetworkSnapshot::default());
         let broadcaster = Arc::clone(&state.broadcaster);
-        let app = build_router(state);
+        let mempool = Arc::clone(&state.mempool);
+        let app = build_router_with_config(
+            state,
+            RateLimitConfig {
+                broadcast_burst: 10.0,
+                ..RateLimitConfig::default()
+            },
+        );
 
         let post_tx = |tx: &MsgTx| {
             let app = app.clone();
@@ -832,8 +929,8 @@ mod tests {
             "coinbase tx must not be broadcast"
         );
 
-        // 3. Valid standalone regular transaction succeeds with 200 OK.
-        let valid_tx = MsgTx {
+        // 3. Missing UTXO must be rejected with 400 Bad Request.
+        let missing_utxo_tx = MsgTx {
             ser_type: TxSerializeType::Full,
             version: 1,
             tx_in: vec![TxIn {
@@ -851,14 +948,65 @@ mod tests {
             tx_out: vec![TxOut {
                 value: 99_990_000,
                 version: 0,
-                pk_script: vec![0x51],
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let resp = post_tx(&missing_utxo_tx).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(broadcaster.get_queued(&missing_utxo_tx.tx_hash()).is_none());
+
+        // 4. Prefix-pinning attack (real unspent UTXO, dummy signature_script) must be rejected with 400.
+        let mut valid_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: fund_tx.tx_hash(),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 200_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 199_990_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
             }],
             lock_time: 0,
             expiry: 0,
         };
         let resp = post_tx(&valid_tx).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "bogus witness must not pin txid in broadcaster or mempool"
+        );
+        assert!(broadcaster.get_queued(&valid_tx.tx_hash()).is_none());
+        assert!(!mempool.contains(&valid_tx.tx_hash()));
+
+        // 5. Properly signed regular transaction spending active UTXO succeeds and enters mempool immediately.
+        let sig_script = signature_script(
+            &valid_tx,
+            0,
+            &p2pkh,
+            SIG_HASH_ALL,
+            &priv_bytes,
+            SignatureType::EcdsaSecp256k1,
+            true,
+        )
+        .unwrap();
+        valid_tx.tx_in[0].signature_script = sig_script;
+
+        let resp = post_tx(&valid_tx).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(broadcaster.get_queued(&valid_tx.tx_hash()).is_some());
+        assert!(mempool.contains(&valid_tx.tx_hash()));
     }
 
     #[tokio::test]
@@ -867,7 +1015,12 @@ mod tests {
         let store =
             Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
         let genesis = &DcrNetwork::Mainnet.params().genesis_block;
-        let hash20 = [0x55; 20];
+        let priv_bytes = [0x55u8; 32];
+        let pub_compressed = dcroxide_dcrec::secp256k1::PrivateKey::from_bytes(&priv_bytes)
+            .unwrap()
+            .public_key()
+            .serialize_compressed();
+        let hash20 = hash160(&pub_compressed);
         let alice =
             new_address_pub_key_hash_ecdsa_secp256k1_v0(&hash20, DcrNetwork::Mainnet.params())
                 .unwrap()
@@ -1232,7 +1385,12 @@ mod tests {
             Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
         let genesis = &DcrNetwork::Mainnet.params().genesis_block;
 
-        let hash20 = [0x55; 20];
+        let priv_bytes = [0x55u8; 32];
+        let pub_compressed = dcroxide_dcrec::secp256k1::PrivateKey::from_bytes(&priv_bytes)
+            .unwrap()
+            .public_key()
+            .serialize_compressed();
+        let hash20 = hash160(&pub_compressed);
         let alice =
             new_address_pub_key_hash_ecdsa_secp256k1_v0(&hash20, DcrNetwork::Mainnet.params())
                 .unwrap()
@@ -1690,8 +1848,57 @@ mod tests {
         .unwrap();
         assert_eq!(fee_json["6"].as_f64(), Some(0.0001));
 
-        // Broadcast via POST /insight/api/tx/send (JSON & form-encoded)
-        let relay_hex = hex::encode(spend1.serialize());
+        // Broadcast via POST /insight/api/tx/send (signed spend of spend1's unspent output 0)
+        let mut spend2 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: spend1.tx_hash(),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 2_999_990_000,
+                block_height: 1,
+                block_index: 1,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 2_999_980_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        // Bogus witness must fail with 400 Bad Request
+        let bogus_hex = hex::encode(spend2.serialize());
+        let bogus_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/insight/api/tx/send")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"rawtx":"{bogus_hex}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bogus_resp.status(), StatusCode::BAD_REQUEST);
+
+        spend2.tx_in[0].signature_script = dcroxide_txscript::sign::signature_script(
+            &spend2,
+            0,
+            &p2pkh,
+            dcroxide_txscript::SIG_HASH_ALL,
+            &priv_bytes,
+            dcroxide_txscript::sign::SignatureType::EcdsaSecp256k1,
+            true,
+        )
+        .unwrap();
+        let relay_hex = hex::encode(spend2.serialize());
         let resp = app
             .clone()
             .oneshot(
@@ -1713,8 +1920,28 @@ mod tests {
         .unwrap();
         assert_eq!(
             sent_json["txid"].as_str(),
-            Some(spend1.tx_hash().to_string().as_str())
+            Some(spend2.tx_hash().to_string().as_str())
         );
+
+        // Read-after-write mempool check must return 200 OK with confirmations: 0 immediately
+        let mp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/insight/api/tx/{}", spend2.tx_hash()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mp_resp.status(), StatusCode::OK);
+        let mp_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(mp_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mp_json["confirmations"].as_i64(), Some(0));
 
         // 6. Stakeholder regular-tree disapproval (vote_bits = 0x0000 at child block)
         let dir2 = tempdir().unwrap();

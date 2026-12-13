@@ -595,12 +595,17 @@ pub async fn api_tool_broadcast(
         )
             .into_response();
     }
-    if let Err(reason) = dcrdata_sync::validate_relay_tx(&tx, state.network) {
+    if let Err(reason) = dcrdata_sync::validate_broadcast_tx(&tx, &state.store, &state.mempool) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("transaction failed sanity check: {reason}") })),
+            Json(json!({ "error": format!("transaction rejected: {reason}") })),
         )
             .into_response();
+    }
+    if let Some(entry) = state.mempool.insert_or_replace(tx.clone(), &state.store) {
+        let _ = state
+            .events_tx
+            .send(dcrdata_sync::LiveEvent::MempoolTx(entry.summary()));
     }
     let txid = state.broadcaster.queue_broadcast(tx);
     Json(json!({

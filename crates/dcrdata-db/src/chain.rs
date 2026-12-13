@@ -958,8 +958,9 @@ impl ChainStore {
         Ok(out)
     }
 
-    /// Checks which `txids` exist in `tx_loc` within a single `redb` read transaction,
-    /// returning booleans aligned to `txids` without deserializing `TxLoc` values.
+    /// Checks which `txids` exist as active (non-disapproved) entries in `tx_loc` within a single
+    /// `redb` read transaction, returning booleans aligned to `txids`. Disapproved regular
+    /// transactions return `false` so live P2P listeners can re-fetch them if returned to mempool.
     pub fn has_txs(&self, txids: &[Hash]) -> Result<Vec<bool>> {
         if txids.is_empty() {
             return Ok(Vec::new());
@@ -968,7 +969,12 @@ impl ChainStore {
         let table = txn.open_table(TX_LOC)?;
         let mut out = Vec::with_capacity(txids.len());
         for txid in txids {
-            out.push(table.get(txid.as_bytes().as_slice())?.is_some());
+            let active = table
+                .get(txid.as_bytes().as_slice())?
+                .map(|v| decode::<TxLoc>(v.value()))
+                .transpose()?
+                .is_some_and(|loc| !loc.disapproved);
+            out.push(active);
         }
         Ok(out)
     }

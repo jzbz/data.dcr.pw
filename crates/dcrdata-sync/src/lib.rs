@@ -35,7 +35,8 @@ pub use headers::{
 };
 pub use live::{LiveEvent, LivePeerPoolConfig, TxBroadcaster, run_live_peer, run_live_peer_pool};
 pub use mempool::{
-    MAX_MEMPOOL_BYTES, Mempool, MempoolEntry, MempoolSnapshot, MempoolSummary, validate_relay_tx,
+    MAX_MEMPOOL_BYTES, Mempool, MempoolEntry, MempoolSnapshot, MempoolSummary,
+    validate_broadcast_tx, validate_relay_tx,
 };
 pub use peer_pool::{
     ConnectedPeerInfo, connect_best_full_node, connect_peer, discover_candidates,

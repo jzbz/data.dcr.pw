@@ -719,6 +719,11 @@ mod tests {
                 .regular_disapproved
         );
         assert!(store.get_tx_loc(&pay_txid).unwrap().unwrap().disapproved);
+        assert_eq!(
+            store.has_txs(&[cb1_txid, pay_txid]).unwrap(),
+            vec![true, false],
+            "disapproved regular transactions must not be reported as active by has_txs"
+        );
         // Bob's 20 DCR regular payment is undone, cb1 is unspent again, and Block 2's
         // stake tree TreasuryBase (5 DCR) remains valid!
         assert!(store.get_addr_summary(&bob_key).unwrap().is_none());
@@ -746,6 +751,10 @@ mod tests {
                 .regular_disapproved
         );
         assert!(!store.get_tx_loc(&pay_txid).unwrap().unwrap().disapproved);
+        assert_eq!(
+            store.has_txs(&[cb1_txid, pay_txid]).unwrap(),
+            vec![true, true]
+        );
         assert_eq!(
             store
                 .get_addr_summary(&bob_key)

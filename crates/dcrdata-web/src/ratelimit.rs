@@ -55,8 +55,8 @@ impl Default for RateLimitConfig {
         Self {
             web_rps: 25.0,
             web_burst: 80.0,
-            api_rps: 10.0,
-            api_burst: 30.0,
+            api_rps: 50.0,
+            api_burst: 250.0,
             download_rps: 0.5,
             download_burst: 2.0,
             max_concurrent_downloads: 4,
@@ -101,6 +101,9 @@ impl RateLimiter {
     }
 
     fn allow(&self, ip: IpAddr, tier: u8, rps: f64, burst: f64) -> bool {
+        if !rps.is_finite() || rps < 0.0 || !burst.is_finite() || burst < 1.0 {
+            return false;
+        }
         let Ok(mut table) = self.table.lock() else {
             return true;
         };

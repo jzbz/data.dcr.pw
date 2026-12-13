@@ -9,7 +9,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
-use dcrdata_db::{AddrKey, BlockMeta, ScriptKind, TxKind, TxLoc, classify_standalone_tx};
+use dcrdata_db::{AddrKey, BlockMeta, ScriptKind, TxKind, TxLoc};
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::decode_address_v0;
 use dcroxide_txscript::stdscript::{ScriptType, extract_addrs};
@@ -131,6 +131,16 @@ fn compute_median_time(state: &AppState, height: u32, fallback: u32) -> u32 {
 }
 
 fn build_header_json(state: &AppState, meta: &BlockMeta, tip: u32) -> Map<String, Value> {
+    let block = state.store.read_block(meta.height).ok().flatten();
+    build_header_json_with_block(state, meta, tip, block.as_ref())
+}
+
+fn build_header_json_with_block(
+    state: &AppState,
+    meta: &BlockMeta,
+    tip: u32,
+    block: Option<&dcroxide_wire::MsgBlock>,
+) -> Map<String, Value> {
     let confirmations = if tip >= meta.height {
         i64::from(tip - meta.height) + 1
     } else {
@@ -142,15 +152,10 @@ fn build_header_json(state: &AppState, meta: &BlockMeta, tip: u32) -> Map<String
         .ok()
         .flatten()
         .map(|m| Hash(m.hash).to_string());
-    let final_state = state
-        .store
-        .read_block(meta.height)
-        .ok()
-        .flatten()
-        .map_or_else(
-            || "000000000000".to_string(),
-            |b| hex::encode(b.header.final_state),
-        );
+    let final_state = block.map_or_else(
+        || "000000000000".to_string(),
+        |b| hex::encode(b.header.final_state),
+    );
     let median_time = compute_median_time(state, meta.height, meta.time);
 
     let mut obj = Map::new();
@@ -422,13 +427,10 @@ pub async fn dcrdata_block_header_by_hash(
 
 fn build_block_verbose_response(state: &AppState, meta: &BlockMeta) -> axum::response::Response {
     let tip = indexed_tip(state).unwrap_or(meta.height);
-    let mut obj = build_header_json(state, meta, tip);
-    let (txs, stxs): (Vec<String>, Vec<String>) = state
-        .store
-        .read_block(meta.height)
-        .ok()
-        .flatten()
-        .map_or_else(Default::default, |b| {
+    let block = state.store.read_block(meta.height).ok().flatten();
+    let mut obj = build_header_json_with_block(state, meta, tip, block.as_ref());
+    let (txs, stxs): (Vec<String>, Vec<String>) =
+        block.as_ref().map_or_else(Default::default, |b| {
             (
                 b.transactions
                     .iter()
@@ -1146,12 +1148,16 @@ pub async fn insight_tx_send(
             "transaction must use full serialization (prefix + witness)",
         );
     }
-    let _kind = classify_standalone_tx(&tx);
-    if let Err(reason) = dcrdata_sync::validate_relay_tx(&tx, state.network) {
+    if let Err(reason) = dcrdata_sync::validate_broadcast_tx(&tx, &state.store, &state.mempool) {
         return json_error(
             StatusCode::BAD_REQUEST,
-            format!("transaction failed sanity check: {reason}"),
+            format!("transaction rejected: {reason}"),
         );
+    }
+    if let Some(entry) = state.mempool.insert_or_replace(tx.clone(), &state.store) {
+        let _ = state
+            .events_tx
+            .send(dcrdata_sync::LiveEvent::MempoolTx(entry.summary()));
     }
     let txid = state.broadcaster.queue_broadcast(tx);
     Json(json!({ "txid": txid.to_string() })).into_response()

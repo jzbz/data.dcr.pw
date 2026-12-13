@@ -111,11 +111,11 @@ enum Command {
         no_crawl: bool,
 
         /// Sustained per-IP requests/sec allowed on `/api/*` and `/insight/api/*` endpoints.
-        #[arg(long, env = "DCRDATA_API_RPS", default_value_t = 10.0)]
+        #[arg(long, env = "DCRDATA_API_RPS", default_value_t = 50.0)]
         api_rps: f64,
 
         /// Burst capacity per IP for `/api/*` and `/insight/api/*` endpoints.
-        #[arg(long, env = "DCRDATA_API_BURST", default_value_t = 30.0)]
+        #[arg(long, env = "DCRDATA_API_BURST", default_value_t = 250.0)]
         api_burst: f64,
 
         /// Sustained per-IP requests/sec allowed on transaction broadcast endpoints.
@@ -329,6 +329,17 @@ async fn main() {
                 shutdown: shutdown_rx.clone(),
                 network: cli.network,
             };
+            for (flag_name, val, min_val) in [
+                ("--api-rps", api_rps, f64::EPSILON),
+                ("--api-burst", api_burst, 1.0),
+                ("--broadcast-rps", broadcast_rps, f64::EPSILON),
+                ("--broadcast-burst", broadcast_burst, 1.0),
+            ] {
+                if !val.is_finite() || val < min_val {
+                    error!("{flag_name} must be a finite number >= {min_val} (got {val})");
+                    std::process::exit(1);
+                }
+            }
             let rl_cfg = RateLimitConfig {
                 trust_proxy,
                 api_rps,
