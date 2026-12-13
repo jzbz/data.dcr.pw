@@ -17,7 +17,7 @@ use dcrdata_web::{AppState, RateLimitConfig, build_router_with_config};
 use dcroxide_chainhash::Hash;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -259,17 +259,18 @@ async fn main() {
 
             spawn_shutdown_handler(shutdown_tx);
 
+            let mut bg_tasks = Vec::new();
             if !no_sync {
                 let rx = shutdown_rx.clone();
-                tokio::spawn(async move {
+                bg_tasks.push(tokio::spawn(async move {
                     sync_engine.run_forever(rx).await;
-                });
+                }));
 
                 let live_cfg = LivePeerPoolConfig {
                     explicit_peers: connect_peers,
                     ..LivePeerPoolConfig::default()
                 };
-                tokio::spawn(run_live_peer_pool(
+                bg_tasks.push(tokio::spawn(run_live_peer_pool(
                     live_cfg,
                     Arc::clone(&store),
                     Arc::clone(&mempool),
@@ -277,14 +278,14 @@ async fn main() {
                     events_tx.clone(),
                     tip_notify_tx,
                     shutdown_rx.clone(),
-                ));
+                )));
             }
 
             if !no_crawl {
                 let rx = shutdown_rx.clone();
-                tokio::spawn(async move {
+                bg_tasks.push(tokio::spawn(async move {
                     crawler.run_forever(rx).await;
-                });
+                }));
             }
 
             let state = AppState {
@@ -294,6 +295,7 @@ async fn main() {
                 broadcaster,
                 crawler_snap,
                 events_tx,
+                shutdown: shutdown_rx.clone(),
                 network: cli.network,
             };
             let rl_cfg = RateLimitConfig {
@@ -312,17 +314,40 @@ async fn main() {
             info!("data.dcr.pw listening on http://{listen}/");
 
             let mut stop_rx = shutdown_rx.clone();
-            if let Err(e) = axum::serve(
+            let mut force_rx = shutdown_rx.clone();
+            let server = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
-                let _ = stop_rx.changed().await;
-            })
-            .await
-            {
-                error!("HTTP server exited with error: {e}");
-                std::process::exit(1);
+                while !*stop_rx.borrow_and_update() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            tokio::select! {
+                res = server => {
+                    if let Err(e) = res {
+                        error!("HTTP server exited with error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                () = async move {
+                    while !*force_rx.borrow_and_update() {
+                        if force_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                } => {
+                    warn!("HTTP graceful shutdown timed out after 3s; forcing exit");
+                }
+            }
+
+            for handle in bg_tasks {
+                let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
             }
         }
         Command::Status => match store.chain_summary() {

@@ -718,6 +718,9 @@ pub async fn ws_handler(
     State(state): State<AppState>,
     Extension(ws_limiter): Extension<WsLimiter>,
 ) -> Response {
+    if *state.shutdown.borrow() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down").into_response();
+    }
     let Ok(permit) = Arc::clone(&ws_limiter.permits).try_acquire_owned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -745,6 +748,7 @@ async fn handle_ws(
     send_timeout: Duration,
 ) {
     let mut rx = state.events_tx.subscribe();
+    let mut shutdown = state.shutdown.clone();
     let sync = state.sync_status.load();
     let hello = json!({
         "type": "hello",
@@ -762,8 +766,29 @@ async fn handle_ws(
         return;
     }
 
+    if *shutdown.borrow() {
+        let _ = send_ws_timed(
+            &mut socket,
+            Message::Close(None),
+            Duration::from_millis(250),
+        )
+        .await;
+        return;
+    }
+
     loop {
         tokio::select! {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    let _ = send_ws_timed(
+                        &mut socket,
+                        Message::Close(None),
+                        Duration::from_millis(250),
+                    )
+                    .await;
+                    break;
+                }
+            }
             ev = rx.recv() => {
                 match ev {
                     Ok(event) => {

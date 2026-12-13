@@ -162,7 +162,12 @@ mod tests {
 
     use super::*;
 
-    fn test_state(store: Arc<ChainStore>, network: DcrNetwork, snap: NetworkSnapshot) -> AppState {
+    fn test_state_with_shutdown(
+        store: Arc<ChainStore>,
+        network: DcrNetwork,
+        snap: NetworkSnapshot,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> AppState {
         let (events_tx, _) = broadcast::channel(16);
         let tip = store
             .chain_summary()
@@ -181,8 +186,15 @@ mod tests {
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(snap)),
             events_tx,
+            shutdown,
             network,
         }
+    }
+
+    fn test_state(store: Arc<ChainStore>, network: DcrNetwork, snap: NetworkSnapshot) -> AppState {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        std::mem::forget(shutdown_tx);
+        test_state_with_shutdown(store, network, snap, shutdown_rx)
     }
 
     #[tokio::test]
@@ -1705,9 +1717,8 @@ mod tests {
 
         // 6. Stakeholder regular-tree disapproval (vote_bits = 0x0000 at child block)
         let dir2 = tempdir().unwrap();
-        let store2 = Arc::new(
-            ChainStore::open(dir2.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap(),
-        );
+        let store2 =
+            Arc::new(ChainStore::open(dir2.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
         let blk2_disapprove = MsgBlock {
             header: BlockHeader {
                 vote_bits: 0x0000,
@@ -1730,7 +1741,10 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/block/hash/{}/verbose", blk2_disapprove.block_hash()))
+                    .uri(format!(
+                        "/api/block/hash/{}/verbose",
+                        blk2_disapprove.block_hash()
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1801,5 +1815,111 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dis_bal, 0);
+    }
+
+    #[tokio::test]
+    async fn websocket_endpoint_closes_cleanly_on_shutdown() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let app = build_router(test_state_with_shutdown(
+            store,
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+            shutdown_rx.clone(),
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut stop_rx = shutdown_rx;
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                while !*stop_rx.borrow_and_update() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let hello_end = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "server closed before sending hello");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..hdr_end]);
+                    assert!(
+                        headers.starts_with("HTTP/1.1 101"),
+                        "expected 101, got {headers}"
+                    );
+                    let ws = &buf[hdr_end + 4..];
+                    if ws.len() >= 2 {
+                        let len_byte = (ws[1] & 0x7f) as usize;
+                        let (hdr_len, payload_len) = if len_byte < 126 {
+                            (2, len_byte)
+                        } else if len_byte == 126 && ws.len() >= 4 {
+                            (4, u16::from_be_bytes([ws[2], ws[3]]) as usize)
+                        } else {
+                            continue;
+                        };
+                        if ws.len() >= hdr_len + payload_len {
+                            let payload = &ws[hdr_len..hdr_len + payload_len];
+                            let text = std::str::from_utf8(payload).unwrap();
+                            assert!(
+                                text.contains("\"hello\""),
+                                "expected hello frame, got {text}"
+                            );
+                            return hdr_end + 4 + hdr_len + payload_len;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for initial hello frame");
+
+        // Trigger shutdown while the WebSocket client remains open and idle.
+        shutdown_tx.send(true).unwrap();
+
+        let server_res = tokio::time::timeout(Duration::from_secs(1), server_handle)
+            .await
+            .expect("axum::serve must finish graceful shutdown within 1s with an open /ws client")
+            .expect("server task panicked");
+        assert!(
+            server_res.is_ok(),
+            "axum::serve returned error: {server_res:?}"
+        );
+
+        let mut trailing = buf[hello_end..].to_vec();
+        if trailing.is_empty() {
+            let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut tmp))
+                .await
+                .expect("timed out waiting for close frame or EOF")
+                .unwrap();
+            trailing.extend_from_slice(&tmp[..n]);
+        }
+        assert!(
+            trailing.is_empty() || (trailing[0] & 0x0f) == 0x08,
+            "expected WebSocket Close frame (opcode 0x8) or EOF, got {trailing:02x?}"
+        );
     }
 }

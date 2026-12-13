@@ -8,7 +8,7 @@ use dcrdata_crawler::NetworkSnapshot;
 use dcrdata_db::{ChainStore, DcrNetwork, ScriptKind, TxKind};
 use dcrdata_sync::{LiveEvent, Mempool, SyncStatus, TxBroadcaster};
 use dcroxide_chainhash::Hash;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// Shared state injected into all Axum route handlers.
 #[derive(Clone)]
@@ -25,6 +25,8 @@ pub struct AppState {
     pub crawler_snap: Arc<ArcSwap<NetworkSnapshot>>,
     /// Broadcast channel pushing real-time events to `/ws` subscribers.
     pub events_tx: broadcast::Sender<LiveEvent>,
+    /// Process shutdown signal used to close long-lived `/ws` streams promptly.
+    pub shutdown: watch::Receiver<bool>,
     /// Configured Decred network.
     pub network: DcrNetwork,
 }
