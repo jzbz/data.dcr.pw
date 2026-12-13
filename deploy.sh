@@ -374,7 +374,7 @@ EnvironmentFile=/etc/default/dcrdata
 ExecStart=${BIN} serve ${EXTRA_ARGS}
 Restart=on-failure
 RestartSec=5s
-TimeoutStopSec=30s
+TimeoutStopSec=180s
 KillSignal=SIGINT
 
 # Hardening

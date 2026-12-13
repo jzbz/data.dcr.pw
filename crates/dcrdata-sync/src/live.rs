@@ -208,8 +208,9 @@ async fn select_and_connect_peer(
         };
 
         let conn_res = tokio::select! {
+            biased;
+            () = crate::wait_for_shutdown(shutdown) => return None,
             res = connect_peer(addr, network, tip_h, connect_timeout) => res,
-            _ = shutdown.changed() => return None,
         };
         match conn_res {
             Ok((peer, info)) => {
@@ -236,9 +237,13 @@ pub async fn run_live_peer_pool(
     broadcaster: Arc<TxBroadcaster>,
     events_tx: broadcast::Sender<LiveEvent>,
     tip_notify: watch::Sender<u64>,
-    shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
-    let initial_candidates = resolve_live_candidates(store.network(), &cfg).await;
+    let initial_candidates = tokio::select! {
+        biased;
+        () = crate::wait_for_shutdown(&mut shutdown) => return,
+        cands = resolve_live_candidates(store.network(), &cfg) => cands,
+    };
     let active_peers = Arc::new(StdMutex::new(HashSet::new()));
     let worker_count = cfg.peer_count.max(1);
     let mut handles = Vec::with_capacity(worker_count);
@@ -331,7 +336,11 @@ async fn run_live_peer_worker(
 
     while !*shutdown.borrow() {
         if candidates.is_empty() && cfg.discover_seeds {
-            candidates = resolve_live_candidates(network, &cfg).await;
+            candidates = tokio::select! {
+                biased;
+                () = crate::wait_for_shutdown(&mut shutdown) => break,
+                cands = resolve_live_candidates(network, &cfg) => cands,
+            };
             if !candidates.is_empty() {
                 let shift = worker_id % candidates.len();
                 candidates.rotate_left(shift);
@@ -360,12 +369,17 @@ async fn run_live_peer_worker(
                 break;
             }
             tokio::select! {
+                biased;
+                () = crate::wait_for_shutdown(&mut shutdown) => break,
                 () = tokio::time::sleep(backoff) => {}
-                _ = shutdown.changed() => break,
             }
             backoff = (backoff * 2).min(Duration::from_secs(60));
             if cfg.discover_seeds {
-                let refreshed = resolve_live_candidates(network, &cfg).await;
+                let refreshed = tokio::select! {
+                    biased;
+                    () = crate::wait_for_shutdown(&mut shutdown) => break,
+                    cands = resolve_live_candidates(network, &cfg) => cands,
+                };
                 if !refreshed.is_empty() {
                     candidates = refreshed;
                     let shift = worker_id % candidates.len();
@@ -397,7 +411,8 @@ async fn run_live_peer_worker(
 
         while !*shutdown.borrow() {
             tokio::select! {
-                _ = shutdown.changed() => break,
+                biased;
+                () = crate::wait_for_shutdown(&mut shutdown) => break,
                 bcast = bcast_rx.recv() => {
                     match bcast {
                         Ok(first_txid) => {

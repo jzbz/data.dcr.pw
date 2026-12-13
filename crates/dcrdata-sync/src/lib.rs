@@ -156,20 +156,27 @@ impl SyncEngine {
 
     /// Executes a single sync cycle (discover peers -> sync headers -> sync blocks -> prune mempool).
     pub async fn sync_once(&self, shutdown: &watch::Receiver<bool>) -> Result<SyncStatus> {
-        let mut candidates =
-            discover_candidates(self.cfg.network, &self.cfg.connect_peers, 64).await;
+        let mut stop_rx = shutdown.clone();
+        let mut candidates = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut stop_rx) => return Err(SyncError::Shutdown),
+            cands = discover_candidates(self.cfg.network, &self.cfg.connect_peers, 64) => cands,
+        };
         if candidates.is_empty() {
             return Err(SyncError::NoPeers);
         }
 
         let start_h = self.store.chain_summary()?.header_height.unwrap_or(0);
-        let (mut primary, peer_info) = connect_best_full_node(
-            &candidates,
-            self.cfg.network,
-            start_h,
-            self.cfg.blocks.peer_timeout,
-        )
-        .await?;
+        let (mut primary, peer_info) = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut stop_rx) => return Err(SyncError::Shutdown),
+            res = connect_best_full_node(
+                &candidates,
+                self.cfg.network,
+                start_h,
+                self.cfg.blocks.peer_timeout,
+            ) => res?,
+        };
 
         self.update_status(|s| {
             s.candidate_peers = candidates.len();
@@ -240,6 +247,7 @@ impl SyncEngine {
                         snap.header_height, snap.indexed_height, snap.current_pool_size
                     );
                 }
+                Err(SyncError::Shutdown) => break,
                 Err(e) => {
                     warn!("sync cycle error: {e}; retrying after backoff");
                 }
@@ -247,7 +255,7 @@ impl SyncEngine {
 
             tokio::select! {
                 () = tokio::time::sleep(self.cfg.poll_interval) => {}
-                _ = shutdown.changed() => {}
+                () = wait_for_shutdown(&mut shutdown) => break,
                 () = async {
                     if let Some(rx) = tip_notify.as_mut() {
                         let _ = rx.changed().await;
@@ -264,6 +272,18 @@ impl SyncEngine {
         f(&mut next);
         self.status.store(Arc::new(next));
     }
+}
+
+pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]
@@ -1499,5 +1519,121 @@ mod tests {
         assert!(dropped_chunk_3.load(Ordering::SeqCst));
         assert_eq!(synced, 12);
         assert_eq!(store.chain_summary().unwrap().indexed_height, Some(12));
+    }
+
+    #[tokio::test]
+    async fn sync_blocks_cancels_promptly_on_shutdown_with_stalled_peer() {
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let net = network.currency_net();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap());
+        ensure_genesis_header(&store).unwrap();
+        let genesis = &network.params().genesis_block;
+
+        let coinbase = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x01, 0x01, 0x02, 0x03],
+            }],
+            tx_out: vec![TxOut {
+                value: 3_000_000_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let blk1 = mine_simnet_block(
+            genesis.block_hash(),
+            1,
+            genesis.header.timestamp + 60,
+            vec![coinbase],
+            Vec::new(),
+        );
+        let genesis_work = block_work_from_bits(genesis.header.bits);
+        let work1 = add_u256_be(genesis_work, block_work_from_bits(blk1.header.bits));
+        let meta1 = header_meta_from_wire(&blk1.header, network, work1);
+        store.put_headers_batch(&[(1, meta1)]).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            write_wire_msg(
+                &mut sock,
+                &Message::Version(MsgVersion {
+                    protocol_version: PROTOCOL_VERSION as i32,
+                    services: ServiceFlag::NODE_NETWORK,
+                    timestamp: v.timestamp,
+                    addr_you: NetAddress::default(),
+                    addr_me: NetAddress::default(),
+                    nonce: v.nonce.wrapping_add(1),
+                    user_agent: "/dcrd:2.0.0/".into(),
+                    last_block: 1,
+                    disable_relay_tx: false,
+                }),
+                net,
+            )
+            .await;
+            write_wire_msg(&mut sock, &Message::VerAck, net).await;
+            while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                if matches!(msg, Message::GetData(_)) {
+                    // Stall silently without sending the requested block.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    break;
+                }
+            }
+        });
+
+        let cfg = crate::BlockSyncConfig {
+            workers: 1,
+            chunk_size: 1,
+            ibd_batch_size: 1,
+            max_buffered_blocks: 4,
+            peer_timeout: Duration::from_secs(30),
+        };
+        let status = Arc::new(ArcSwap::from_pointee(SyncStatus {
+            network: network.to_string(),
+            ..SyncStatus::default()
+        }));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = stop_tx.send(true);
+        });
+
+        let started = std::time::Instant::now();
+        let res = crate::sync_blocks_to_height(
+            Arc::clone(&store),
+            vec![peer_addr],
+            1,
+            &cfg,
+            status,
+            stop_rx,
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(res.unwrap(), 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "sync_blocks_to_height took {:?} instead of cancelling promptly on shutdown",
+            started.elapsed()
+        );
     }
 }

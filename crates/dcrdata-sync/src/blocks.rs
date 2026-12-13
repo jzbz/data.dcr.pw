@@ -283,11 +283,20 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
     let mut pending: BTreeMap<u32, MsgBlock> = BTreeMap::new();
     let mut indexed_count = 0u32;
     let started = Instant::now();
+    let mut stop_rx = shutdown.clone();
 
-    while let Some((height, block)) = rx.recv().await {
-        if *shutdown.borrow() {
+    loop {
+        if *stop_rx.borrow_and_update() {
             break;
         }
+        let next_item = tokio::select! {
+            biased;
+            () = crate::wait_for_shutdown(&mut stop_rx) => break,
+            item = rx.recv() => item,
+        };
+        let Some((height, block)) = next_item else {
+            break;
+        };
         if height < next_height || pending.insert(height, block).is_some() {
             buffered_count.fetch_sub(1, Ordering::Relaxed);
         }
@@ -362,39 +371,42 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
         }
     }
 
-    let mut tail: Vec<(u32, MsgBlock)> = Vec::new();
-    while let Some(blk) = pending.remove(&next_height) {
-        tail.push((next_height, blk));
-        next_height += 1;
-    }
-    if !tail.is_empty() {
-        let refs: Vec<(u32, &MsgBlock)> = tail.iter().map(|(h, b)| (*h, b)).collect();
-        let new_summary = store.connect_blocks_batch(&refs)?;
-        if let Some(mp) = &mempool {
-            let confirmed_txids: Vec<Hash> = tail
-                .iter()
-                .flat_map(|(_, b)| {
-                    b.transactions
-                        .iter()
-                        .chain(&b.stransactions)
-                        .map(dcroxide_wire::MsgTx::tx_hash)
-                })
-                .collect();
-            mp.evict_confirmed(&confirmed_txids);
+    if !*shutdown.borrow() {
+        let mut tail: Vec<(u32, MsgBlock)> = Vec::new();
+        while let Some(blk) = pending.remove(&next_height) {
+            tail.push((next_height, blk));
+            next_height += 1;
         }
-        if let Some(ev_tx) = &events_tx {
-            emit_committed_blocks(ev_tx, &tail);
+        if !tail.is_empty() {
+            let refs: Vec<(u32, &MsgBlock)> = tail.iter().map(|(h, b)| (*h, b)).collect();
+            let new_summary = store.connect_blocks_batch(&refs)?;
+            if let Some(mp) = &mempool {
+                let confirmed_txids: Vec<Hash> = tail
+                    .iter()
+                    .flat_map(|(_, b)| {
+                        b.transactions
+                            .iter()
+                            .chain(&b.stransactions)
+                            .map(dcroxide_wire::MsgTx::tx_hash)
+                    })
+                    .collect();
+                mp.evict_confirmed(&confirmed_txids);
+            }
+            if let Some(ev_tx) = &events_tx {
+                emit_committed_blocks(ev_tx, &tail);
+            }
+            indexed_count = indexed_count.saturating_add(tail.len() as u32);
+            let mut snap = (**status.load()).clone();
+            snap.indexed_height = new_summary.indexed_height.unwrap_or(0);
+            snap.header_height = new_summary.header_height.unwrap_or(0);
+            snap.syncing = snap.indexed_height < snap.header_height;
+            snap.current_sbits = new_summary.current_sbits;
+            snap.current_pool_size = new_summary.current_pool_size;
+            status.store(Arc::new(snap));
         }
-        indexed_count = indexed_count.saturating_add(tail.len() as u32);
-        let mut snap = (**status.load()).clone();
-        snap.indexed_height = new_summary.indexed_height.unwrap_or(0);
-        snap.header_height = new_summary.header_height.unwrap_or(0);
-        snap.syncing = snap.indexed_height < snap.header_height;
-        snap.current_sbits = new_summary.current_sbits;
-        snap.current_pool_size = new_summary.current_pool_size;
-        status.store(Arc::new(snap));
     }
 
+    drop(rx);
     for h in handles {
         let _ = h.await;
     }
@@ -462,9 +474,10 @@ async fn download_worker(
     let mut peer_idx = worker_id % candidates.len();
     let mut conn_opt = None;
     let mut consecutive_failures = 0usize;
+    let mut stop_rx = shutdown.clone();
 
     loop {
-        if *shutdown.borrow() {
+        if *stop_rx.borrow_and_update() {
             return;
         }
 
@@ -479,7 +492,11 @@ async fn download_worker(
                 .is_some_and(|&(h, _)| h < horizon);
             if !front_needed_for_commit && buffered_count.load(Ordering::Relaxed) >= max_buffered {
                 drop(q);
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::select! {
+                    biased;
+                    () = crate::wait_for_shutdown(&mut stop_rx) => return,
+                    () = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
                 continue;
             }
             q.pop_front()
@@ -492,14 +509,23 @@ async fn download_worker(
         if conn_opt.is_none() {
             let mut connected = false;
             for _ in 0..candidates.len() {
-                if *shutdown.borrow() {
+                if *stop_rx.borrow_and_update() {
                     let mut q = queue.lock().await;
                     requeue_chunk_sorted(&mut q, chunk);
                     return;
                 }
                 let addr = candidates[peer_idx % candidates.len()];
                 peer_idx = peer_idx.wrapping_add(1);
-                match connect_peer(addr, network, 0, peer_timeout).await {
+                let conn_res = tokio::select! {
+                    biased;
+                    () = crate::wait_for_shutdown(&mut stop_rx) => {
+                        let mut q = queue.lock().await;
+                        requeue_chunk_sorted(&mut q, chunk);
+                        return;
+                    }
+                    res = connect_peer(addr, network, 0, peer_timeout) => res,
+                };
+                match conn_res {
                     Ok((c, info)) if info.is_full_node() => {
                         debug!(
                             "worker {worker_id} connected to {addr} ({})",
@@ -525,7 +551,11 @@ async fn download_worker(
                     warn!("worker {worker_id} could not connect to any full peer, exiting");
                     return;
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    biased;
+                    () = crate::wait_for_shutdown(&mut stop_rx) => return,
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
                 continue;
             }
         }
@@ -546,6 +576,11 @@ async fn download_worker(
                         return;
                     }
                 }
+            }
+            Err(SyncError::Shutdown) => {
+                let mut q = queue.lock().await;
+                requeue_chunk_sorted(&mut q, chunk);
+                return;
             }
             Err(e) => {
                 debug!("worker {worker_id} chunk download failed: {e}");
@@ -585,9 +620,10 @@ async fn fetch_chunk(
     let mut out = Vec::with_capacity(chunk.len());
     let deadline = Instant::now() + peer_timeout.saturating_mul(chunk.len().min(8) as u32);
     let mut non_matching = 0usize;
+    let mut stop_rx = shutdown.clone();
 
     while !expected.is_empty() {
-        if *shutdown.borrow() {
+        if *stop_rx.borrow_and_update() {
             return Err(SyncError::Shutdown);
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -595,9 +631,13 @@ async fn fetch_chunk(
                 "chunk download deadline exceeded".into(),
             ));
         };
-        let msg = tokio::time::timeout(remaining.min(peer_timeout), conn.recv_raw())
-            .await
-            .map_err(|_| SyncError::Protocol("timed out waiting for block".into()))??;
+        let msg = tokio::select! {
+            biased;
+            () = crate::wait_for_shutdown(&mut stop_rx) => return Err(SyncError::Shutdown),
+            res = tokio::time::timeout(remaining.min(peer_timeout), conn.recv_raw()) => {
+                res.map_err(|_| SyncError::Protocol("timed out waiting for block".into()))??
+            }
+        };
 
         match msg {
             Message::Block(blk) => {

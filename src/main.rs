@@ -23,6 +23,10 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Wall-clock budget for background tasks (in-flight `redb` batch commits) to finish on shutdown.
+/// Leaves headroom below systemd's `TimeoutStopSec=180s` for HTTP drain and `Database::drop()`.
+const BG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(150);
+
 #[derive(Debug, Parser)]
 #[command(
     name = "dcrdata",
@@ -269,13 +273,14 @@ async fn main() {
             crawl_cfg.arti_dir = (!no_tor && socks5.is_none()).then(|| cli.data_dir.join("arti"));
             crawl_cfg.geo_city_mmdb = geoip_city;
             crawl_cfg.geo_asn_mmdb = geoip_asn;
-            let (crawler, crawler_snap) = match NetworkCrawler::new(crawl_cfg, crawler_store) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    error!("failed initializing NetworkCrawler: {e}");
-                    std::process::exit(1);
-                }
-            };
+            let (crawler, crawler_snap) =
+                match NetworkCrawler::new(crawl_cfg, Arc::clone(&crawler_store)) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        error!("failed initializing NetworkCrawler: {e}");
+                        std::process::exit(1);
+                    }
+                };
 
             let mempool = Arc::new(Mempool::new());
             let broadcaster = Arc::new(TxBroadcaster::new());
@@ -291,7 +296,9 @@ async fn main() {
             spawn_shutdown_handler(shutdown_tx);
 
             let mut bg_tasks = Vec::new();
-            if !no_sync {
+            if no_sync {
+                drop(sync_engine);
+            } else {
                 let rx = shutdown_rx.clone();
                 bg_tasks.push(tokio::spawn(async move {
                     sync_engine.run_forever(rx).await;
@@ -312,7 +319,9 @@ async fn main() {
                 )));
             }
 
-            if !no_crawl {
+            if no_crawl {
+                drop(crawler);
+            } else {
                 let rx = shutdown_rx.clone();
                 bg_tasks.push(tokio::spawn(async move {
                     crawler.run_forever(rx).await;
@@ -320,7 +329,7 @@ async fn main() {
             }
 
             let state = AppState {
-                store,
+                store: Arc::clone(&store),
                 sync_status,
                 mempool,
                 broadcaster,
@@ -392,8 +401,36 @@ async fn main() {
                 }
             }
 
-            for handle in bg_tasks {
-                let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+            if !bg_tasks.is_empty() {
+                info!(
+                    "HTTP server stopped; waiting up to {}s for background tasks to finish...",
+                    BG_SHUTDOWN_TIMEOUT.as_secs()
+                );
+                let deadline = tokio::time::Instant::now() + BG_SHUTDOWN_TIMEOUT;
+                let mut timed_out = false;
+                for handle in bg_tasks {
+                    if tokio::time::timeout_at(deadline, handle).await.is_err() {
+                        timed_out = true;
+                    }
+                }
+                if timed_out {
+                    warn!(
+                        "one or more background tasks did not finish within {}s shutdown timeout",
+                        BG_SHUTDOWN_TIMEOUT.as_secs()
+                    );
+                }
+            }
+
+            let clean_close =
+                Arc::strong_count(&store) == 1 && Arc::strong_count(&crawler_store) == 1;
+            drop(crawler_store);
+            drop(store);
+            if clean_close {
+                info!("databases flushed and closed cleanly");
+            } else {
+                warn!(
+                    "exiting with background database references still active; next startup may run allocator repair"
+                );
             }
         }
         Command::Status => match store.chain_summary() {
@@ -476,6 +513,9 @@ async fn main() {
                             snap.header_height, snap.indexed_height, snap.current_pool_size
                         );
                     }
+                    Err(dcrdata_sync::SyncError::Shutdown) => {
+                        info!("sync interrupted by shutdown");
+                    }
                     Err(e) => {
                         error!("sync failed: {e}");
                         std::process::exit(1);
@@ -484,6 +524,8 @@ async fn main() {
             } else {
                 engine.run_forever(shutdown_rx).await;
             }
+            drop(engine);
+            info!("databases flushed and closed cleanly");
         }
         Command::Crawl {
             concurrency,
@@ -548,6 +590,9 @@ async fn main() {
             } else {
                 crawler.run_forever(shutdown_rx).await;
             }
+            drop(crawler);
+            drop(store);
+            info!("databases flushed and closed cleanly");
         }
     }
 }

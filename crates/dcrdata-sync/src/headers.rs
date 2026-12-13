@@ -142,8 +142,9 @@ pub async fn sync_headers_from_peer(
 
         let deadline = Instant::now() + HEADER_REPLY_DEADLINE;
         let mut non_matching_frames = 0usize;
+        let mut stop_rx = shutdown.clone();
         let batch = loop {
-            if *shutdown.borrow() {
+            if *stop_rx.borrow_and_update() {
                 return Ok(report);
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -151,9 +152,13 @@ pub async fn sync_headers_from_peer(
                     "timed out waiting for headers reply".into(),
                 ));
             };
-            let msg = tokio::time::timeout(remaining, peer.recv_raw())
-                .await
-                .map_err(|_| SyncError::Protocol("timed out waiting for headers reply".into()))??;
+            let msg = tokio::select! {
+                biased;
+                () = crate::wait_for_shutdown(&mut stop_rx) => return Ok(report),
+                res = tokio::time::timeout(remaining, peer.recv_raw()) => {
+                    res.map_err(|_| SyncError::Protocol("timed out waiting for headers reply".into()))??
+                }
+            };
             match msg {
                 Message::Headers(h) => break h.headers,
                 other => {

@@ -210,7 +210,13 @@ impl NetworkCrawler {
 
         // 1. Seed from official HTTPS `dcrseeder` endpoints.
         if !*shutdown.borrow() {
-            for sock in query_https_seeders(self.cfg.network, 128).await {
+            let mut seed_shutdown = shutdown.clone();
+            let seeded = tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut seed_shutdown) => Vec::new(),
+                res = query_https_seeders(self.cfg.network, 128) => res,
+            };
+            for sock in seeded {
                 if is_routable_ip(sock.ip()) {
                     insert_candidate(
                         &mut nodes,
@@ -228,14 +234,18 @@ impl NetworkCrawler {
 
         // 2. Seed from official DNS seeds.
         let default_port = self.cfg.network.default_p2p_port();
+        let mut dns_shutdown = shutdown.clone();
         for seed in &self.cfg.network.params().dns_seeds {
             if *shutdown.borrow() {
                 break;
             }
             let target = format!("{}:{default_port}", seed.host);
-            if let Ok(Ok(iter)) =
-                tokio::time::timeout(Duration::from_secs(4), lookup_host(&target)).await
-            {
+            let lookup_res = tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut dns_shutdown) => break,
+                res = tokio::time::timeout(Duration::from_secs(4), lookup_host(&target)) => res,
+            };
+            if let Ok(Ok(iter)) = lookup_res {
                 for sock in iter {
                     if is_routable_ip(sock.ip()) {
                         insert_candidate(
@@ -437,6 +447,10 @@ impl NetworkCrawler {
             if pass_discovered == 0 {
                 break;
             }
+        }
+
+        if *shutdown.borrow() {
+            return (**self.snap.load()).clone();
         }
 
         // 4. Prune dead nodes that have neither answered nor been gossiped recently.

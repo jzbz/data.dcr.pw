@@ -113,6 +113,17 @@ grep -q '^DCRDATA_CACHE_MB=2048$' "{}"
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // 4. Systemd unit must allow enough stop timeout for an in-flight redb batch commit.
+    let script_body = fs::read_to_string(&script).unwrap();
+    assert!(
+        script_body.contains("TimeoutStopSec=180s"),
+        "deploy.sh must configure TimeoutStopSec=180s"
+    );
+    assert!(
+        !script_body.contains("TimeoutStopSec=30s"),
+        "deploy.sh must not keep the legacy 30s TimeoutStopSec"
+    );
 }
 
 #[test]
