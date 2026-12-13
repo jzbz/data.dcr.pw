@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use dcrdata_db::{ChainStore, DcrNetwork};
 use dcroxide_chainhash::Hash;
-use dcroxide_wire::{InvType, InvVect, Message, MsgGetData, MsgInv, MsgPing, MsgPong, MsgTx};
+use dcroxide_wire::{InvType, InvVect, Message, MsgGetData, MsgInv, MsgNotFound, MsgPing, MsgTx};
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
@@ -415,15 +415,6 @@ async fn run_live_peer_worker(
                         Ok(msg) => {
                             ping_interval.reset();
                             match msg {
-                                Message::Ping(p) => {
-                                    if peer
-                                        .send(&Message::Pong(MsgPong { nonce: p.nonce }))
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
                                 Message::Inv(inv) => {
                                     let mut tx_candidates = Vec::new();
                                     let mut tx_hashes = Vec::new();
@@ -492,16 +483,28 @@ async fn run_live_peer_worker(
                                 }
                                 Message::GetData(gd) => {
                                     let mut send_err = false;
+                                    let mut missing = Vec::new();
                                     for item in gd.inv_list {
                                         if item.inv_type == InvType::TX
                                             && let Some(tx) = broadcaster.get_queued(&item.hash)
-                                            && peer.send(&Message::Tx(tx)).await.is_err()
                                         {
-                                            send_err = true;
-                                            break;
+                                            if peer.send(&Message::Tx(tx)).await.is_err() {
+                                                send_err = true;
+                                                break;
+                                            }
+                                        } else {
+                                            missing.push(item);
                                         }
                                     }
-                                    if send_err {
+                                    if send_err
+                                        || (!missing.is_empty()
+                                            && peer
+                                                .send(&Message::NotFound(MsgNotFound {
+                                                    inv_list: missing,
+                                                }))
+                                                .await
+                                                .is_err())
+                                    {
                                         break;
                                     }
                                 }
@@ -511,7 +514,11 @@ async fn run_live_peer_worker(
                                         r.cmd, r.code, r.reason
                                     );
                                 }
-                                _ => {}
+                                other => {
+                                    if peer.answer_peer_query(&other).await.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Err(e) => {

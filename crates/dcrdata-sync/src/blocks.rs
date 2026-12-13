@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use dcrdata_db::{ChainStore, DcrNetwork};
 use dcroxide_chainhash::Hash;
-use dcroxide_wire::{InvType, InvVect, Message, MsgBlock, MsgGetData, MsgPong};
+use dcroxide_wire::{InvType, InvVect, Message, MsgBlock, MsgGetData, MsgNotFound};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
@@ -41,7 +41,7 @@ impl Default for BlockSyncConfig {
             workers: 6,
             chunk_size: 16,
             ibd_batch_size: 512,
-            max_buffered_blocks: 512,
+            max_buffered_blocks: 1024,
             peer_timeout: Duration::from_secs(20),
         }
     }
@@ -239,8 +239,14 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
 
     let queue = Arc::new(Mutex::new(chunks));
     let buffered_count = Arc::new(AtomicUsize::new(0));
-    let next_needed = Arc::new(AtomicU32::new(start_height));
-    let (tx, mut rx) = mpsc::channel::<(u32, MsgBlock)>(cfg.max_buffered_blocks.max(64));
+    let batch_window = u32::try_from(cfg.ibd_batch_size.max(1)).unwrap_or(512);
+    let commit_horizon = Arc::new(AtomicU32::new(start_height.saturating_add(batch_window)));
+    let chan_cap = cfg
+        .max_buffered_blocks
+        .saturating_add(cfg.ibd_batch_size)
+        .saturating_add(worker_count.saturating_mul(cfg.chunk_size))
+        .max(128);
+    let (tx, mut rx) = mpsc::channel::<(u32, MsgBlock)>(chan_cap);
 
     let network = store.network();
     let mut handles = Vec::with_capacity(worker_count);
@@ -250,7 +256,7 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
         let candidates = candidates.clone();
         let tx = tx.clone();
         let buffered_count = Arc::clone(&buffered_count);
-        let next_needed = Arc::clone(&next_needed);
+        let commit_horizon = Arc::clone(&commit_horizon);
         let shutdown = shutdown.clone();
         let peer_timeout = cfg.peer_timeout;
         let max_buffered = cfg.max_buffered_blocks;
@@ -263,7 +269,7 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
                 queue,
                 tx,
                 buffered_count,
-                next_needed,
+                commit_horizon,
                 max_buffered,
                 peer_timeout,
                 shutdown,
@@ -286,21 +292,30 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
             buffered_count.fetch_sub(1, Ordering::Relaxed);
         }
 
-        let mut ready: Vec<(u32, MsgBlock)> = Vec::new();
-        while let Some(blk) = pending.remove(&next_height) {
-            ready.push((next_height, blk));
-            next_height += 1;
-            if ready.len() >= cfg.ibd_batch_size {
+        let mut contiguous_end = next_height;
+        for (&h, _) in pending.range(next_height..) {
+            if h != contiguous_end {
+                break;
+            }
+            contiguous_end += 1;
+            if (contiguous_end - next_height) as usize >= cfg.ibd_batch_size {
                 break;
             }
         }
-
-        let should_commit = !ready.is_empty()
-            && (ready.len() >= cfg.ibd_batch_size
-                || next_height > target_height
-                || target_height.saturating_sub(next_height) < 16);
+        let ready_len = (contiguous_end - next_height) as usize;
+        let should_commit = ready_len > 0
+            && (ready_len >= cfg.ibd_batch_size
+                || contiguous_end > target_height
+                || target_height.saturating_sub(contiguous_end) < 16);
 
         if should_commit {
+            let mut ready = Vec::with_capacity(ready_len);
+            while next_height < contiguous_end {
+                if let Some(blk) = pending.remove(&next_height) {
+                    ready.push((next_height, blk));
+                }
+                next_height += 1;
+            }
             let batch_len = ready.len();
             let refs: Vec<(u32, &MsgBlock)> = ready.iter().map(|(h, b)| (*h, b)).collect();
             let new_summary = store.connect_blocks_batch(&refs)?;
@@ -320,7 +335,7 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
                 emit_committed_blocks(ev_tx, &ready);
             }
             buffered_count.fetch_sub(batch_len, Ordering::Relaxed);
-            next_needed.store(next_height, Ordering::Release);
+            commit_horizon.store(next_height.saturating_add(batch_window), Ordering::Release);
             indexed_count = indexed_count.saturating_add(batch_len as u32);
 
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
@@ -340,12 +355,6 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
             snap.current_sbits = new_summary.current_sbits;
             snap.current_pool_size = new_summary.current_pool_size;
             status.store(Arc::new(snap));
-        } else if !ready.is_empty() {
-            for (h, b) in ready.into_iter().rev() {
-                next_height -= 1;
-                pending.insert(h, b);
-            }
-            next_needed.store(next_height, Ordering::Release);
         }
 
         if next_height > target_height {
@@ -426,6 +435,17 @@ fn emit_committed_blocks(ev_tx: &broadcast::Sender<LiveEvent>, committed: &[(u32
 
 type ChunkQueue = Arc<Mutex<VecDeque<Vec<(u32, Hash)>>>>;
 
+fn requeue_chunk_sorted(q: &mut VecDeque<Vec<(u32, Hash)>>, chunk: Vec<(u32, Hash)>) {
+    let Some(&(start_h, _)) = chunk.first() else {
+        return;
+    };
+    let pos = q
+        .iter()
+        .position(|existing| existing.first().is_some_and(|&(h, _)| h > start_h))
+        .unwrap_or(q.len());
+    q.insert(pos, chunk);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_worker(
     worker_id: usize,
@@ -434,7 +454,7 @@ async fn download_worker(
     queue: ChunkQueue,
     tx: mpsc::Sender<(u32, MsgBlock)>,
     buffered_count: Arc<AtomicUsize>,
-    next_needed: Arc<AtomicU32>,
+    commit_horizon: Arc<AtomicU32>,
     max_buffered: usize,
     peer_timeout: Duration,
     shutdown: watch::Receiver<bool>,
@@ -448,15 +468,16 @@ async fn download_worker(
             return;
         }
 
-        // Pop the next chunk, checking whether it contains `next_needed` so we never deadlock
-        // when out-of-order blocks fill `max_buffered`.
+        // Pop the next chunk, always allowing chunks within the active batch `commit_horizon`
+        // so out-of-order blocks filling `max_buffered` can never deadlock the next commit.
         let chunk_opt = {
             let mut q = queue.lock().await;
-            let needed = next_needed.load(Ordering::Acquire);
-            let front_has_needed = q
+            let horizon = commit_horizon.load(Ordering::Acquire);
+            let front_needed_for_commit = q
                 .front()
-                .is_some_and(|c| c.iter().any(|(h, _)| *h <= needed));
-            if !front_has_needed && buffered_count.load(Ordering::Relaxed) >= max_buffered {
+                .and_then(|c| c.first())
+                .is_some_and(|&(h, _)| h < horizon);
+            if !front_needed_for_commit && buffered_count.load(Ordering::Relaxed) >= max_buffered {
                 drop(q);
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 continue;
@@ -472,7 +493,8 @@ async fn download_worker(
             let mut connected = false;
             for _ in 0..candidates.len() {
                 if *shutdown.borrow() {
-                    queue.lock().await.push_front(chunk);
+                    let mut q = queue.lock().await;
+                    requeue_chunk_sorted(&mut q, chunk);
                     return;
                 }
                 let addr = candidates[peer_idx % candidates.len()];
@@ -495,7 +517,10 @@ async fn download_worker(
             }
             if !connected {
                 consecutive_failures += 1;
-                queue.lock().await.push_front(chunk);
+                {
+                    let mut q = queue.lock().await;
+                    requeue_chunk_sorted(&mut q, chunk);
+                }
                 if consecutive_failures >= 3 {
                     warn!("worker {worker_id} could not connect to any full peer, exiting");
                     return;
@@ -506,7 +531,8 @@ async fn download_worker(
         }
 
         let Some(conn) = conn_opt.as_mut() else {
-            queue.lock().await.push_front(chunk);
+            let mut q = queue.lock().await;
+            requeue_chunk_sorted(&mut q, chunk);
             continue;
         };
 
@@ -525,7 +551,10 @@ async fn download_worker(
                 debug!("worker {worker_id} chunk download failed: {e}");
                 conn_opt = None;
                 consecutive_failures += 1;
-                queue.lock().await.push_front(chunk);
+                {
+                    let mut q = queue.lock().await;
+                    requeue_chunk_sorted(&mut q, chunk);
+                }
                 if consecutive_failures >= candidates.len().saturating_mul(2).max(6) {
                     warn!("worker {worker_id} hit retry limit, exiting");
                     return;
@@ -588,16 +617,22 @@ async fn fetch_chunk(
                     }
                 }
             }
-            Message::Ping(p) => {
-                conn.send(&Message::Pong(MsgPong { nonce: p.nonce }))
+            Message::GetData(gd) => {
+                if !gd.inv_list.is_empty() {
+                    conn.send(&Message::NotFound(MsgNotFound {
+                        inv_list: gd.inv_list,
+                    }))
                     .await?;
+                }
             }
-            _ => {
-                non_matching += 1;
-                if non_matching > 512 {
-                    return Err(SyncError::Protocol(
-                        "too many non-block frames while waiting for chunk".into(),
-                    ));
+            other => {
+                if !conn.answer_peer_query(&other).await? {
+                    non_matching += 1;
+                    if non_matching > 512 {
+                        return Err(SyncError::Protocol(
+                            "too many non-block frames while waiting for chunk".into(),
+                        ));
+                    }
                 }
             }
         }

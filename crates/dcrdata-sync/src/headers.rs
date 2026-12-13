@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use dcrdata_db::{ChainStore, DcrNetwork, HeaderMeta, PowEra};
 use dcroxide_chainhash::Hash;
 use dcroxide_wire::{
-    BlockHeader, BlockLocator, MAX_BLOCK_HEADERS_PER_MSG, Message, MsgGetHeaders, MsgPong,
+    BlockHeader, BlockLocator, MAX_BLOCK_HEADERS_PER_MSG, Message, MsgGetHeaders, MsgNotFound,
     NetAddressType,
 };
 use tokio::sync::watch;
@@ -165,10 +165,6 @@ pub async fn sync_headers_from_peer(
                         ));
                     }
                     match other {
-                        Message::Ping(p) => {
-                            peer.send(&Message::Pong(MsgPong { nonce: p.nonce }))
-                                .await?;
-                        }
                         Message::Addr(addrs) => {
                             for a in addrs.addr_list {
                                 if report.discovered_peers.len() >= MAX_DISCOVERED_PEERS {
@@ -214,7 +210,17 @@ pub async fn sync_headers_from_peer(
                                 }
                             }
                         }
-                        _ => {}
+                        Message::GetData(gd) => {
+                            if !gd.inv_list.is_empty() {
+                                peer.send(&Message::NotFound(MsgNotFound {
+                                    inv_list: gd.inv_list,
+                                }))
+                                .await?;
+                            }
+                        }
+                        ctrl => {
+                            let _ = peer.answer_peer_query(&ctrl).await?;
+                        }
                     }
                 }
             }

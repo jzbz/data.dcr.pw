@@ -7,9 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dcrdata_db::DcrNetwork;
 use dcroxide_wire::{
-    ADDR_V2_VERSION, CurrencyNet, MESSAGE_HEADER_SIZE, Message, MsgPong, MsgVersion, NetAddress,
-    PROTOCOL_VERSION, SEND_HEADERS_VERSION, ServiceFlag, read_message, read_message_header,
-    write_message,
+    ADDR_V2_VERSION, CurrencyNet, MESSAGE_HEADER_SIZE, Message, MsgHeaders, MsgInitState,
+    MsgMiningState, MsgPong, MsgVersion, NetAddress, PROTOCOL_VERSION, SEND_HEADERS_VERSION,
+    ServiceFlag, read_message, read_message_header, write_message,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -317,6 +317,40 @@ impl PeerConnection {
             self.rx_buf = vec![0u8; MESSAGE_HEADER_SIZE];
         } else {
             self.rx_buf.resize(MESSAGE_HEADER_SIZE, 0);
+        }
+    }
+
+    /// Answers inbound peer control/state queries (`ping`, `getheaders`, `getinitstate`,
+    /// `getminings`) that carry a 30-second stall deadline in `dcrd`, returning `Ok(true)`
+    /// when `msg` was handled.
+    pub async fn answer_peer_query(&mut self, msg: &Message) -> Result<bool> {
+        match msg {
+            Message::Ping(p) => {
+                self.send(&Message::Pong(MsgPong { nonce: p.nonce }))
+                    .await?;
+                Ok(true)
+            }
+            Message::GetHeaders(_) => {
+                self.send(&Message::Headers(MsgHeaders {
+                    headers: Vec::new(),
+                }))
+                .await?;
+                Ok(true)
+            }
+            Message::GetInitState(_) => {
+                self.send(&Message::InitState(MsgInitState::default()))
+                    .await?;
+                Ok(true)
+            }
+            Message::GetMiningState => {
+                self.send(&Message::MiningState(MsgMiningState {
+                    version: 1,
+                    ..MsgMiningState::default()
+                }))
+                .await?;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 }

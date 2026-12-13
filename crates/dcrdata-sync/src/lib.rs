@@ -1098,7 +1098,9 @@ mod tests {
     async fn live_peer_pool_batches_inv_reads_and_relays_broadcast_immediately_mid_frame() {
         use std::time::Instant;
 
-        use dcroxide_wire::{InvType, InvVect, MsgInv, MsgPing, write_message};
+        use dcroxide_wire::{
+            InvType, InvVect, MsgGetHeaders, MsgGetInitState, MsgInv, MsgPing, write_message,
+        };
         use tokio::sync::broadcast;
 
         let dir = tempdir().unwrap();
@@ -1198,6 +1200,29 @@ mod tests {
                 }
             }
 
+            // Verify the live worker answers dcrd stall-deadline queries (`getheaders`, `getinitstate`).
+            write_wire_msg(
+                &mut sock,
+                &Message::GetHeaders(MsgGetHeaders::default()),
+                net,
+            )
+            .await;
+            let Some(Message::Headers(empty_hdrs)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            assert_eq!(empty_hdrs.headers.len(), 0);
+
+            write_wire_msg(
+                &mut sock,
+                &Message::GetInitState(MsgGetInitState::default()),
+                net,
+            )
+            .await;
+            let Some(Message::InitState(empty_init)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            assert_eq!(empty_init.block_hashes.len(), 0);
+
             // Send an `Inv` mixing an indexed tx, an in-mempool tx, and a genuinely unknown tx.
             let inv = Message::Inv(MsgInv {
                 inv_list: vec![
@@ -1290,5 +1315,149 @@ mod tests {
             "broadcast announcement should relay immediately without waiting 3s, took {relay_latency:?}"
         );
         assert_eq!(pong_nonce, 0xdead_beef_cafe_1234);
+    }
+
+    #[tokio::test]
+    async fn sync_blocks_does_not_livelock_when_mid_batch_chunk_retries_at_buffer_cap() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use arc_swap::ArcSwap;
+        use dcroxide_wire::{MsgGetHeaders, MsgGetInitState};
+
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let net = network.currency_net();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 16 * 1024 * 1024).unwrap());
+        crate::ensure_genesis_header(&store).unwrap();
+        crate::ensure_genesis_block(&store).unwrap();
+
+        let genesis = &network.params().genesis_block;
+        let mut prev_hash = genesis.block_hash();
+        let mut work = store.get_header(0).unwrap().unwrap().chain_work;
+        let mut hdr_batch = Vec::with_capacity(12);
+        let mut blocks_by_hash: HashMap<Hash, MsgBlock> = HashMap::with_capacity(12);
+        let mut blk3_hash = Hash::ZERO;
+
+        for h in 1..=12u32 {
+            let blk = mine_simnet_block(
+                prev_hash,
+                h,
+                genesis.header.timestamp + h * 60,
+                Vec::new(),
+                Vec::new(),
+            );
+            let bhash = blk.block_hash();
+            if h == 3 {
+                blk3_hash = bhash;
+            }
+            prev_hash = bhash;
+            work = crate::add_u256_be(work, crate::block_work_from_bits(blk.header.bits));
+            hdr_batch.push((h, crate::header_meta_from_wire(&blk.header, network, work)));
+            blocks_by_hash.insert(bhash, blk);
+        }
+        store.put_headers_batch(&hdr_batch).unwrap();
+
+        let blocks_by_hash = Arc::new(blocks_by_hash);
+        let dropped_chunk_3 = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn({
+            let blocks_by_hash = Arc::clone(&blocks_by_hash);
+            let dropped_chunk_3 = Arc::clone(&dropped_chunk_3);
+            async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let blocks_by_hash = Arc::clone(&blocks_by_hash);
+                    let dropped_chunk_3 = Arc::clone(&dropped_chunk_3);
+                    tokio::spawn(async move {
+                        let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                            return;
+                        };
+                        let reply_ver = Message::Version(MsgVersion {
+                            protocol_version: PROTOCOL_VERSION as i32,
+                            services: ServiceFlag::NODE_NETWORK,
+                            timestamp: v.timestamp,
+                            addr_you: NetAddress::default(),
+                            addr_me: NetAddress::default(),
+                            nonce: v.nonce.wrapping_add(1),
+                            user_agent: "/mock-dcrd:2.1.7/".into(),
+                            last_block: 12,
+                            disable_relay_tx: false,
+                        });
+                        write_wire_msg(&mut sock, &reply_ver, net).await;
+                        write_wire_msg(&mut sock, &Message::VerAck, net).await;
+                        // Simulate dcrd's post-handshake queries carrying a 30s stall deadline.
+                        write_wire_msg(
+                            &mut sock,
+                            &Message::GetHeaders(MsgGetHeaders::default()),
+                            net,
+                        )
+                        .await;
+                        write_wire_msg(
+                            &mut sock,
+                            &Message::GetInitState(MsgGetInitState::default()),
+                            net,
+                        )
+                        .await;
+
+                        while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                            if let Message::GetData(gd) = msg {
+                                if gd.inv_list.iter().any(|iv| iv.hash == blk3_hash)
+                                    && !dropped_chunk_3.swap(true, Ordering::SeqCst)
+                                {
+                                    // Drop connection on first request for chunk [3, 4] so [1, 2]
+                                    // and [5, 6] fill `pending` to `max_buffered_blocks == 4`.
+                                    break;
+                                }
+                                for iv in gd.inv_list {
+                                    if let Some(blk) = blocks_by_hash.get(&iv.hash) {
+                                        write_wire_msg(
+                                            &mut sock,
+                                            &Message::Block(blk.clone()),
+                                            net,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let cfg = crate::BlockSyncConfig {
+            workers: 2,
+            chunk_size: 2,
+            ibd_batch_size: 4,
+            max_buffered_blocks: 4,
+            peer_timeout: Duration::from_secs(2),
+        };
+        let status = Arc::new(ArcSwap::from_pointee(SyncStatus {
+            network: network.to_string(),
+            ..SyncStatus::default()
+        }));
+        let (_stop_tx, stop_rx) = watch::channel(false);
+
+        let synced = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::sync_blocks_to_height(
+                Arc::clone(&store),
+                vec![peer_addr, peer_addr],
+                12,
+                &cfg,
+                status,
+                stop_rx,
+            ),
+        )
+        .await
+        .expect("block sync livelocked when mid-batch chunk retried at max_buffered_blocks")
+        .unwrap();
+
+        server.abort();
+        assert!(dropped_chunk_3.load(Ordering::SeqCst));
+        assert_eq!(synced, 12);
+        assert_eq!(store.chain_summary().unwrap().indexed_height, Some(12));
     }
 }
