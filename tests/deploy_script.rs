@@ -1,0 +1,116 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "dcrdata-deploy-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn deploy_sh_validates_cache_mb_and_preserves_hand_edited_env_file() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("deploy.sh");
+
+    // 1. Non-numeric `--cache-mb` must be rejected by option validation.
+    let bad_cache = Command::new("bash")
+        .arg(&script)
+        .args(["--http", "--cache-mb", "2G"])
+        .output()
+        .unwrap();
+    assert!(!bad_cache.status.success());
+    let stderr = String::from_utf8_lossy(&bad_cache.stderr);
+    assert!(
+        stderr.contains("invalid --cache-mb"),
+        "expected invalid --cache-mb validation failure, got: {stderr}"
+    );
+
+    // 2. Embedded newlines in `--extra-args` must be rejected before writing unit files.
+    let bad_newline = Command::new("bash")
+        .arg(&script)
+        .args(["--http", "--extra-args", "--no-tor\nExecStart=/bin/false"])
+        .output()
+        .unwrap();
+    assert!(!bad_newline.status.success());
+    let nl_err = String::from_utf8_lossy(&bad_newline.stderr);
+    assert!(
+        nl_err.contains("newline") || nl_err.contains("control"),
+        "expected newline/control validation error, got: {nl_err}"
+    );
+
+    // 3. `write_dcrdata_env_file` writes managed marker on fresh install, updates managed files,
+    //    and preserves hand-edited files whose marker was removed on bare upgrade runs.
+    let guard = TempDirGuard::new("env");
+    let env_file = guard.0.join("dcrdata.env");
+    let harness = format!(
+        r#"set -euo pipefail
+source "{}"
+NETWORK="main"
+DATA_DIR="/var/lib/dcrdata"
+CACHE_MB="1024"
+LISTEN="127.0.0.1:8888"
+NETWORK_SET=0; DATA_DIR_SET=0; CACHE_MB_SET=0; LISTEN_SET=0
+write_dcrdata_env_file "{}" "0"
+grep -q '^# Managed by data.dcr.pw deploy.sh$' "{}"
+
+# Managed file updates cleanly on upgrade
+CACHE_MB="2048"
+write_dcrdata_env_file "{}" "0"
+grep -q '^DCRDATA_CACHE_MB=2048$' "{}"
+
+# Operator removes managed marker and adds DCRDATA_NO_TOR=true
+cat >"{}" <<'CUSTOM'
+DCRDATA_NETWORK=main
+DCRDATA_DATA_DIR=/var/lib/dcrdata
+DCRDATA_CACHE_MB=2048
+DCRDATA_LISTEN=127.0.0.1:8888
+DCRDATA_TRUST_PROXY=true
+DCRDATA_NO_TOR=true
+RUST_LOG=info
+CUSTOM
+
+CACHE_MB="1024"
+write_dcrdata_env_file "{}" "0"
+grep -q '^DCRDATA_NO_TOR=true$' "{}"
+grep -q '^DCRDATA_CACHE_MB=2048$' "{}"
+"#,
+        script.display(),
+        env_file.display(),
+        env_file.display(),
+        env_file.display(),
+        env_file.display(),
+        env_file.display(),
+        env_file.display(),
+        env_file.display(),
+        env_file.display()
+    );
+    let out = Command::new("bash")
+        .args(["-c", &harness])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "env preservation harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

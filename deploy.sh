@@ -103,6 +103,51 @@ EOF
   exit "${1:-0}"
 }
 
+validate_option_syntax() {
+  local val
+  for val in "$DOMAIN" "$REPO_URL" "$BRANCH" "$NETWORK" "$LISTEN" "$DATA_DIR" "$CACHE_MB" "$EXTRA_ARGS"; do
+    if [[ "$val" == *[[:cntrl:]]* ]]; then
+      die "option values must not contain control characters or newlines"
+    fi
+  done
+  if [[ -n "$DOMAIN" && ! "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    die "invalid domain name: ${DOMAIN}"
+  fi
+  case "$NETWORK" in
+    main|test|sim|reg) ;;
+    *) die "invalid --network '${NETWORK}' (expected main, test, sim, or reg)" ;;
+  esac
+  if [[ ! "$CACHE_MB" =~ ^[1-9][0-9]*$ ]]; then
+    die "invalid --cache-mb '${CACHE_MB}' (expected positive integer MiB)"
+  fi
+}
+
+write_dcrdata_env_file() {
+  local target_path="$1"
+  local do_chown="${2:-1}"
+  if [[ -f "$target_path" ]] \
+    && ! grep -qF "$CADDY_MARKER" "$target_path" \
+    && [[ $NETWORK_SET -eq 0 && $DATA_DIR_SET -eq 0 && $CACHE_MB_SET -eq 0 && $LISTEN_SET -eq 0 ]]; then
+    warn "${target_path} was customized by hand; leaving it untouched"
+    return 0
+  fi
+
+  cat >"$target_path" <<EOF
+${CADDY_MARKER}
+DCRDATA_NETWORK=${NETWORK}
+DCRDATA_DATA_DIR=${DATA_DIR}
+DCRDATA_CACHE_MB=${CACHE_MB}
+DCRDATA_LISTEN=${LISTEN}
+DCRDATA_TRUST_PROXY=true
+RUST_LOG=info
+EOF
+  chmod 0640 "$target_path"
+  if [[ "$do_chown" == "1" ]]; then
+    chown root:"$SERVICE_USER" "$target_path"
+  fi
+}
+
+main() {
 # ---- Argument parsing -----------------------------------------------------
 
 while [[ $# -gt 0 ]]; do
@@ -121,6 +166,8 @@ while [[ $# -gt 0 ]]; do
     *)            warn "unknown option: $1"; usage 1 ;;
   esac
 done
+
+validate_option_syntax
 
 [[ $EUID -eq 0 ]] || die "must run as root (try: sudo $0 --domain ...)"
 
@@ -154,13 +201,7 @@ fi
 if [[ $HTTP_ONLY -eq 0 && -z "$DOMAIN" ]]; then
   die "provide --domain <host>, or --http to serve plain HTTP for testing"
 fi
-if [[ -n "$DOMAIN" && ! "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
-  die "invalid domain name: ${DOMAIN}"
-fi
-case "$NETWORK" in
-  main|test|sim|reg) ;;
-  *) die "invalid --network '${NETWORK}' (expected main, test, sim, or reg)" ;;
-esac
+validate_option_syntax
 
 # ---- Architecture check ---------------------------------------------------
 
@@ -268,16 +309,7 @@ else
 fi
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
 
-cat >/etc/default/dcrdata <<EOF
-DCRDATA_NETWORK=${NETWORK}
-DCRDATA_DATA_DIR=${DATA_DIR}
-DCRDATA_CACHE_MB=${CACHE_MB}
-DCRDATA_LISTEN=${LISTEN}
-DCRDATA_TRUST_PROXY=true
-RUST_LOG=info
-EOF
-chmod 0640 /etc/default/dcrdata
-chown root:"$SERVICE_USER" /etc/default/dcrdata
+write_dcrdata_env_file "/etc/default/dcrdata" "1"
 
 # Persist deploy choices for subsequent upgrades.
 {
@@ -411,3 +443,8 @@ log "Deployment complete (${REV})"
 echo "    Status: sudo systemctl status dcrdata"
 echo "    Logs:   sudo journalctl -u dcrdata -f"
 echo "    Health: curl -sS http://${LISTEN}/api/v1/status"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
