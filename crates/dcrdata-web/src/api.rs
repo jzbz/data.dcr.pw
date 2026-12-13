@@ -583,6 +583,13 @@ pub async fn api_tool_broadcast(
         )
             .into_response();
     }
+    if let Err(reason) = dcrdata_sync::validate_relay_tx(&tx, state.network) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("transaction failed sanity check: {reason}") })),
+        )
+            .into_response();
+    }
     let txid = state.broadcaster.queue_broadcast(tx);
     Json(json!({
         "status": "announced",

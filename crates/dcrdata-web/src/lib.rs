@@ -693,4 +693,118 @@ mod tests {
             "server buffered oversized 8 KiB frame and answered subsequent Ping with Pong"
         );
     }
+
+    #[tokio::test]
+    async fn broadcast_endpoint_rejects_insane_and_coinbase_transactions() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let state = test_state(store, DcrNetwork::Mainnet, NetworkSnapshot::default());
+        let broadcaster = Arc::clone(&state.broadcaster);
+        let app = build_router(state);
+
+        let post_tx = |tx: &MsgTx| {
+            let app = app.clone();
+            let raw_hex = hex::encode(tx.serialize());
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/tools/broadcast")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(format!(r#"{{"hex":"{raw_hex}"}}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // 1. Empty-output transaction must be rejected with 400 Bad Request.
+        let empty_out = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x11; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![0x51],
+            }],
+            tx_out: Vec::new(),
+            lock_time: 0,
+            expiry: 0,
+        };
+        let resp = post_tx(&empty_out).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "empty-output tx must not be broadcast"
+        );
+        assert!(broadcaster.get_queued(&empty_out.tx_hash()).is_none());
+
+        // 2. Coinbase transaction must be rejected with 400 Bad Request.
+        let coinbase = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![1, 2, 3, 4],
+            }],
+            tx_out: vec![TxOut {
+                value: 3_000_000_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let resp = post_tx(&coinbase).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "coinbase tx must not be broadcast"
+        );
+
+        // 3. Valid standalone regular transaction succeeds with 200 OK.
+        let valid_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x33; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 99_990_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let resp = post_tx(&valid_tx).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(broadcaster.get_queued(&valid_tx.tx_hash()).is_some());
+    }
 }
