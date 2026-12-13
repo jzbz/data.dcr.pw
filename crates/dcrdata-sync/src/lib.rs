@@ -948,4 +948,45 @@ mod tests {
             "sync_once must return Err when block workers fail before target_height, got {res:?}"
         );
     }
+
+    #[test]
+    fn tx_broadcaster_evicts_oldest_fifo_instead_of_clearing_in_flight_queue() {
+        let broadcaster = TxBroadcaster::new();
+        let mut txids = Vec::with_capacity(258);
+        for i in 0..258u32 {
+            let tx = MsgTx {
+                ser_type: dcroxide_wire::TxSerializeType::Full,
+                version: 1,
+                tx_in: vec![TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash([0x77; 32]),
+                        index: i,
+                        tree: 0,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 100_000,
+                    block_height: 0,
+                    block_index: u32::MAX,
+                    signature_script: vec![0x51],
+                }],
+                tx_out: vec![TxOut {
+                    value: 90_000,
+                    version: 0,
+                    pk_script: vec![0x51],
+                }],
+                lock_time: i,
+                expiry: 0,
+            };
+            txids.push(broadcaster.queue_broadcast(tx));
+        }
+
+        assert!(
+            broadcaster.get_queued(&txids[256]).is_some(),
+            "257th transaction must remain queued for in-flight peer GetData requests"
+        );
+        assert!(broadcaster.get_queued(&txids[257]).is_some());
+        assert!(broadcaster.get_queued(&txids[2]).is_some());
+        assert!(broadcaster.get_queued(&txids[0]).is_none());
+        assert!(broadcaster.get_queued(&txids[1]).is_none());
+    }
 }

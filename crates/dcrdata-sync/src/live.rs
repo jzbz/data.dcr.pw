@@ -1,7 +1,7 @@
 //! Live Decred P2P event stream: mempool announcements, new-block tip wakeups,
 //! and raw transaction broadcasting across a rotating peer pool.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
@@ -40,9 +40,17 @@ pub enum LiveEvent {
     MempoolTx(MempoolSummary),
 }
 
+const MAX_PENDING_BROADCASTS: usize = 256;
+
+#[derive(Default)]
+struct PendingBroadcasts {
+    txs: HashMap<Hash, MsgTx>,
+    order: VecDeque<Hash>,
+}
+
 /// Coordinates user-submitted raw transaction broadcasts across connected live P2P peers.
 pub struct TxBroadcaster {
-    pending: RwLock<HashMap<Hash, MsgTx>>,
+    pending: RwLock<PendingBroadcasts>,
     announce_tx: broadcast::Sender<Hash>,
 }
 
@@ -57,7 +65,7 @@ impl TxBroadcaster {
     pub fn new() -> Self {
         let (announce_tx, _) = broadcast::channel(128);
         Self {
-            pending: RwLock::new(HashMap::new()),
+            pending: RwLock::new(PendingBroadcasts::default()),
             announce_tx,
         }
     }
@@ -66,10 +74,15 @@ impl TxBroadcaster {
     pub fn queue_broadcast(&self, tx: MsgTx) -> Hash {
         let txid = tx.tx_hash();
         if let Ok(mut guard) = self.pending.write() {
-            if guard.len() > 256 {
-                guard.clear();
+            if !guard.txs.contains_key(&txid) {
+                while guard.order.len() >= MAX_PENDING_BROADCASTS {
+                    if let Some(oldest) = guard.order.pop_front() {
+                        guard.txs.remove(&oldest);
+                    }
+                }
+                guard.order.push_back(txid);
             }
-            guard.insert(txid, tx);
+            guard.txs.insert(txid, tx);
         }
         let _ = self.announce_tx.send(txid);
         txid
@@ -77,7 +90,10 @@ impl TxBroadcaster {
 
     /// Looks up a queued broadcast transaction when a peer responds with `getdata`.
     pub fn get_queued(&self, txid: &Hash) -> Option<MsgTx> {
-        self.pending.read().ok().and_then(|g| g.get(txid).cloned())
+        self.pending
+            .read()
+            .ok()
+            .and_then(|g| g.txs.get(txid).cloned())
     }
 
     /// Subscribes a live peer task to broadcast announcements.
