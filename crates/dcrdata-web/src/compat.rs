@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 
+use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
-use axum::Json;
 use dcrdata_db::{AddrKey, BlockMeta, ScriptKind, TxKind, TxLoc, classify_standalone_tx};
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::decode_address_v0;
@@ -35,9 +35,8 @@ const ATOMS_PER_DCR: f64 = 100_000_000.0;
 /// preflight requests on `/api/*` and `/insight/api/*` endpoints.
 pub async fn api_cors_middleware(req: Request<Body>, next: Next) -> Response<Body> {
     let path = req.uri().path();
-    let is_api = path == "/api/v1"
-        || path.starts_with("/api/")
-        || path.starts_with("/insight/api/");
+    let is_api =
+        path == "/api/v1" || path.starts_with("/api/") || path.starts_with("/insight/api/");
 
     if !is_api {
         return next.run(req).await;
@@ -47,10 +46,7 @@ pub async fn api_cors_middleware(req: Request<Body>, next: Next) -> Response<Bod
         return Response::builder()
             .status(StatusCode::NO_CONTENT)
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(
-                header::ACCESS_CONTROL_ALLOW_METHODS,
-                "GET, POST, OPTIONS",
-            )
+            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
             .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type")
             .header(header::ACCESS_CONTROL_MAX_AGE, "86400")
             .body(Body::empty())
@@ -937,10 +933,7 @@ pub async fn insight_tx(
         .iter()
         .filter_map(|opt| opt.map(|(h, _)| h))
         .collect();
-    let spending_locs = state
-        .store
-        .get_tx_locs(&spending_txids)
-        .unwrap_or_default();
+    let spending_locs = state.store.get_tx_locs(&spending_txids).unwrap_or_default();
     let spending_heights: HashMap<Hash, i64> = spending_txids
         .into_iter()
         .zip(spending_locs)
@@ -985,8 +978,11 @@ pub async fn insight_tx(
                     .flatten()
                     .and_then(|(_, prev_tx)| prev_tx.tx_out.get(op.index as usize).cloned())
                     .map(|prev_out| {
-                        let (_, key) =
-                            AddrKey::from_script(prev_out.version, &prev_out.pk_script, state.network);
+                        let (_, key) = AddrKey::from_script(
+                            prev_out.version,
+                            &prev_out.pk_script,
+                            state.network,
+                        );
                         let addr = key.and_then(|k| k.to_address_string(state.network));
                         (addr, prev_out.value)
                     });
@@ -1138,10 +1134,7 @@ pub async fn insight_tx_send(
     let (tx, consumed) = match MsgTx::from_bytes(&bytes) {
         Ok(pair) => pair,
         Err(e) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid transaction: {e}"),
-            );
+            return json_error(StatusCode::BAD_REQUEST, format!("invalid transaction: {e}"));
         }
     };
     if consumed != bytes.len() {
@@ -1172,9 +1165,7 @@ pub struct EstimateFeeQuery {
 
 /// `GET /insight/api/utils/estimatefee?nbBlocks=6` — returns standard fee rate map
 /// in DCR/kB (`{"6": 0.0001}`).
-pub async fn insight_estimate_fee(
-    Query(q): Query<EstimateFeeQuery>,
-) -> axum::response::Response {
+pub async fn insight_estimate_fee(Query(q): Query<EstimateFeeQuery>) -> axum::response::Response {
     let mut out = Map::new();
     let raw = q.nb_blocks.as_deref().unwrap_or("2");
     for part in raw.split(',') {

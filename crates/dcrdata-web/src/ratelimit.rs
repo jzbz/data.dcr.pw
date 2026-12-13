@@ -177,16 +177,16 @@ pub async fn rate_limit_middleware(
     let path = req.uri().path();
     let ip = limiter.client_ip(&req);
 
-    let (tier, rps, burst) =
-        if path == "/api/v1/tools/broadcast" || path == "/insight/api/tx/send" {
-            (2u8, limiter.cfg.broadcast_rps, limiter.cfg.broadcast_burst)
-        } else if path.starts_with("/download/") {
-            (3u8, limiter.cfg.download_rps, limiter.cfg.download_burst)
-        } else if path.starts_with("/api/") || path.starts_with("/insight/api/") {
-            (1u8, limiter.cfg.api_rps, limiter.cfg.api_burst)
-        } else {
-            (0u8, limiter.cfg.web_rps, limiter.cfg.web_burst)
-        };
+    let (tier, rps, burst) = if path == "/api/v1/tools/broadcast" || path == "/insight/api/tx/send"
+    {
+        (2u8, limiter.cfg.broadcast_rps, limiter.cfg.broadcast_burst)
+    } else if path.starts_with("/download/") {
+        (3u8, limiter.cfg.download_rps, limiter.cfg.download_burst)
+    } else if path.starts_with("/api/") || path.starts_with("/insight/api/") {
+        (1u8, limiter.cfg.api_rps, limiter.cfg.api_burst)
+    } else {
+        (0u8, limiter.cfg.web_rps, limiter.cfg.web_burst)
+    };
 
     if !limiter.allow(ip, tier, rps, burst) {
         return Response::builder()
