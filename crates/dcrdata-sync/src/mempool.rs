@@ -4,13 +4,38 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dcrdata_db::{ChainStore, TxKind, classify_standalone_tx};
+use dcrdata_db::{ChainStore, DcrNetwork, TxKind, classify_standalone_tx};
 use dcroxide_chainhash::Hash;
 use dcroxide_wire::MsgTx;
 use serde::Serialize;
 
 /// Maximum unconfirmed transactions retained in memory.
 const MAX_MEMPOOL_TXS: usize = 5_000;
+/// Maximum aggregate serialized transaction bytes retained in memory (`64 MiB`).
+pub const MAX_MEMPOOL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Validates standalone Decred transaction sanity and rejects block-only (`Coinbase` and
+/// `TreasuryBase`) or illegal null-outpoint transactions unsuitable for mempool/P2P relay.
+pub fn validate_relay_tx(tx: &MsgTx, network: DcrNetwork) -> std::result::Result<TxKind, String> {
+    let max_tx_size = network.params().max_tx_size as u64;
+    dcroxide_standalone::check_transaction_sanity(tx, max_tx_size).map_err(|e| e.to_string())?;
+
+    let kind = classify_standalone_tx(tx);
+    if matches!(kind, TxKind::Coinbase | TxKind::TreasuryBase) {
+        return Err("coinbase and treasurybase transactions cannot be relayed standalone".into());
+    }
+
+    for (vin_idx, inp) in tx.tx_in.iter().enumerate() {
+        let op = &inp.previous_out_point;
+        let is_null = op.hash == Hash::ZERO && op.index == u32::MAX;
+        let allow_stakebase = vin_idx == 0 && matches!(kind, TxKind::Vote | TxKind::TreasurySpend);
+        if is_null && !allow_stakebase {
+            return Err("transaction input references a null outpoint".into());
+        }
+    }
+
+    Ok(kind)
+}
 
 /// Single live transaction held in the explorer mempool.
 #[derive(Debug, Clone)]
@@ -71,30 +96,56 @@ pub struct MempoolSnapshot {
     pub txs: Vec<MempoolSummary>,
 }
 
-/// Thread-safe bounded live mempool.
 #[derive(Default)]
+struct MempoolState {
+    entries: HashMap<Hash, Arc<MempoolEntry>>,
+    total_bytes: usize,
+}
+
+/// Thread-safe bounded live mempool.
 pub struct Mempool {
-    inner: RwLock<HashMap<Hash, Arc<MempoolEntry>>>,
+    inner: RwLock<MempoolState>,
+    max_txs: usize,
+    max_bytes: usize,
+}
+
+impl Default for Mempool {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Mempool {
-    /// Creates an empty [`Mempool`].
+    /// Creates an empty [`Mempool`] with default transaction count (`5,000`) and byte (`64 MiB`) bounds.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(MAX_MEMPOOL_TXS, MAX_MEMPOOL_BYTES)
     }
 
-    /// Inserts an unconfirmed transaction if not already tracked, resolving input values from
-    /// `store` (falling back to Decred's witness `value_in` for unconfirmed parent chains).
+    /// Creates an empty [`Mempool`] with explicit transaction count and aggregate byte bounds.
+    pub fn with_limits(max_txs: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: RwLock::new(MempoolState::default()),
+            max_txs: max_txs.max(1),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    /// Inserts an unconfirmed transaction if sane and not already tracked, resolving input values
+    /// from `store` (falling back to Decred's witness `value_in` for unconfirmed parent chains).
     pub fn insert(&self, tx: MsgTx, store: &ChainStore) -> Option<Arc<MempoolEntry>> {
+        let tx_kind = validate_relay_tx(&tx, store.network()).ok()?;
+        let size = tx.serialize_size();
+        if size > self.max_bytes {
+            return None;
+        }
+
         let txid = tx.tx_hash();
         if let Ok(guard) = self.inner.read()
-            && guard.contains_key(&txid)
+            && guard.entries.contains_key(&txid)
         {
             return None;
         }
 
-        let tx_kind = classify_standalone_tx(&tx);
-        let size = tx.serialize_size();
         let total_out_atoms: u64 = tx
             .tx_out
             .iter()
@@ -148,29 +199,45 @@ impl Mempool {
         let Ok(mut guard) = self.inner.write() else {
             return None;
         };
-        if guard.contains_key(&txid) {
+        if guard.entries.contains_key(&txid) {
             return None;
         }
-        if guard.len() >= MAX_MEMPOOL_TXS
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, e)| e.first_seen)
-                .map(|(k, _)| *k)
+        while !guard.entries.is_empty()
+            && (guard.entries.len() >= self.max_txs
+                || guard.total_bytes.saturating_add(size) > self.max_bytes)
         {
-            guard.remove(&oldest_key);
+            let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .min_by(|(ka, ea), (kb, eb)| {
+                    ea.first_seen.cmp(&eb.first_seen).then_with(|| ka.cmp(kb))
+                })
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(removed) = guard.entries.remove(&oldest_key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.size);
+            }
         }
-        guard.insert(txid, Arc::clone(&entry));
+        guard.total_bytes = guard.total_bytes.saturating_add(size);
+        guard.entries.insert(txid, Arc::clone(&entry));
         Some(entry)
     }
 
     /// Returns whether `txid` is currently tracked in the mempool.
     pub fn contains(&self, txid: &Hash) -> bool {
-        self.inner.read().is_ok_and(|g| g.contains_key(txid))
+        self.inner
+            .read()
+            .is_ok_and(|g| g.entries.contains_key(txid))
     }
 
     /// Looks up a single mempool transaction by `txid`.
     pub fn get(&self, txid: &Hash) -> Option<Arc<MempoolEntry>> {
-        self.inner.read().ok().and_then(|g| g.get(txid).cloned())
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.entries.get(txid).cloned())
     }
 
     /// Removes confirmed transactions after a block batch commits.
@@ -183,7 +250,8 @@ impl Mempool {
         };
         let mut removed = 0usize;
         for id in txids {
-            if guard.remove(id).is_some() {
+            if let Some(entry) = guard.entries.remove(id) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(entry.size);
                 removed += 1;
             }
         }
@@ -199,9 +267,13 @@ impl Mempool {
         let Ok(mut guard) = self.inner.write() else {
             return 0;
         };
-        let before = guard.len();
-        guard.retain(|_, e| e.first_seen >= cutoff);
-        before.saturating_sub(guard.len())
+        let before = guard.entries.len();
+        guard.entries.retain(|_, e| e.first_seen >= cutoff);
+        guard.total_bytes = guard
+            .entries
+            .values()
+            .fold(0usize, |acc, e| acc.saturating_add(e.size));
+        before.saturating_sub(guard.entries.len())
     }
 
     /// Builds a sorted [`MempoolSnapshot`] (newest-first).
@@ -216,7 +288,7 @@ impl Mempool {
         let mut ticket_count = 0usize;
         let mut revocation_count = 0usize;
 
-        let mut entries: Vec<&Arc<MempoolEntry>> = guard.values().collect();
+        let mut entries: Vec<&Arc<MempoolEntry>> = guard.entries.values().collect();
         entries.sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(a.txid.cmp(&b.txid)));
 
         let mut txs = Vec::with_capacity(entries.len());

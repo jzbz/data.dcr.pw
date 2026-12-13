@@ -34,7 +34,9 @@ pub use headers::{
     verify_header_pow,
 };
 pub use live::{LiveEvent, LivePeerPoolConfig, TxBroadcaster, run_live_peer, run_live_peer_pool};
-pub use mempool::{Mempool, MempoolEntry, MempoolSnapshot, MempoolSummary};
+pub use mempool::{
+    MAX_MEMPOOL_BYTES, Mempool, MempoolEntry, MempoolSnapshot, MempoolSummary, validate_relay_tx,
+};
 pub use peer_pool::{
     ConnectedPeerInfo, connect_best_full_node, connect_peer, discover_candidates,
     is_routable_clearnet, parse_seeder_response, query_https_seeders, sync_peer_config,
@@ -326,6 +328,129 @@ mod tests {
 
         assert_eq!(mp.evict_confirmed(&[txid]), 1);
         assert!(!mp.contains(&txid));
+    }
+
+    #[test]
+    fn mempool_rejects_coinbase_and_insane_txs() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap();
+        let mp = Mempool::new();
+
+        // 1. Standalone coinbase must be rejected.
+        let coinbase = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![1, 2, 3, 4],
+            }],
+            tx_out: vec![TxOut {
+                value: 3_000_000_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        assert!(
+            mp.insert(coinbase, &store).is_none(),
+            "mempool must reject standalone coinbase transactions"
+        );
+
+        // 2. Empty-output transaction must be rejected.
+        let empty_out = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x22; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x51],
+            }],
+            tx_out: Vec::new(),
+            lock_time: 0,
+            expiry: 0,
+        };
+        assert!(
+            mp.insert(empty_out, &store).is_none(),
+            "mempool must reject zero-output transactions"
+        );
+
+        // 3. Negative-value output transaction must be rejected.
+        let neg_out = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x33; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: -1,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        assert!(
+            mp.insert(neg_out, &store).is_none(),
+            "mempool must reject negative output values"
+        );
+
+        // 4. Byte-budget cap evicts older entries so total_bytes never exceeds max_bytes.
+        let mk_tx = |tag: u8| MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([tag; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x51; 64],
+            }],
+            tx_out: vec![TxOut {
+                value: 90_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let sample_size = mk_tx(1).serialize_size();
+        let capped = Mempool::with_limits(5_000, sample_size * 2 + 10);
+        assert!(capped.insert(mk_tx(1), &store).is_some());
+        assert!(capped.insert(mk_tx(2), &store).is_some());
+        assert!(capped.insert(mk_tx(3), &store).is_some());
+        let snap = capped.snapshot();
+        assert_eq!(snap.tx_count, 2);
+        assert!(snap.total_bytes <= sample_size * 2 + 10);
     }
 
     async fn read_wire_msg(stream: &mut TcpStream, net: CurrencyNet) -> Option<Message> {
