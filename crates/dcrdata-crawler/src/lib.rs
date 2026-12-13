@@ -176,9 +176,10 @@ impl NetworkCrawler {
         if all_nodes.is_empty() {
             return;
         }
+        let active_cutoff = unix_now().saturating_sub(self.cfg.stale_after_secs.max(3600));
         let reachable: Vec<CrawledNode> = all_nodes
             .iter()
-            .filter(|n| n.last_success > 0)
+            .filter(|n| n.last_success >= active_cutoff && n.last_success > 0)
             .cloned()
             .collect();
         let mut geo_map = HashMap::new();
@@ -883,5 +884,54 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "crawl_once must cancel promptly on shutdown"
         );
+    }
+
+    #[test]
+    fn hydrate_snapshot_from_store_excludes_stale_offline_nodes() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(CrawlerStore::open(dir.path()).unwrap());
+        let now = unix_now();
+
+        let fresh = CrawledNode {
+            key: "95.179.153.189:9108".into(),
+            host: "95.179.153.189".into(),
+            port: 9108,
+            net_type: "ipv4".into(),
+            user_agent: "/dcrd:2.1.7/".into(),
+            protocol_version: 12,
+            services: 1,
+            start_height: 950_000,
+            latency_ms: 20,
+            has_node_network: true,
+            first_seen: now - 300,
+            last_seen: now - 60,
+            last_success: now - 60,
+        };
+        let stale = CrawledNode {
+            key: "198.51.100.42:9108".into(),
+            host: "198.51.100.42".into(),
+            port: 9108,
+            net_type: "ipv4".into(),
+            user_agent: "/dcrd:2.1.7/".into(),
+            protocol_version: 12,
+            services: 1,
+            start_height: 949_000,
+            latency_ms: 45,
+            has_node_network: true,
+            first_seen: now - 10_000,
+            last_seen: now - 7_200,
+            last_success: now - 7_200, // 2 hours old (> 1-hour active_cutoff)
+        };
+        store.save_nodes(&[fresh, stale]).unwrap();
+
+        let cfg = CrawlerConfig::for_network(DcrNetwork::Mainnet);
+        let (_crawler, snap) = NetworkCrawler::new(cfg, store).unwrap();
+        let hydrated = snap.load();
+        assert_eq!(hydrated.summary.total_discovered, 2);
+        assert_eq!(
+            hydrated.summary.total_reachable, 1,
+            "hydrate_snapshot_from_store must exclude nodes older than active_cutoff"
+        );
+        assert_eq!(hydrated.nodes[0].key, "95.179.153.189:9108");
     }
 }
