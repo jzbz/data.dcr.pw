@@ -41,7 +41,7 @@ impl Default for BlockSyncConfig {
             workers: 6,
             chunk_size: 16,
             ibd_batch_size: 512,
-            max_buffered_blocks: 1024,
+            max_buffered_blocks: 512,
             peer_timeout: Duration::from_secs(20),
         }
     }

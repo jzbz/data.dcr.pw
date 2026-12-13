@@ -111,11 +111,11 @@ default_cache_mb_for_mem_kb() {
   fi
   local mem_mb target_mb
   mem_mb=$(( mem_kb / 1024 ))
-  if (( mem_mb > 2048 )); then
-    target_mb=$(( (mem_mb - 1024) / 2 ))
-  else
-    target_mb=$(( mem_mb / 4 ))
-  fi
+  # Target ~20% of RAM in logical redb page bytes (~25.6% actual RSS once
+  # mimalloc 5120-byte binning for 4112-byte Arc<[u8; 4096]> pages and
+  # LRUCache metadata are counted), leaving headroom for IBD buffers,
+  # Arti Tor, OS/Caddy, and kernel file page cache.
+  target_mb=$(( mem_mb / 5 ))
   if (( target_mb < 128 )); then
     target_mb=128
   elif (( target_mb > 8192 )); then
@@ -315,6 +315,9 @@ ok "source at ${REV}"
 if [[ "${MEM_KB:-0}" -lt 2097152 ]]; then
   export CARGO_BUILD_JOBS=1
   warn "Under 2 GB RAM: building single-threaded to avoid OOM"
+elif [[ "${MEM_KB:-0}" -lt 12582912 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dcrdata.service; then
+  export CARGO_BUILD_JOBS=2
+  log "Limiting Cargo build to 2 parallel jobs while dcrdata.service is active"
 fi
 
 log "Building dcrdata release binary"

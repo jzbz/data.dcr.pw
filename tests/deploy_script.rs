@@ -144,12 +144,14 @@ assert_eq() {{
 assert_eq "$(default_cache_mb_for_mem_kb "")" "1024"
 assert_eq "$(default_cache_mb_for_mem_kb 0)" "1024"
 assert_eq "$(default_cache_mb_for_mem_kb 262144)" "128"
-assert_eq "$(default_cache_mb_for_mem_kb 1048576)" "256"
-assert_eq "$(default_cache_mb_for_mem_kb 2097152)" "512"
-assert_eq "$(default_cache_mb_for_mem_kb 4194304)" "1536"
-assert_eq "$(default_cache_mb_for_mem_kb 8388608)" "3584"
-assert_eq "$(default_cache_mb_for_mem_kb 16777216)" "7680"
-assert_eq "$(default_cache_mb_for_mem_kb 33554432)" "8192"
+assert_eq "$(default_cache_mb_for_mem_kb 1048576)" "204"
+assert_eq "$(default_cache_mb_for_mem_kb 2097152)" "409"
+assert_eq "$(default_cache_mb_for_mem_kb 4194304)" "819"
+assert_eq "$(default_cache_mb_for_mem_kb 8118272)" "1585"
+assert_eq "$(default_cache_mb_for_mem_kb 8388608)" "1638"
+assert_eq "$(default_cache_mb_for_mem_kb 16777216)" "3276"
+assert_eq "$(default_cache_mb_for_mem_kb 33554432)" "6553"
+assert_eq "$(default_cache_mb_for_mem_kb 67108864)" "8192"
 
 # Reconciling an auto-sized state file (SAVED_CACHE_MB_SET=0) re-computes from RAM
 CACHE_MB_SET=0
@@ -166,7 +168,7 @@ fi
 if [[ $CACHE_MB_EXPLICIT -eq 0 ]]; then
   CACHE_MB="$(default_cache_mb_for_mem_kb 8388608)"
 fi
-assert_eq "$CACHE_MB" "3584"
+assert_eq "$CACHE_MB" "1638"
 "#,
         script.display()
     );
