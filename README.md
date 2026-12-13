@@ -9,6 +9,32 @@ Pure-Rust Decred block explorer, hybrid PoW/PoS staking tracker, decentralized t
 - **Built-In Global P2P Network Map (`dcrdata-crawler`)**: Concurrently probes IPv4, IPv6, and Tor v3 `.onion` nodes (via an embedded pure-Rust Arti Tor client or optional SOCKS5 proxy), geolocates clearnet peers via cached `ip-api.com` batches or local `.mmdb` databases, and publishes atomic snapshots via `ArcSwap`.
 - **Unified Web UI, JSON API & WebSocket (`dcrdata-web`)**: Server-rendered Askama HTML templates with embedded fonts/CSS/JS, interactive world map, pure-SVG chain charts, `/api/v1/*` JSON REST API, `/download/address/{addr}.csv` exports, protocol tools (decode raw tx, broadcast raw tx, verify `"Decred Signed Message:\n"` signatures), and `/ws` live event stream.
 
+## Indexing Coverage & Storage Efficiency
+
+### Full Dual-Tree Index (From Genesis Block 0)
+
+Every consensus block and transaction across both the **Regular** and **Stake / Treasury** trees (`regular`, `coinbase`, `ticket`, `vote`, `revocation`, `treasurybase`, `tadd`, `tspend`, including stakeholder-disapproved regular-tree transactions) is indexed locally without an external `dcrd --txindex` or `--addrindex` node:
+
+- **Transaction Index (`tx_loc` + `blocks/blkNNNNN.dat`)**: Maps every 32-byte `txid` to its `(height, tree, tx_index, kind, disapproved, fee, in/out totals)` record and paired LZ4-compressed raw block slice for full wire `MsgTx` decoding (inputs, scripts, outputs, `SSGen` vote bits).
+- **Forward Spend Index (`spent_by`)**: Permanently records `(txid, vout) -> (spending_txid, vin)` so historical transaction outputs link directly to the transaction that spent them.
+- **Address & UTXO Indexes (`addr_summary`, `addr_txs`, `addr_utxos`, `utxos`)**: Maintains O(1) per-address balance, received/spent totals, transaction counts, and UTXO counts alongside full reverse-chronological per-address transaction history (with streaming `/download/address/{addr}.csv` export) and the active UTXO set.
+- **Governance, Treasury & Reorg Undo (`treasury_events`, `vote_tallies`, `chart_daily`, `undo_log`)**: Indexes `TAdd`/`TSpend` treasury flows, consensus agenda vote tallies, daily chain series, and a rolling 200-block undo log for atomic reorgs and stakeholder regular-tree disapprovals.
+
+### Expected Mainnet Disk Footprint (~25–35 GB)
+
+| Path | Contents | Full Mainnet Size (~1.14M blocks) |
+| --- | --- | --- |
+| `blocks/blkNNNNN.dat` | Append-only 128 MiB LZ4-compressed raw consensus blocks | ~8–11 GB |
+| `chain.redb` | Verified headers + all B-tree transaction, spend, UTXO, address, staking, treasury & chart indexes | ~16–24 GB |
+| `crawler.redb` + `arti/` | P2P node state, geolocation cache, and embedded Tor directory cache | < 50 MB |
+
+### Why Footprint Is ~4–6× Smaller Than Legacy `dcrd` + `dcrdata`
+
+1. **One copy of raw transactions & scripts instead of three**: Legacy deployments stored chain data across `dcrd --txindex` (LevelDB), `dcrdata`'s BoltDB/SQLite stake database, and PostgreSQL relational tables + indexes + WAL (~140–180+ GB combined). Here, raw blocks (with all scripts and signatures) are stored once in LZ4 segment files, while `tx_loc` stores only a compact `postcard`-encoded pointer/summary and decompresses full transactions on demand.
+2. **Fixed-width binary keys instead of SQL tuple headers & ASCII strings**: Replaces PostgreSQL's 23-byte per-row `HeapTupleHeader`, MVCC metadata, 64-character hex hashes, and Base58 address strings across hundreds of millions of `vins`/`vouts`/`addresses` rows with fixed 21-byte binary `AddrKey`s (`1-byte tag + 20-byte hash160`), raw 36-byte `([u8; 32], u32)` outpoints, one net-delta row per `(addr_key, height, tree, tx_index) -> i64` in `addr_txs`, O(1) running `AddrTotals`, and immediate pruning of spent outputs from live `utxos` / `addr_utxos`.
+3. **In-process P2P decoding & batched `redb` transactions**: Parses Decred P2P wire messages directly in memory via `dcroxide` and commits 512-block IBD batches in single `redb` write transactions — eliminating `dcrd` JSON-RPC/WebSocket serialization, SQL parsing/planning overhead, and competing daemon caches.
+4. **Compile-time Askama SSR & lock-free `ArcSwap` hot state**: Compiles HTML templates directly into native Rust formatting, embeds static assets into the binary, and serves live sync and crawler snapshots through lock-free `ArcSwap` pointers.
+
 ## Workspace Layout
 
 | Crate | Responsibility |
