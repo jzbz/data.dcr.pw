@@ -25,6 +25,7 @@ pub const MAX_UNDO_DEPTH: u32 = 200;
 /// Schema version stored in `meta["schema_version"]`.
 const SCHEMA_VERSION: u32 = 1;
 const META_KEY_SCHEMA: &str = "schema_version";
+const META_KEY_NETWORK: &str = "network";
 const META_KEY_SUMMARY: &str = "chain_summary";
 
 // ── redb table definitions ───────────────────────────────────────────────────
@@ -108,9 +109,9 @@ impl ChainStore {
         let txn = self.db.begin_write()?;
         {
             let mut meta = txn.open_table(META)?;
-            let _ = txn.open_table(HEADERS_BY_HEIGHT)?;
+            let headers_tbl = txn.open_table(HEADERS_BY_HEIGHT)?;
             let _ = txn.open_table(HEADER_HEIGHT_BY_HASH)?;
-            let _ = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
             let _ = txn.open_table(HEIGHT_BY_HASH)?;
             let _ = txn.open_table(TX_LOC)?;
             let _ = txn.open_table(UTXOS)?;
@@ -123,15 +124,52 @@ impl ChainStore {
             let _ = txn.open_table(CHART_DAILY)?;
             let _ = txn.open_table(UNDO_LOG)?;
 
-            if let Some(existing) = meta.get(META_KEY_SCHEMA)? {
-                let ver: u32 = decode(existing.value())?;
+            let existing_ver = meta
+                .get(META_KEY_SCHEMA)?
+                .map(|v| decode::<u32>(v.value()))
+                .transpose()?;
+            if let Some(ver) = existing_ver {
                 if ver != SCHEMA_VERSION {
                     return Err(DbError::Invariant(format!(
                         "unsupported chain.redb schema version {ver} (expected {SCHEMA_VERSION})"
                     )));
                 }
+                let stored_net = meta
+                    .get(META_KEY_NETWORK)?
+                    .map(|v| decode::<DcrNetwork>(v.value()))
+                    .transpose()?;
+                if let Some(net) = stored_net {
+                    if net != self.network {
+                        return Err(DbError::Invariant(format!(
+                            "chain.redb was initialized for network {net}, refusing to open as {}",
+                            self.network
+                        )));
+                    }
+                } else {
+                    let expected_genesis = *self.network.params().genesis_hash.as_bytes();
+                    if let Some(raw_blk0) = blocks_tbl.get(0)? {
+                        let blk0: BlockMeta = decode(raw_blk0.value())?;
+                        if blk0.hash != expected_genesis {
+                            return Err(DbError::Invariant(format!(
+                                "chain.redb genesis block hash does not match network {}",
+                                self.network
+                            )));
+                        }
+                    }
+                    if let Some(raw_hdr0) = headers_tbl.get(0)? {
+                        let hdr0: HeaderMeta = decode(raw_hdr0.value())?;
+                        if hdr0.hash != expected_genesis {
+                            return Err(DbError::Invariant(format!(
+                                "chain.redb genesis header hash does not match network {}",
+                                self.network
+                            )));
+                        }
+                    }
+                    meta.insert(META_KEY_NETWORK, encode(&self.network)?.as_slice())?;
+                }
             } else {
                 meta.insert(META_KEY_SCHEMA, encode(&SCHEMA_VERSION)?.as_slice())?;
+                meta.insert(META_KEY_NETWORK, encode(&self.network)?.as_slice())?;
                 meta.insert(
                     META_KEY_SUMMARY,
                     encode(&ChainSummary::default())?.as_slice(),

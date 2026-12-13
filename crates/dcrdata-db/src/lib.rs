@@ -816,4 +816,26 @@ mod tests {
             50_0000_0000
         );
     }
+
+    #[test]
+    fn chain_store_rejects_reopening_on_mismatched_network() {
+        let dir = tempdir().unwrap();
+        {
+            let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+            let genesis = &DcrNetwork::Simnet.params().genesis_block;
+            store.connect_blocks_batch(&[(0, genesis)]).unwrap();
+        }
+
+        let err = match ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024) {
+            Ok(_) => panic!("opening a Simnet database as Mainnet must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("Simnet") || err.contains("simnet") || err.contains("network"),
+            "unexpected error message: {err}"
+        );
+
+        let reopened = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        assert_eq!(reopened.chain_summary().unwrap().indexed_height, Some(0));
+    }
 }
