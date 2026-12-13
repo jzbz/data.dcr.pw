@@ -86,12 +86,6 @@ fn u64_atoms_to_dcr(atoms: u64) -> f64 {
     (atoms as f64) / ATOMS_PER_DCR
 }
 
-fn fmt_dcr_plain(atoms: u64) -> String {
-    let whole = atoms / 100_000_000;
-    let frac = atoms % 100_000_000;
-    format!("{whole}.{frac:08}")
-}
-
 fn text_response(body: String) -> axum::response::Response {
     (
         [(
@@ -202,12 +196,10 @@ fn build_header_json(state: &AppState, meta: &BlockMeta, tip: u32) -> Map<String
 const fn dcrd_script_type_name(st: ScriptType) -> &'static str {
     match st {
         ScriptType::PubKeyHashEcdsaSecp256k1 => "pubkeyhash",
-        ScriptType::PubKeyHashEd25519 => "pubkeyalt",
-        ScriptType::PubKeyHashSchnorrSecp256k1 => "pubkeyhashalt",
+        ScriptType::PubKeyHashEd25519 | ScriptType::PubKeyHashSchnorrSecp256k1 => "pubkeyhashalt",
         ScriptType::ScriptHash => "scripthash",
-        ScriptType::PubKeyEcdsaSecp256k1
-        | ScriptType::PubKeyEd25519
-        | ScriptType::PubKeySchnorrSecp256k1 => "pubkey",
+        ScriptType::PubKeyEcdsaSecp256k1 => "pubkey",
+        ScriptType::PubKeyEd25519 | ScriptType::PubKeySchnorrSecp256k1 => "pubkeyalt",
         ScriptType::MultiSig => "multisig",
         ScriptType::NullData => "nulldata",
         ScriptType::StakeSubmissionPubKeyHash | ScriptType::StakeSubmissionScriptHash => {
@@ -217,7 +209,7 @@ const fn dcrd_script_type_name(st: ScriptType) -> &'static str {
         ScriptType::StakeRevocationPubKeyHash | ScriptType::StakeRevocationScriptHash => {
             "stakerevoke"
         }
-        ScriptType::StakeChangePubKeyHash | ScriptType::StakeChangeScriptHash => "stakechange",
+        ScriptType::StakeChangePubKeyHash | ScriptType::StakeChangeScriptHash => "sstxchange",
         ScriptType::TreasuryAdd => "treasuryadd",
         ScriptType::TreasuryGenPubKeyHash | ScriptType::TreasuryGenScriptHash => "treasurygen",
         ScriptType::NonStandard => "nonstandard",
@@ -274,8 +266,16 @@ fn build_script_pub_key_json(state: &AppState, version: u16, pk_script: &[u8]) -
     Value::Object(spk)
 }
 
-fn tx_type_label(kind: TxKind) -> &'static str {
-    kind.label()
+const fn dcrdata_tx_type_name(kind: TxKind) -> &'static str {
+    match kind {
+        TxKind::Regular | TxKind::Coinbase => "regular",
+        TxKind::Ticket => "ticket",
+        TxKind::Vote => "vote",
+        TxKind::Revocation => "revocation",
+        TxKind::TreasuryBase => "treasurybase",
+        TxKind::TreasuryAdd => "treasury add",
+        TxKind::TreasurySpend => "treasury spend",
+    }
 }
 
 fn tx_tree_for_kind(kind: TxKind) -> i8 {
@@ -520,10 +520,16 @@ pub async fn dcrdata_block_tx_by_hash(
     build_block_tx_response(&state, &meta)
 }
 
-/// `GET /api/tx/{txid}` — Go `dcrdata` `apitypes.Tx` JSON.
+#[derive(Deserialize, Default)]
+pub struct DcrdataTxQuery {
+    spends: Option<bool>,
+}
+
+/// `GET /api/tx/{txid}` — Go `dcrdata` `apitypes.Tx` JSON (supports `?spends=true`).
 pub async fn dcrdata_tx(
     State(state): State<AppState>,
     Path(txid_str): Path<String>,
+    Query(q): Query<DcrdataTxQuery>,
 ) -> axum::response::Response {
     let Some(txid) = parse_exact_hash(&txid_str) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid txid");
@@ -532,7 +538,7 @@ pub async fn dcrdata_tx(
         return json_error(StatusCode::NOT_FOUND, "transaction not found");
     };
 
-    let (tx, tree, kind, confirmations, block_obj) = match resolved {
+    let (tx, is_confirmed, tree, kind, confirmations, block_obj) = match resolved {
         ResolvedTx::Confirmed {
             loc,
             tx,
@@ -548,7 +554,14 @@ pub async fn dcrdata_tx(
                     "blocktime": bm.time,
                 })
             });
-            (tx, loc.tree as i8, loc.tx_kind, confirmations, block_info)
+            (
+                tx,
+                true,
+                loc.tree as i8,
+                loc.tx_kind,
+                confirmations,
+                block_info,
+            )
         }
         ResolvedTx::Unconfirmed {
             tx,
@@ -567,8 +580,38 @@ pub async fn dcrdata_tx(
                     "blocktime": bm.time,
                 })
             });
-            (tx, tx_tree_for_kind(kind), kind, confirmations, block_info)
+            (
+                tx,
+                false,
+                tx_tree_for_kind(kind),
+                kind,
+                confirmations,
+                block_info,
+            )
         }
+    };
+
+    let spends_map: Vec<Option<(Hash, u32)>> = if q.spends == Some(true) && is_confirmed {
+        let raw_spends = state
+            .store
+            .get_spent_by_outputs(&txid, tx.tx_out.len() as u32)
+            .unwrap_or_default();
+        let spend_txids: Vec<Hash> = raw_spends
+            .iter()
+            .filter_map(|opt| opt.map(|(h, _)| h))
+            .collect();
+        let valid_spends: HashMap<Hash, bool> = spend_txids
+            .iter()
+            .copied()
+            .zip(state.store.get_tx_locs(&spend_txids).unwrap_or_default())
+            .map(|(h, loc_opt)| (h, loc_opt.is_some_and(|l| !l.disapproved)))
+            .collect();
+        raw_spends
+            .into_iter()
+            .map(|opt| opt.filter(|(h, _)| valid_spends.get(h).copied().unwrap_or(false)))
+            .collect()
+    } else {
+        Vec::new()
     };
 
     let vins: Vec<Value> = tx
@@ -610,12 +653,24 @@ pub async fn dcrdata_tx(
         .iter()
         .enumerate()
         .map(|(n, o)| {
-            json!({
-                "value": atoms_to_dcr(o.value),
-                "n": n,
-                "version": o.version,
-                "scriptPubKey": build_script_pub_key_json(&state, o.version, &o.pk_script),
-            })
+            let mut vout_obj = Map::new();
+            vout_obj.insert("value".into(), json!(atoms_to_dcr(o.value)));
+            vout_obj.insert("n".into(), json!(n));
+            vout_obj.insert("version".into(), json!(o.version));
+            vout_obj.insert(
+                "scriptPubKey".into(),
+                build_script_pub_key_json(&state, o.version, &o.pk_script),
+            );
+            if let Some(Some((sh, vin_idx))) = spends_map.get(n) {
+                vout_obj.insert(
+                    "spend".into(),
+                    json!({
+                        "hash": sh.to_string(),
+                        "vin_index": vin_idx,
+                    }),
+                );
+            }
+            Value::Object(vout_obj)
         })
         .collect();
 
@@ -626,7 +681,7 @@ pub async fn dcrdata_tx(
     out.insert("locktime".into(), json!(tx.lock_time));
     out.insert("expiry".into(), json!(tx.expiry));
     out.insert("tree".into(), json!(tree));
-    out.insert("type".into(), json!(tx_type_label(kind)));
+    out.insert("type".into(), json!(dcrdata_tx_type_name(kind)));
     out.insert("confirmations".into(), json!(confirmations));
     if let Some(blk) = block_obj {
         out.insert("block".into(), blk);
@@ -638,6 +693,39 @@ pub async fn dcrdata_tx(
 }
 
 // ── BitPay Insight `/insight/api/*` Compatibility Handlers ───────────────────
+
+/// `GET /insight/api/addr/{address}` — Go `dcrdata` `InsightAddressInfo` summary JSON.
+pub async fn insight_addr_info(
+    State(state): State<AppState>,
+    Path(addr_str): Path<String>,
+) -> axum::response::Response {
+    let Ok(addr) = decode_address_v0(&addr_str, state.network.params()) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid Decred address");
+    };
+    let canonical_addr = addr.encode();
+    let key = AddrKey::from_address(&addr);
+    let totals = state
+        .store
+        .get_addr_summary(&key)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    Json(json!({
+        "addrStr": canonical_addr,
+        "balance": u64_atoms_to_dcr(totals.balance_atoms),
+        "balanceSat": totals.balance_atoms,
+        "totalReceived": u64_atoms_to_dcr(totals.received_atoms),
+        "totalReceivedSat": totals.received_atoms,
+        "totalSent": u64_atoms_to_dcr(totals.spent_atoms),
+        "totalSentSat": totals.spent_atoms,
+        "unconfirmedBalance": 0.0,
+        "unconfirmedBalanceSat": 0,
+        "unconfirmedTxApperances": 0,
+        "txApperances": totals.tx_count,
+    }))
+    .into_response()
+}
 
 /// `GET /insight/api/addr/{address}/{command}` — dispatches `utxo`, `balance`,
 /// `totalReceived`, `totalSent`, and `unconfirmedBalance`.
@@ -686,30 +774,44 @@ pub async fn insight_addr_command(
                 .list_addr_utxos(&key, MAX_INSIGHT_UTXOS)
                 .unwrap_or_default();
             let tip = indexed_tip(&state).unwrap_or(0);
-            let mut tx_cache: HashMap<Hash, Option<(TxLoc, MsgTx)>> = HashMap::new();
-            let mut block_cache: HashMap<u32, Option<BlockMeta>> = HashMap::new();
+            let txids: Vec<Hash> = raw_utxos.iter().map(|(h, _, _)| *h).collect();
+            let locs = state.store.get_tx_locs(&txids).unwrap_or_default();
+            let mut block_cache: HashMap<
+                u32,
+                (Option<BlockMeta>, Option<dcroxide_wire::MsgBlock>),
+            > = HashMap::new();
             let mut items = Vec::with_capacity(raw_utxos.len());
 
-            for (txid, vout, value_atoms) in raw_utxos {
-                let entry = tx_cache
-                    .entry(txid)
-                    .or_insert_with(|| state.store.read_tx(&txid).ok().flatten());
-                let Some((loc, tx)) = entry.as_ref() else {
+            for ((txid, vout, value_atoms), loc_opt) in raw_utxos.into_iter().zip(locs) {
+                let Some(loc) = loc_opt else {
                     continue;
                 };
                 if loc.disapproved {
                     continue;
                 }
+                let (bm_opt, blk_opt) = block_cache.entry(loc.height).or_insert_with(|| {
+                    let bm = state.store.get_block_meta(loc.height).ok().flatten();
+                    let blk = state.store.read_block(loc.height).ok().flatten();
+                    (bm, blk)
+                });
+                let Some(blk) = blk_opt.as_ref() else {
+                    continue;
+                };
+                let tree_slice = if loc.tree == 0 {
+                    &blk.transactions
+                } else {
+                    &blk.stransactions
+                };
+                let Some(tx) = tree_slice.get(loc.tx_index as usize) else {
+                    continue;
+                };
                 let Some(tx_out) = tx.tx_out.get(vout as usize) else {
                     continue;
                 };
                 if tx_out.version != 0 {
                     continue;
                 }
-                let bm = block_cache
-                    .entry(loc.height)
-                    .or_insert_with(|| state.store.get_block_meta(loc.height).ok().flatten());
-                let (ts, block_hash) = bm.as_ref().map_or_else(
+                let (ts, block_hash) = bm_opt.as_ref().map_or_else(
                     || (0_u32, String::new()),
                     |m| (m.time, Hash(m.hash).to_string()),
                 );
@@ -751,57 +853,76 @@ pub async fn insight_tx(
         return json_error(StatusCode::NOT_FOUND, "transaction not found");
     };
 
-    let (tx, is_confirmed, confirmations, block_hash, block_height, tx_time, total_in, total_out, fee) =
-        match resolved {
-            ResolvedTx::Confirmed {
-                loc,
+    let (
+        tx,
+        kind,
+        is_confirmed,
+        confirmations,
+        block_hash,
+        block_height,
+        tx_time,
+        total_in,
+        total_out,
+        fee,
+    ) = match resolved {
+        ResolvedTx::Confirmed {
+            loc,
+            tx,
+            block_meta,
+            confirmations,
+        } => {
+            let (bh, bt) = block_meta.map_or_else(
+                || (None, 0_u64),
+                |m| (Some(Hash(m.hash).to_string()), u64::from(m.time)),
+            );
+            (
                 tx,
-                block_meta,
+                loc.tx_kind,
+                true,
                 confirmations,
-            } => {
-                let (bh, bt) = block_meta.map_or_else(
-                    || (None, 0_u64),
-                    |m| (Some(Hash(m.hash).to_string()), u64::from(m.time)),
-                );
-                (
-                    tx,
-                    true,
-                    confirmations,
-                    bh,
-                    i64::from(loc.height),
-                    bt,
-                    loc.total_in_atoms,
-                    loc.total_out_atoms,
-                    loc.fee_atoms,
-                )
-            }
-            ResolvedTx::Unconfirmed {
+                bh,
+                i64::from(loc.height),
+                bt,
+                loc.total_in_atoms,
+                loc.total_out_atoms,
+                loc.fee_atoms,
+            )
+        }
+        ResolvedTx::Unconfirmed {
+            tx,
+            kind,
+            first_seen,
+            total_in_atoms,
+            total_out_atoms,
+            fee_atoms,
+            confirmations,
+            block_meta,
+            ..
+        } => {
+            let (bh, height, bt) = block_meta.map_or_else(
+                || (None, -1_i64, first_seen),
+                |m| {
+                    (
+                        Some(Hash(m.hash).to_string()),
+                        i64::from(m.height),
+                        u64::from(m.time),
+                    )
+                },
+            );
+            (
                 tx,
-                first_seen,
+                kind,
+                false,
+                confirmations,
+                bh,
+                height,
+                bt,
                 total_in_atoms,
                 total_out_atoms,
                 fee_atoms,
-                confirmations,
-                block_meta,
-                ..
-            } => {
-                let (bh, height, bt) = block_meta.map_or_else(
-                    || (None, -1_i64, first_seen),
-                    |m| (Some(Hash(m.hash).to_string()), i64::from(m.height), u64::from(m.time)),
-                );
-                (
-                    tx,
-                    false,
-                    confirmations,
-                    bh,
-                    height,
-                    bt,
-                    total_in_atoms,
-                    total_out_atoms,
-                    fee_atoms,
-                )
-            }
-        };
+            )
+        }
+    };
 
     // Resolve forward spends for confirmed outputs in one batch.
     let spent_info: Vec<Option<(Hash, u32)>> = if is_confirmed {
@@ -892,9 +1013,8 @@ pub async fn insight_tx(
                 },
                 None => (Value::Null, Value::Null, Value::Null),
             };
-            let atoms = o.value.max(0) as u64;
             json!({
-                "value": fmt_dcr_plain(atoms),
+                "value": atoms_to_dcr(o.value),
                 "n": n,
                 "version": o.version,
                 "scriptPubKey": build_script_pub_key_json(&state, o.version, &o.pk_script),
@@ -910,6 +1030,12 @@ pub async fn insight_tx(
     out.insert("version".into(), json!(tx.version));
     out.insert("locktime".into(), json!(tx.lock_time));
     out.insert("expiry".into(), json!(tx.expiry));
+    if kind == TxKind::Coinbase {
+        out.insert("isCoinBase".into(), json!(true));
+    }
+    if kind == TxKind::TreasuryBase {
+        out.insert("isTreasurybase".into(), json!(true));
+    }
     out.insert("size".into(), json!(tx.serialize_size()));
     out.insert("confirmations".into(), json!(confirmations));
     out.insert(

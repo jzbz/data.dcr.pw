@@ -92,6 +92,10 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/api/tx/{txid}", get(compat::dcrdata_tx))
         // BitPay Insight compatibility API (/insight/api/*)
         .route(
+            "/insight/api/addr/{address}",
+            get(compat::insight_addr_info),
+        )
+        .route(
             "/insight/api/addr/{address}/{command}",
             get(compat::insight_addr_command),
         )
@@ -1490,6 +1494,7 @@ mod tests {
         .unwrap();
         assert_eq!(tx_json["confirmations"].as_i64(), Some(2));
         assert_eq!(tx_json["tree"].as_i64(), Some(0));
+        assert_eq!(tx_json["type"].as_str(), Some("regular"));
         assert_eq!(tx_json["vout"][0]["version"].as_u64(), Some(0));
         assert_eq!(tx_json["vout"][1]["version"].as_u64(), Some(0));
         assert_eq!(
@@ -1501,7 +1506,49 @@ mod tests {
             Some("OP_RETURN deadbeef")
         );
 
-        // 5. Insight /insight/api/addr/{address}/{balance,utxo}, /tx, /rawtx, /estimatefee, /tx/send
+        // Optional ?spends=true on /api/tx/{txid}
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tx/{}?spends=true", cb1.tx_hash()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cb_spends: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cb_spends["vout"][0]["spend"]["hash"].as_str(),
+            Some(spend1.tx_hash().to_string().as_str())
+        );
+        assert_eq!(cb_spends["vout"][0]["spend"]["vin_index"].as_u64(), Some(0));
+
+        // 5. Insight /insight/api/addr/{address}, /{balance,utxo}, /tx, /rawtx, /estimatefee, /tx/send
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/insight/api/addr/{alice}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let addr_info: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(addr_info["balanceSat"].as_u64(), Some(2_999_990_000));
         let resp = app
             .clone()
             .oneshot(
@@ -1564,6 +1611,8 @@ mod tests {
             cb_insight["vout"][0]["spentTxId"].as_str(),
             Some(spend1.tx_hash().to_string().as_str())
         );
+        assert_eq!(cb_insight["isCoinBase"].as_bool(), Some(true));
+        assert_eq!(cb_insight["vout"][0]["value"].as_f64(), Some(30.0));
         assert_eq!(cb_insight["vout"][0]["spentIndex"].as_u64(), Some(0));
         assert_eq!(cb_insight["vout"][0]["spentHeight"].as_i64(), Some(1));
 
@@ -1584,6 +1633,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
+        assert_eq!(spend_insight["vout"][0]["value"].as_f64(), Some(29.9999));
         assert!(spend_insight["vout"][0]["spentTxId"].is_null());
 
         let resp = app
