@@ -594,7 +594,7 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
         let bhash = bmeta.as_ref().map(|m| Hash(m.hash).to_string());
         let btime = bmeta.map_or_else(|| "—".into(), |m| fmt_utc(u64::from(m.time)));
         (
-            true,
+            !loc.disapproved,
             Some(loc.height),
             bhash,
             btime,
@@ -647,7 +647,11 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
         .ok()
         .and_then(|s| s.indexed_height)
         .unwrap_or(0);
-    let confirmations = block_height.map_or(0, |h| tip.saturating_sub(h).saturating_add(1));
+    let confirmations = if confirmed {
+        block_height.map_or(0, |h| tip.saturating_sub(h).saturating_add(1))
+    } else {
+        0
+    };
 
     let inputs: Vec<TxInputRow> = tx
         .tx_in

@@ -909,4 +909,167 @@ mod tests {
         assert_eq!(cols[4], "150000000000");
         assert_eq!(cols[5], "+1500.00000000");
     }
+
+    #[tokio::test]
+    async fn disapproved_regular_tx_reports_unconfirmed_and_not_unspent() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let genesis = &DcrNetwork::Mainnet.params().genesis_block;
+
+        let cb1 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![1, 2, 3, 4],
+            }],
+            tx_out: vec![TxOut {
+                value: 3_000_000_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let cb1_txid = cb1.tx_hash().to_string();
+        let blk1 = MsgBlock {
+            header: BlockHeader {
+                version: 1,
+                prev_block: genesis.block_hash(),
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits: 0x0001,
+                final_state: [0; 6],
+                voters: 0,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 0,
+                bits: 0x1d00_ffff,
+                sbits: 200_000_000,
+                height: 1,
+                size: 0,
+                timestamp: genesis.header.timestamp + 300,
+                nonce: 1,
+                extra_data: [0; 32],
+                stake_version: 0,
+            },
+            transactions: vec![cb1],
+            stransactions: Vec::new(),
+        };
+        let cb2 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 2_000_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![2, 2, 3, 4],
+            }],
+            tx_out: vec![TxOut {
+                value: 2_000_000_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let blk2 = MsgBlock {
+            header: BlockHeader {
+                version: 1,
+                prev_block: blk1.block_hash(),
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits: 0x0000, // Disapproves blk1's regular tree
+                final_state: [0; 6],
+                voters: 5,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 0,
+                bits: 0x1d00_ffff,
+                sbits: 200_000_000,
+                height: 2,
+                size: 0,
+                timestamp: genesis.header.timestamp + 600,
+                nonce: 2,
+                extra_data: [0; 32],
+                stake_version: 0,
+            },
+            transactions: vec![cb2],
+            stransactions: Vec::new(),
+        };
+        store
+            .connect_blocks_batch(&[(0, genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        let app = build_router(test_state(
+            store,
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+        ));
+
+        let api_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/tx/{cb1_txid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_resp.status(), StatusCode::OK);
+        let api_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(api_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(api_json["disapproved"].as_bool(), Some(true));
+        assert_eq!(
+            api_json["confirmed"].as_bool(),
+            Some(false),
+            "disapproved regular tx must not report confirmed=true"
+        );
+
+        let html_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/tx/{cb1_txid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(html_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !html.contains(">Unspent<"),
+            "disapproved regular tx outputs must not render Unspent badges"
+        );
+        assert!(
+            !html.contains(">conf<"),
+            "disapproved regular tx must not display positive confirmation count"
+        );
+    }
 }

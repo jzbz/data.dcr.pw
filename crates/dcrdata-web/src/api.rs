@@ -269,7 +269,7 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
         });
         return Json(json!({
             "txid": txid.to_string(),
-            "confirmed": true,
+            "confirmed": !loc.disapproved,
             "block_height": loc.height,
             "tree": if loc.tree == 0 { "regular" } else { "stake" },
             "tx_index": loc.tx_index,

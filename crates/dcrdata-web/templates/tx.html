@@ -19,7 +19,9 @@
   <div class="kpi">
     <div class="label">Status</div>
     <div class="value">
-      {% if confirmed %}
+      {% if disapproved %}
+        Disapproved
+      {% else if confirmed %}
         {{ confirmations|commas }} <span class="text-muted" style="font-size:13px">conf</span>
       {% else %}
         Unconfirmed
@@ -124,7 +126,9 @@
           <td><span class="badge">{{ out.script_kind }}</span></td>
           <td class="num">{{ out.value_dcr }}</td>
           <td class="mono">
-            {% if let Some(stx) = out.spent_by %}
+            {% if disapproved %}
+              <span class="badge badge-rose">Disapproved</span>
+            {% else if let Some(stx) = out.spent_by %}
               <a class="link" href="/tx/{{ stx }}">Spent ({% if let Some(s) = out.spent_by_short %}{{ s }}{% endif %})</a>
             {% else %}
               <span class="badge badge-teal">Unspent</span>
