@@ -115,6 +115,42 @@
       ty = Math.min(0, Math.max(H - H * k, ty));
     }
 
+    const markers = nodes.map((n) => {
+      const color = n.net_type === 'ipv6' ? VIOLET : (n.is_full_node ? TEAL : BLUE);
+      const g = document.createElementNS(NS, 'g');
+      g.style.cursor = 'pointer';
+
+      const halo = document.createElementNS(NS, 'circle');
+      halo.setAttribute('r', solo ? '11' : '6.5');
+      halo.setAttribute('fill', color);
+      halo.setAttribute('fill-opacity', '0.24');
+      g.appendChild(halo);
+
+      const dot = document.createElementNS(NS, 'circle');
+      dot.setAttribute('r', solo ? '4.5' : '3');
+      dot.setAttribute('fill', color);
+      g.appendChild(dot);
+
+      const m = { bx: baseX(n.lon), by: baseY(n.lat), sx: 0, sy: 0, g, halo, dot };
+      g.addEventListener('mouseenter', () => {
+        const loc = [n.city, n.country_name].filter(Boolean).join(', ') || 'Unknown location';
+        const role = n.is_full_node ? 'Full Node' : 'Peer';
+        tip.innerHTML = `<div class="mono" style="font-weight:600">${esc(n.key)}</div>` +
+          `<div style="color:var(--muted)">${esc(loc)} · ${esc(role)}</div>` +
+          `<div class="mono" style="font-size:11px;margin-top:2px">${esc(n.user_agent || 'Unknown')} · ${Number(n.latency_ms).toLocaleString('en-US')}ms</div>`;
+        tip.hidden = false;
+        tip.style.left = Math.min(W - 240, Math.max(10, m.sx + 12)) + 'px';
+        tip.style.top = Math.min(H - 80, Math.max(10, m.sy - 20)) + 'px';
+      }, { signal });
+      g.addEventListener('mouseleave', () => { tip.hidden = true; }, { signal });
+      g.addEventListener('click', () => {
+        window.location.href = '/map/node/' + encodeURIComponent(n.key);
+      }, { signal });
+
+      svg.appendChild(g);
+      return m;
+    });
+
     function draw() {
       clamp();
       ctx.clearRect(0, 0, W, H);
@@ -129,47 +165,23 @@
         ctx.fill();
       }
 
-      svg.innerHTML = '';
-      for (const n of nodes) {
-        const sx = baseX(n.lon) * k + tx;
-        const sy = baseY(n.lat) * k + ty;
-        if (sx < -12 || sx > W + 12 || sy < -12 || sy > H + 12) continue;
-
-        const color = n.net_type === 'ipv6' ? VIOLET : (n.is_full_node ? TEAL : BLUE);
-        const g = document.createElementNS(NS, 'g');
-        g.style.cursor = 'pointer';
-
-        const halo = document.createElementNS(NS, 'circle');
-        halo.setAttribute('cx', sx.toFixed(1));
-        halo.setAttribute('cy', sy.toFixed(1));
-        halo.setAttribute('r', solo ? '11' : '6.5');
-        halo.setAttribute('fill', color);
-        halo.setAttribute('fill-opacity', '0.24');
-        g.appendChild(halo);
-
-        const dot = document.createElementNS(NS, 'circle');
-        dot.setAttribute('cx', sx.toFixed(1));
-        dot.setAttribute('cy', sy.toFixed(1));
-        dot.setAttribute('r', solo ? '4.5' : '3');
-        dot.setAttribute('fill', color);
-        g.appendChild(dot);
-
-        g.addEventListener('mouseenter', () => {
-          const loc = [n.city, n.country_name].filter(Boolean).join(', ') || 'Unknown location';
-          const role = n.is_full_node ? 'Full Node' : 'Peer';
-          tip.innerHTML = `<div class="mono" style="font-weight:600">${esc(n.key)}</div>` +
-            `<div style="color:var(--muted)">${esc(loc)} · ${esc(role)}</div>` +
-            `<div class="mono" style="font-size:11px;margin-top:2px">${esc(n.user_agent || 'Unknown')} · ${Number(n.latency_ms).toLocaleString('en-US')}ms</div>`;
-          tip.hidden = false;
-          tip.style.left = Math.min(W - 240, Math.max(10, sx + 12)) + 'px';
-          tip.style.top = Math.min(H - 80, Math.max(10, sy - 20)) + 'px';
-        }, { signal });
-        g.addEventListener('mouseleave', () => { tip.hidden = true; }, { signal });
-        g.addEventListener('click', () => {
-          window.location.href = '/map/node/' + encodeURIComponent(n.key);
-        }, { signal });
-
-        svg.appendChild(g);
+      for (let i = 0; i < markers.length; i++) {
+        const m = markers[i];
+        const sx = m.bx * k + tx;
+        const sy = m.by * k + ty;
+        m.sx = sx;
+        m.sy = sy;
+        if (sx < -12 || sx > W + 12 || sy < -12 || sy > H + 12) {
+          m.g.style.display = 'none';
+          continue;
+        }
+        m.g.style.display = '';
+        const cx = sx.toFixed(1);
+        const cy = sy.toFixed(1);
+        m.halo.setAttribute('cx', cx);
+        m.halo.setAttribute('cy', cy);
+        m.dot.setAttribute('cx', cx);
+        m.dot.setAttribute('cy', cy);
       }
     }
 
