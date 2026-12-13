@@ -33,7 +33,7 @@
 <div class="shell">
   <aside class="sidebar">
     <a class="brand" href="/">
-      <img class="mark" src="{{ chrome.logo_url }}" alt="Decred" width="34" height="34">
+      <img class="mark" src="{{ chrome.logo_url }}" alt="Decred" width="38" height="38">
       <div>
         <span class="name">data.dcr.pw</span>
         <span class="sub">Decred {{ chrome.net_name }}</span>
@@ -90,14 +90,20 @@
         <svg viewBox="0 0 24 24" fill="none" stroke-width="2"><path d="M8 9l-3 3 3 3"/><path d="M16 9l3 3-3 3"/><path d="M13 6l-2 12"/></svg>
         <span>HTTP API</span>
       </a>
+      <a href="https://docs.dcr.pw/" target="_blank" rel="noopener">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        <span>Docs</span>
+        <svg class="nav-ext" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
+      </a>
     </nav>
 
-    <a class="run-node" href="https://docs.decred.org/wallets/dcrd-setup/" target="_blank" rel="noopener">
+    <a class="run-node" href="https://dcr.pw/" target="_blank" rel="noopener"
+       aria-label="Run a Decred node — opens dcr.pw in a new tab">
       <div class="run-node-top">
-        <span class="run-node-title">Run a Decred Node</span>
-        <svg class="ext" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>
+        <span class="run-node-title">Run a node</span>
+        <svg class="ext" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
       </div>
-      <p class="run-node-sub">Strengthen Decred's P2P network by running your own validating full node.</p>
+      <p class="run-node-sub">Strengthen the network &mdash; one command on dcr.pw</p>
     </a>
 
     <div class="node-status">
@@ -108,6 +114,7 @@
       <div class="row"><span>Indexed</span><span class="v">{{ chrome.tip_height }}</span></div>
       <div class="row"><span>Headers</span><span class="v">{{ chrome.header_height }}</span></div>
       <div class="row"><span>Peers</span><span class="v">{{ chrome.peer_count|commas }}</span></div>
+      <div class="row"><span>dcrdata</span><span class="v">v{{ chrome.version }}</span></div>
     </div>
   </aside>
 
@@ -132,24 +139,36 @@
     <footer class="colophon">
       <div class="colophon-inner">
         <div class="colophon-brand">
-          <img class="colophon-logo" src="{{ chrome.logo_url }}" alt="" width="22" height="22">
+          <img class="colophon-logo" src="{{ chrome.logo_url }}" alt="" width="24" height="24">
           <span class="colophon-name">data.dcr.pw</span>
           <p>Pure-Rust Decred block explorer and P2P network map · v{{ chrome.version }}</p>
         </div>
-        <nav class="colophon-links" aria-label="External resources">
-          <a href="https://decred.org" target="_blank" rel="noopener">
-            decred.org
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>
+        <nav class="colophon-links" aria-label="Elsewhere">
+          <a href="/api">API</a>
+          <a href="https://dcr.pw/" target="_blank" rel="noopener">
+            dcr.pw
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
           </a>
-          <a href="https://docs.decred.org" target="_blank" rel="noopener">
-            Docs
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>
+          <a href="https://docs.dcr.pw/" target="_blank" rel="noopener">
+            docs.dcr.pw
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+          </a>
+          <a href="https://decred.org/" target="_blank" rel="noopener">
+            decred.org
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+          </a>
+          <a href="https://github.com/jzbz/dcroxide" target="_blank" rel="noopener">
+            dcroxide
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
           </a>
           <a href="https://github.com/jzbz/data.dcr.pw" target="_blank" rel="noopener">
             GitHub
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
           </a>
-          <a href="/api">HTTP API</a>
+          <a href="https://jz.bz/" target="_blank" rel="noopener">
+            jz
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+          </a>
         </nav>
       </div>
     </footer>

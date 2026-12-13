@@ -216,6 +216,29 @@ mod tests {
             r#"property="og:image" content="https://data.dcr.pw/public/images/og-card.png?v="#
         ));
         assert!(html.contains(r#"name="twitter:card" content="summary_large_image""#));
+        assert!(html.contains(r#"href="https://docs.dcr.pw/""#));
+        assert!(html.contains(r#"href="https://dcr.pw/""#));
+
+        // Verify rounded logo styling is embedded in main.css.
+        let css_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/public/css/main.css")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let css = String::from_utf8(
+            axum::body::to_bytes(css_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(css.contains("border-radius: 11px;"));
+        assert!(css.contains("border-radius: 4px;"));
 
         // Short hex strings must never be parsed as left-padded hashes.
         for bad in ["/block/deadbeef", "/api/v1/block/deadbeef", "/tx/deadbeef"] {
