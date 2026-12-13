@@ -563,7 +563,7 @@ async fn probe_node(
 
     let latency_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
     let pv = conn.peer_version();
-    let user_agent = pv.user_agent.clone();
+    let user_agent = dcrdata_sync::sanitize_peer_str(&pv.user_agent, 128);
     let protocol_version = pv.protocol_version;
     let services = pv.services.0;
     let has_node_network = pv.services.has(ServiceFlag::NODE_NETWORK);

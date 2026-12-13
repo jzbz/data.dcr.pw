@@ -49,6 +49,15 @@ impl ConnectedPeerInfo {
     }
 }
 
+/// Sanitizes an untrusted peer or external string by replacing control characters (`\n`, `\r`,
+/// `\x1b`, etc.) with `'?'` and clamping length to `max_chars` Unicode scalar values.
+pub fn sanitize_peer_str(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .take(max_chars)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 /// Parses a `dcrseeder` HTTPS `/api/addrs` response body (stream of concatenated JSON objects
 /// `{"host": "<ip>:<port>", "services": <u64>}`) into routable socket addresses.
 pub fn parse_seeder_response(body: &[u8]) -> Vec<SocketAddr> {

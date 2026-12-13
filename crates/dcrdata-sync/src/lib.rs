@@ -39,7 +39,8 @@ pub use mempool::{
 };
 pub use peer_pool::{
     ConnectedPeerInfo, connect_best_full_node, connect_peer, discover_candidates,
-    is_routable_clearnet, parse_seeder_response, query_https_seeders, sync_peer_config,
+    is_routable_clearnet, parse_seeder_response, query_https_seeders, sanitize_peer_str,
+    sync_peer_config,
 };
 pub use wire_io::{
     AsyncStream, BoxedStream, PeerConfig, PeerConnection, net_addr_to_socket, socket_to_net_addr,
