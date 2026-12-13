@@ -843,4 +843,109 @@ mod tests {
             vec!["95.179.153.189:9108".parse::<SocketAddr>().unwrap()]
         );
     }
+
+    #[tokio::test]
+    async fn sync_blocks_returns_err_when_workers_fail_before_target_height() {
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let net = network.currency_net();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap());
+        let genesis = &network.params().genesis_block;
+
+        let coinbase = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![1, 2, 3, 4],
+            }],
+            tx_out: vec![TxOut {
+                value: 3_000_000_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let blk1 = mine_simnet_block(
+            genesis.block_hash(),
+            1,
+            genesis.header.timestamp + 60,
+            vec![coinbase],
+            Vec::new(),
+        );
+        let blk1_hdr = blk1.header;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                        return;
+                    };
+                    let reply_ver = Message::Version(MsgVersion {
+                        protocol_version: PROTOCOL_VERSION as i32,
+                        services: ServiceFlag::NODE_NETWORK,
+                        timestamp: v.timestamp,
+                        addr_you: NetAddress::default(),
+                        addr_me: NetAddress::default(),
+                        nonce: v.nonce.wrapping_add(1),
+                        user_agent: "/mock-dcrd:2.0.0/".into(),
+                        last_block: 1,
+                        disable_relay_tx: false,
+                    });
+                    write_wire_msg(&mut sock, &reply_ver, net).await;
+                    write_wire_msg(&mut sock, &Message::VerAck, net).await;
+
+                    let mut sent_hdr = false;
+                    while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                        match msg {
+                            Message::GetHeaders(_) => {
+                                let headers = if sent_hdr {
+                                    Vec::new()
+                                } else {
+                                    sent_hdr = true;
+                                    vec![blk1_hdr]
+                                };
+                                write_wire_msg(
+                                    &mut sock,
+                                    &Message::Headers(MsgHeaders { headers }),
+                                    net,
+                                )
+                                .await;
+                            }
+                            Message::GetData(_) => {
+                                // Drop TCP connection instead of serving block 1.
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = SyncConfig::for_network(network);
+        cfg.connect_peers = vec![peer_addr];
+        cfg.blocks.workers = 1;
+        cfg.blocks.peer_timeout = Duration::from_secs(2);
+
+        let (engine, _status) = SyncEngine::new(Arc::clone(&store), cfg);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let res = engine.sync_once(&stop_rx).await;
+        assert!(
+            res.is_err(),
+            "sync_once must return Err when block workers fail before target_height, got {res:?}"
+        );
+    }
 }

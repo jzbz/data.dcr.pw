@@ -390,6 +390,13 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
         let _ = h.await;
     }
 
+    if !*shutdown.borrow() && next_height <= target_height {
+        return Err(SyncError::Protocol(format!(
+            "block download workers exited before reaching target height {target_height} (stopped at {})",
+            next_height.saturating_sub(1)
+        )));
+    }
+
     Ok(indexed_count)
 }
 
