@@ -807,4 +807,106 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(broadcaster.get_queued(&valid_tx.tx_hash()).is_some());
     }
+
+    #[tokio::test]
+    async fn download_csv_keeps_six_columns_for_amounts_over_one_thousand_dcr() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let genesis = &DcrNetwork::Mainnet.params().genesis_block;
+        let hash20 = [0x55; 20];
+        let alice =
+            new_address_pub_key_hash_ecdsa_secp256k1_v0(&hash20, DcrNetwork::Mainnet.params())
+                .unwrap()
+                .encode();
+        let mut p2pkh = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+        p2pkh.extend_from_slice(&hash20);
+        p2pkh.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+
+        let cb = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 150_000_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![1, 2, 3, 4],
+            }],
+            tx_out: vec![TxOut {
+                value: 150_000_000_000, // 1,500.00000000 DCR
+                version: 0,
+                pk_script: p2pkh,
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let blk1 = MsgBlock {
+            header: BlockHeader {
+                version: 1,
+                prev_block: genesis.block_hash(),
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits: 0x0001,
+                final_state: [0; 6],
+                voters: 0,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 0,
+                bits: 0x1d00_ffff,
+                sbits: 200_000_000,
+                height: 1,
+                size: 0,
+                timestamp: genesis.header.timestamp + 300,
+                nonce: 1,
+                extra_data: [0; 32],
+                stake_version: 0,
+            },
+            transactions: vec![cb],
+            stransactions: Vec::new(),
+        };
+        store
+            .connect_blocks_batch(&[(0, genesis), (1, &blk1)])
+            .unwrap();
+
+        let app = build_router(test_state(
+            store,
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+        ));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/download/address/{alice}.csv"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let csv = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 2, "expected header + 1 row: {csv}");
+        for line in &lines {
+            assert_eq!(
+                line.split(',').count(),
+                6,
+                "CSV row split into != 6 columns due to unquoted comma: {line}"
+            );
+        }
+        let cols: Vec<&str> = lines[1].split(',').collect();
+        assert_eq!(cols[4], "150000000000");
+        assert_eq!(cols[5], "+1500.00000000");
+    }
 }

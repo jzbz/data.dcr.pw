@@ -947,10 +947,13 @@ pub async fn address_csv(
                 })
                 .map_or_else(String::new, |t| t.to_string());
             let tree_name = if tree == 0 { "regular" } else { "stake" };
+            let sign = if delta >= 0 { '+' } else { '-' };
+            let abs = delta.unsigned_abs();
+            let whole = abs / 100_000_000;
+            let frac = abs % 100_000_000;
             let _ = writeln!(
                 csv,
-                "{h},{tree_name},{idx},{txid},{delta},{}",
-                fmt_dcr_signed(delta)
+                "{h},{tree_name},{idx},{txid},{delta},{sign}{whole}.{frac:08}"
             );
         }
         csv
