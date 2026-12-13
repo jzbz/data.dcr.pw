@@ -1148,7 +1148,7 @@ impl ChainStore {
 
                 let activation_height = self.network.historical_agenda_activation(dep.vote.id);
                 let status = if let Some(act_h) = activation_height {
-                    if indexed_h >= act_h || indexed_h == 0 {
+                    if summary.indexed_height.is_some_and(|h| h >= act_h) {
                         "Active".to_string()
                     } else if total_votes > 0 {
                         "Voting".to_string()

@@ -838,4 +838,33 @@ mod tests {
         let reopened = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
         assert_eq!(reopened.chain_summary().unwrap().indexed_height, Some(0));
     }
+
+    #[test]
+    fn agenda_summaries_do_not_mark_future_agendas_active_at_genesis() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap();
+
+        let empty_agendas = store.agenda_summaries().unwrap();
+        let blake3_empty = empty_agendas
+            .iter()
+            .find(|a| a.id == "blake3pow")
+            .expect("mainnet blake3pow agenda present");
+        assert_eq!(blake3_empty.activation_height, Some(794_368));
+        assert_eq!(
+            blake3_empty.status, "Defined",
+            "future historical agenda must not report Active before blocks are indexed"
+        );
+
+        let genesis = &DcrNetwork::Mainnet.params().genesis_block;
+        store.connect_blocks_batch(&[(0, genesis)]).unwrap();
+        let gen_agendas = store.agenda_summaries().unwrap();
+        let blake3_gen = gen_agendas
+            .iter()
+            .find(|a| a.id == "blake3pow")
+            .expect("mainnet blake3pow agenda present");
+        assert_eq!(
+            blake3_gen.status, "Defined",
+            "future historical agenda must not report Active at height 0"
+        );
+    }
 }
