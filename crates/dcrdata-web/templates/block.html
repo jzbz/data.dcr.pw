@@ -1,0 +1,133 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Block #{{ height_fmt }}</h1>
+    <p class="page-sub mono">{{ hash }}</p>
+  </div>
+  <div class="flex">
+    {% if let Some(p) = prev_height %}
+      <a class="btn" href="/block/{{ p }}">← #{{ p|commas }}</a>
+    {% endif %}
+    {% if let Some(n) = next_height %}
+      <a class="btn" href="/block/{{ n }}">#{{ n|commas }} →</a>
+    {% endif %}
+    <a class="btn" href="/api/v1/block/{{ height }}">JSON</a>
+  </div>
+</div>
+
+<section class="kpi-grid">
+  <div class="kpi">
+    <div class="label">PoW / Consensus</div>
+    <div class="value">{{ pow_era }}</div>
+    <div class="sub">
+      {% if regular_disapproved %}
+        <span class="badge badge-rose">Regular Tree Disapproved</span>
+      {% else %}
+        <span class="badge badge-teal">Regular Tree Valid</span>
+      {% endif %}
+    </div>
+  </div>
+  <div class="kpi">
+    <div class="label">Ticket Price / Pool</div>
+    <div class="value">{{ sbits_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ pool_size|commas }} tickets in pool</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Stake Activity</div>
+    <div class="value">{{ voters }} <span class="text-muted" style="font-size:13px">votes</span></div>
+    <div class="sub">{{ fresh_stake }} tickets · {{ revocations }} revocations</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Block Subsidy</div>
+    <div class="value">{{ subsidy_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">Fees {{ fees_dcr }} DCR · {{ size_fmt }} B</div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Header Details</h2></div>
+  <div class="panel-body kv-grid">
+    <div class="kv"><div class="k">Timestamp</div><div class="v mono">{{ time_utc }}</div></div>
+    <div class="kv"><div class="k">Difficulty</div><div class="v mono">{{ difficulty }} (bits {{ bits_hex }})</div></div>
+    <div class="kv"><div class="k">Vote Bits</div><div class="v mono">{{ vote_bits_hex }} ({% if approves_parent %}Approves parent{% else %}Disapproves parent{% endif %})</div></div>
+    <div class="kv"><div class="k">Stake Version</div><div class="v mono">v{{ stake_version }}</div></div>
+    <div class="kv"><div class="k">Nonce</div><div class="v mono">{{ nonce }}</div></div>
+    <div class="kv"><div class="k">Transactions</div><div class="v mono">{{ regular_tx_count|commas }} regular · {{ stake_tx_count|commas }} stake</div></div>
+    <div class="kv"><div class="k">Previous Block</div><div class="v mono"><a class="link" href="/block/{{ prev_hash }}">{{ prev_hash }}</a></div></div>
+    <div class="kv"><div class="k">Merkle Root</div><div class="v mono">{{ merkle_root }}</div></div>
+    <div class="kv"><div class="k">Stake / Commitment Root</div><div class="v mono">{{ stake_root }}</div></div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Stake Tree Transactions ({{ stake_tx_count|commas }})</h2></div>
+  {% if stake_txs.is_empty() %}
+    <div class="empty">No stake tree transactions in this block.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Txid</th>
+          <th>Kind</th>
+          <th class="num">In / Out</th>
+          <th class="num">Total Out (DCR)</th>
+          <th class="num">Fee (DCR)</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for t in stake_txs %}
+        <tr>
+          <td class="mono text-muted">{{ t.index }}</td>
+          <td class="mono"><a class="link" href="/tx/{{ t.txid }}">{{ t.txid_short }}</a></td>
+          <td><span class="{{ t.badge_class }}">{{ t.kind_label }}</span></td>
+          <td class="num">{{ t.vin_count }} / {{ t.vout_count }}</td>
+          <td class="num">{{ t.out_dcr }}</td>
+          <td class="num">{{ t.fee_dcr }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Regular Tree Transactions ({{ regular_tx_count|commas }})</h2></div>
+  {% if regular_txs.is_empty() %}
+    <div class="empty">No regular tree transactions in this block.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Txid</th>
+          <th>Kind</th>
+          <th class="num">In / Out</th>
+          <th class="num">Total Out (DCR)</th>
+          <th class="num">Fee (DCR)</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for t in regular_txs %}
+        <tr>
+          <td class="mono text-muted">{{ t.index }}</td>
+          <td class="mono">
+            <a class="link" href="/tx/{{ t.txid }}">{{ t.txid_short }}</a>
+            {% if t.disapproved %}<span class="badge badge-rose">Disapproved</span>{% endif %}
+          </td>
+          <td><span class="{{ t.badge_class }}">{{ t.kind_label }}</span></td>
+          <td class="num">{{ t.vin_count }} / {{ t.vout_count }}</td>
+          <td class="num">{{ t.out_dcr }}</td>
+          <td class="num">{{ t.fee_dcr }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

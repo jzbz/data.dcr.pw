@@ -1,0 +1,1497 @@
+//! Askama server-rendered HTML pages, universal `/search`, and CSV address export.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use askama::Template;
+use axum::Extension;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use dcrdata_crawler::{NetworkNode, NetworkSummary, RankedCount};
+use dcrdata_db::{AddrKey, AgendaSummary, BlockMeta, TxKind, classify_tx};
+use dcroxide_chainhash::Hash;
+use dcroxide_txscript::stdaddr::decode_address_v0;
+use dcroxide_wire::{MsgBlock, MsgTx};
+use serde::Deserialize;
+use tokio::sync::Semaphore;
+
+use crate::state::{
+    AppState, Chrome, build_svg_series, difficulty_from_bits, fmt_dcr, fmt_dcr_short,
+    fmt_dcr_signed, fmt_float, fmt_int, fmt_utc, parse_exact_hash, script_kind_label, short_hash,
+    tx_kind_badge_class,
+};
+
+#[allow(clippy::inline_always, clippy::unused_self, clippy::unnecessary_wraps)]
+mod filters {
+    use askama::{Result, Values};
+
+    use crate::state::fmt_signed_int;
+
+    pub trait CommaInt {
+        fn into_i128(self) -> i128;
+    }
+
+    macro_rules! impl_comma_int {
+        ($($t:ty),+ $(,)?) => {
+            $(
+                impl CommaInt for $t {
+                    fn into_i128(self) -> i128 {
+                        i128::from(self)
+                    }
+                }
+            )+
+        };
+    }
+
+    impl_comma_int!(u8, u16, u32, u64, i8, i16, i32, i64, i128);
+
+    impl CommaInt for usize {
+        fn into_i128(self) -> i128 {
+            self as i128
+        }
+    }
+
+    impl CommaInt for isize {
+        fn into_i128(self) -> i128 {
+            self as i128
+        }
+    }
+
+    impl<T: CommaInt + Copy> CommaInt for &T {
+        fn into_i128(self) -> i128 {
+            (*self).into_i128()
+        }
+    }
+
+    #[askama::filter_fn]
+    pub fn commas<T: CommaInt>(n: T, _: &dyn Values) -> Result<String> {
+        Ok(fmt_signed_int(n.into_i128()))
+    }
+}
+
+fn render_html<T: Template>(tmpl: &T) -> Response {
+    match tmpl.render() {
+        Ok(body) => Html(body).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("template render error: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+fn not_found(state: &AppState, heading: &str, message: impl Into<String>) -> Response {
+    let tmpl = NotFoundTemplate {
+        chrome: state.chrome("Not Found", ""),
+        heading: heading.to_string(),
+        message: message.into(),
+    };
+    (StatusCode::NOT_FOUND, render_html(&tmpl)).into_response()
+}
+
+/// Safely serializes JSON for embedding inside an HTML `<script type="application/json">` block.
+pub fn json_for_html_script<T: serde::Serialize>(val: &T) -> String {
+    let raw = serde_json::to_string(val).unwrap_or_else(|_| "[]".into());
+    raw.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+// ── Shared view rows ─────────────────────────────────────────────────────────
+
+struct BlockRow {
+    height: u32,
+    height_fmt: String,
+    hash: String,
+    hash_short: String,
+    pow_era: &'static str,
+    regular_tx_count: u32,
+    stake_tx_count: u32,
+    voters: u16,
+    fresh_stake: u8,
+    revocations: u8,
+    sbits_dcr: String,
+    pool_size: u32,
+    subsidy_dcr: String,
+    regular_disapproved: bool,
+    size_fmt: String,
+    time_utc: String,
+}
+
+impl BlockRow {
+    fn from_meta(b: &BlockMeta) -> Self {
+        let hash = Hash(b.hash).to_string();
+        Self {
+            height: b.height,
+            height_fmt: fmt_int(u64::from(b.height)),
+            hash_short: short_hash(&hash),
+            hash,
+            pow_era: b.pow_era.label(),
+            regular_tx_count: b.regular_tx_count,
+            stake_tx_count: b.stake_tx_count,
+            voters: b.voters,
+            fresh_stake: b.fresh_stake,
+            revocations: b.revocations,
+            sbits_dcr: fmt_dcr_short(b.sbits.max(0) as u64),
+            pool_size: b.pool_size,
+            subsidy_dcr: fmt_dcr(b.total_subsidy_atoms()),
+            regular_disapproved: b.regular_disapproved,
+            size_fmt: fmt_int(u64::from(b.size)),
+            time_utc: fmt_utc(u64::from(b.time)),
+        }
+    }
+}
+
+struct MempoolRow {
+    txid: String,
+    txid_short: String,
+    tx_kind_label: &'static str,
+    badge_class: &'static str,
+    out_dcr: String,
+    fee_dcr: String,
+    size: usize,
+    first_seen_utc: String,
+}
+
+fn kind_badge_from_api_name(name: &str) -> &'static str {
+    match name {
+        "coinbase" => "badge badge-amber",
+        "ticket" => "badge badge-blue",
+        "vote" => "badge badge-teal",
+        "revocation" => "badge badge-rose",
+        "treasury_base" | "tspend" => "badge badge-violet",
+        "tadd" => "badge badge-cyan",
+        _ => "badge",
+    }
+}
+
+// ── Dashboard (/) ────────────────────────────────────────────────────────────
+
+#[derive(Template)]
+#[template(path = "dashboard.html")]
+struct DashboardTemplate {
+    chrome: Chrome,
+    best_height: String,
+    best_era: &'static str,
+    best_diff: String,
+    total_issued: String,
+    total_txs: String,
+    ticket_price: String,
+    pool_size: String,
+    treasury_balance: String,
+    treasury_tspends: String,
+    net_reachable: String,
+    net_discovered: String,
+    net_countries: usize,
+    mempool_count: usize,
+    mempool_bytes: String,
+    mempool_votes: usize,
+    mempool_tickets: usize,
+    blocks: Vec<BlockRow>,
+    mempool_txs: Vec<MempoolRow>,
+    top_countries: Vec<RankedCount>,
+}
+
+pub async fn dashboard(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let tip = summary.indexed_height;
+
+    let mut blocks = Vec::new();
+    let mut best_era = "—";
+    let mut best_diff = "—".to_string();
+    if let Some(h) = tip {
+        let low = h.saturating_sub(14);
+        for meta in state
+            .store
+            .list_block_metas_desc(low, h)
+            .unwrap_or_default()
+        {
+            if meta.height == h {
+                best_era = meta.pow_era.label();
+                best_diff = fmt_float(difficulty_from_bits(meta.bits), 2);
+            }
+            blocks.push(BlockRow::from_meta(&meta));
+        }
+    }
+
+    let mp = state.mempool.snapshot();
+    let mempool_txs: Vec<MempoolRow> = mp
+        .txs
+        .iter()
+        .take(8)
+        .map(|t| MempoolRow {
+            txid_short: short_hash(&t.txid),
+            txid: t.txid.clone(),
+            tx_kind_label: t.tx_kind_label,
+            badge_class: kind_badge_from_api_name(t.tx_kind),
+            out_dcr: fmt_dcr(t.total_out_atoms),
+            fee_dcr: fmt_dcr(t.fee_atoms),
+            size: t.size,
+            first_seen_utc: fmt_utc(t.first_seen),
+        })
+        .collect();
+
+    let net = state.crawler_snap.load();
+    let top_countries: Vec<RankedCount> = net.summary.countries.iter().take(8).cloned().collect();
+
+    render_html(&DashboardTemplate {
+        chrome: state.chrome("Dashboard", "dashboard"),
+        best_height: tip.map_or_else(|| "—".into(), |h| fmt_int(u64::from(h))),
+        best_era,
+        best_diff,
+        total_issued: fmt_dcr_short(summary.total_issued_atoms),
+        total_txs: fmt_int(summary.total_txs),
+        ticket_price: fmt_dcr_short(summary.current_sbits),
+        pool_size: fmt_int(u64::from(summary.current_pool_size)),
+        treasury_balance: fmt_dcr_short(summary.treasury_balance_atoms),
+        treasury_tspends: fmt_int(summary.treasury_tspend_count),
+        net_reachable: fmt_int(net.summary.total_reachable as u64),
+        net_discovered: fmt_int(net.summary.total_discovered as u64),
+        net_countries: net.summary.countries.len(),
+        mempool_count: mp.tx_count,
+        mempool_bytes: fmt_int(mp.total_bytes as u64),
+        mempool_votes: mp.vote_count,
+        mempool_tickets: mp.ticket_count,
+        blocks,
+        mempool_txs,
+        top_countries,
+    })
+}
+
+// ── Blocks (/blocks) ─────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct BlocksQuery {
+    from: Option<u32>,
+}
+
+#[derive(Template)]
+#[template(path = "blocks.html")]
+struct BlocksTemplate {
+    chrome: Chrome,
+    tip_height: String,
+    blocks: Vec<BlockRow>,
+    newer_from: Option<u32>,
+    older_from: Option<u32>,
+    range_label: String,
+}
+
+pub async fn blocks_list(State(state): State<AppState>, Query(q): Query<BlocksQuery>) -> Response {
+    const PAGE: u32 = 30;
+    let tip = state
+        .store
+        .chain_summary()
+        .ok()
+        .and_then(|s| s.indexed_height);
+
+    let mut blocks = Vec::new();
+    let mut newer_from = None;
+    let mut older_from = None;
+    let mut range_label = "—".to_string();
+
+    if let Some(tip_h) = tip {
+        let start = q.from.map_or(tip_h, |f| f.min(tip_h));
+        let end = start.saturating_sub(PAGE - 1);
+        for meta in state
+            .store
+            .list_block_metas_desc(end, start)
+            .unwrap_or_default()
+        {
+            blocks.push(BlockRow::from_meta(&meta));
+        }
+        if start < tip_h {
+            newer_from = Some((start + PAGE).min(tip_h));
+        }
+        if end > 0 {
+            older_from = Some(end - 1);
+        }
+        range_label = format!(
+            "{}..={}",
+            fmt_int(u64::from(end)),
+            fmt_int(u64::from(start))
+        );
+    }
+
+    render_html(&BlocksTemplate {
+        chrome: state.chrome("Blocks", "blocks"),
+        tip_height: tip.map_or_else(|| "—".into(), |h| fmt_int(u64::from(h))),
+        blocks,
+        newer_from,
+        older_from,
+        range_label,
+    })
+}
+
+// ── Block Detail (/block/{id}) ───────────────────────────────────────────────
+
+struct BlockTxRow {
+    index: usize,
+    txid: String,
+    txid_short: String,
+    kind_label: &'static str,
+    badge_class: &'static str,
+    disapproved: bool,
+    vin_count: usize,
+    vout_count: usize,
+    out_dcr: String,
+    fee_dcr: String,
+}
+
+#[derive(Template)]
+#[template(path = "block.html")]
+struct BlockDetailTemplate {
+    chrome: Chrome,
+    height: u32,
+    height_fmt: String,
+    hash: String,
+    prev_hash: String,
+    merkle_root: String,
+    stake_root: String,
+    pow_era: &'static str,
+    time_utc: String,
+    difficulty: String,
+    bits_hex: String,
+    sbits_dcr: String,
+    pool_size: u32,
+    voters: u16,
+    fresh_stake: u8,
+    revocations: u8,
+    vote_bits_hex: String,
+    stake_version: u32,
+    approves_parent: bool,
+    regular_disapproved: bool,
+    nonce: u32,
+    size_fmt: String,
+    regular_tx_count: u32,
+    stake_tx_count: u32,
+    subsidy_dcr: String,
+    fees_dcr: String,
+    prev_height: Option<u32>,
+    next_height: Option<u32>,
+    stake_txs: Vec<BlockTxRow>,
+    regular_txs: Vec<BlockTxRow>,
+}
+
+pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let meta = if let Ok(h) = id.parse::<u32>() {
+        state.store.get_block_meta(h).ok().flatten()
+    } else if let Some(hash) = parse_exact_hash(&id) {
+        state.store.get_block_by_hash(&hash).ok().flatten()
+    } else {
+        None
+    };
+
+    let Some(meta) = meta else {
+        return not_found(
+            &state,
+            "Block Not Found",
+            format!("No indexed block matches {id:?}."),
+        );
+    };
+    let Ok(Some(block)) = state.store.read_block(meta.height) else {
+        return not_found(
+            &state,
+            "Block Blob Missing",
+            format!("Block #{} raw bytes unavailable.", meta.height),
+        );
+    };
+
+    let tip = state
+        .store
+        .chain_summary()
+        .ok()
+        .and_then(|s| s.indexed_height)
+        .unwrap_or(meta.height);
+    let treasury_active = state.network.is_treasury_active(meta.height);
+
+    let build_rows = |txs: &[MsgTx], tree: u8| -> Vec<BlockTxRow> {
+        txs.iter()
+            .enumerate()
+            .map(|(idx, tx)| {
+                let txid = tx.tx_hash();
+                let loc = state.store.get_tx_loc(&txid).ok().flatten();
+                let kind = loc.as_ref().map_or_else(
+                    || classify_tx(tx, tree, idx as u32, treasury_active),
+                    |l| l.tx_kind,
+                );
+                let txid_s = txid.to_string();
+                let out_atoms: u64 = tx
+                    .tx_out
+                    .iter()
+                    .fold(0u64, |acc, o| acc.saturating_add(o.value.max(0) as u64));
+                BlockTxRow {
+                    index: idx,
+                    txid_short: short_hash(&txid_s),
+                    txid: txid_s,
+                    kind_label: kind.label(),
+                    badge_class: tx_kind_badge_class(kind),
+                    disapproved: loc.as_ref().is_some_and(|l| l.disapproved),
+                    vin_count: tx.tx_in.len(),
+                    vout_count: tx.tx_out.len(),
+                    out_dcr: fmt_dcr(out_atoms),
+                    fee_dcr: fmt_dcr(loc.map_or(0, |l| l.fee_atoms)),
+                }
+            })
+            .collect()
+    };
+
+    let stake_txs = build_rows(&block.stransactions, 1);
+    let regular_txs = build_rows(&block.transactions, 0);
+
+    render_html(&BlockDetailTemplate {
+        chrome: state.chrome(
+            format!("Block #{}", fmt_int(u64::from(meta.height))),
+            "blocks",
+        ),
+        height: meta.height,
+        height_fmt: fmt_int(u64::from(meta.height)),
+        hash: Hash(meta.hash).to_string(),
+        prev_hash: Hash(meta.prev_hash).to_string(),
+        merkle_root: Hash(meta.merkle_root).to_string(),
+        stake_root: Hash(meta.stake_root).to_string(),
+        pow_era: meta.pow_era.label(),
+        time_utc: fmt_utc(u64::from(meta.time)),
+        difficulty: fmt_float(difficulty_from_bits(meta.bits), 4),
+        bits_hex: format!("{:08x}", meta.bits),
+        sbits_dcr: fmt_dcr(meta.sbits.max(0) as u64),
+        pool_size: meta.pool_size,
+        voters: meta.voters,
+        fresh_stake: meta.fresh_stake,
+        revocations: meta.revocations,
+        vote_bits_hex: format!("0x{:04x}", meta.vote_bits),
+        stake_version: meta.stake_version,
+        approves_parent: meta.approves_parent,
+        regular_disapproved: meta.regular_disapproved,
+        nonce: meta.nonce,
+        size_fmt: fmt_int(u64::from(meta.size)),
+        regular_tx_count: meta.regular_tx_count,
+        stake_tx_count: meta.stake_tx_count,
+        subsidy_dcr: fmt_dcr(meta.total_subsidy_atoms()),
+        fees_dcr: fmt_dcr(meta.total_fees_atoms),
+        prev_height: meta.height.checked_sub(1),
+        next_height: (meta.height < tip).then_some(meta.height + 1),
+        stake_txs,
+        regular_txs,
+    })
+}
+
+// ── Mempool (/mempool) ───────────────────────────────────────────────────────
+
+#[derive(Template)]
+#[template(path = "mempool.html")]
+struct MempoolTemplate {
+    chrome: Chrome,
+    tx_count: usize,
+    total_bytes: String,
+    total_fees: String,
+    vote_count: usize,
+    ticket_count: usize,
+    txs: Vec<MempoolRow>,
+}
+
+pub async fn mempool_page(State(state): State<AppState>) -> Response {
+    let mp = state.mempool.snapshot();
+    let txs: Vec<MempoolRow> = mp
+        .txs
+        .iter()
+        .map(|t| MempoolRow {
+            txid_short: short_hash(&t.txid),
+            txid: t.txid.clone(),
+            tx_kind_label: t.tx_kind_label,
+            badge_class: kind_badge_from_api_name(t.tx_kind),
+            out_dcr: fmt_dcr(t.total_out_atoms),
+            fee_dcr: fmt_dcr(t.fee_atoms),
+            size: t.size,
+            first_seen_utc: fmt_utc(t.first_seen),
+        })
+        .collect();
+
+    render_html(&MempoolTemplate {
+        chrome: state.chrome("Mempool", "mempool"),
+        tx_count: mp.tx_count,
+        total_bytes: fmt_int(mp.total_bytes as u64),
+        total_fees: fmt_dcr(mp.total_fees_atoms),
+        vote_count: mp.vote_count,
+        ticket_count: mp.ticket_count,
+        txs,
+    })
+}
+
+// ── Transaction Detail (/tx/{txid}) ──────────────────────────────────────────
+
+struct TxInputRow {
+    index: usize,
+    special_label: Option<&'static str>,
+    prev_txid: String,
+    prev_txid_short: String,
+    prev_vout: u32,
+    prev_tree: &'static str,
+    value_dcr: String,
+}
+
+struct TxOutputRow {
+    index: usize,
+    value_dcr: String,
+    script_kind: &'static str,
+    address: Option<String>,
+    spent_by: Option<String>,
+    spent_by_short: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "tx.html")]
+struct TxDetailTemplate {
+    chrome: Chrome,
+    txid: String,
+    confirmed: bool,
+    confirmations: u32,
+    block_height: Option<u32>,
+    block_hash: Option<String>,
+    block_time_utc: String,
+    tree_label: &'static str,
+    kind_label: &'static str,
+    badge_class: &'static str,
+    disapproved: bool,
+    version: u16,
+    lock_time: u32,
+    expiry: u32,
+    size_fmt: String,
+    total_in_dcr: String,
+    total_out_dcr: String,
+    fee_dcr: String,
+    vote_version: Option<u32>,
+    vote_bits_hex: Option<String>,
+    inputs: Vec<TxInputRow>,
+    outputs: Vec<TxOutputRow>,
+}
+
+pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<String>) -> Response {
+    let Some(txid) = parse_exact_hash(&txid_str) else {
+        return not_found(
+            &state,
+            "Invalid Transaction ID",
+            format!("{txid_str:?} is not a 64-character hexadecimal transaction hash."),
+        );
+    };
+
+    let (
+        confirmed,
+        block_height,
+        block_hash,
+        block_time_utc,
+        tree_label,
+        kind,
+        disapproved,
+        total_in,
+        total_out,
+        fee,
+        tx,
+    ) = if let Ok(Some((loc, tx))) = state.store.read_tx(&txid) {
+        let bmeta = state.store.get_block_meta(loc.height).ok().flatten();
+        let bhash = bmeta.as_ref().map(|m| Hash(m.hash).to_string());
+        let btime = bmeta.map_or_else(|| "—".into(), |m| fmt_utc(u64::from(m.time)));
+        (
+            true,
+            Some(loc.height),
+            bhash,
+            btime,
+            if loc.tree == 0 { "Regular" } else { "Stake" },
+            loc.tx_kind,
+            loc.disapproved,
+            loc.total_in_atoms,
+            loc.total_out_atoms,
+            loc.fee_atoms,
+            tx,
+        )
+    } else if let Some(entry) = state.mempool.get(&txid) {
+        let tree = if matches!(
+            entry.tx_kind,
+            TxKind::Ticket
+                | TxKind::Vote
+                | TxKind::Revocation
+                | TxKind::TreasuryBase
+                | TxKind::TreasuryAdd
+                | TxKind::TreasurySpend
+        ) {
+            "Stake"
+        } else {
+            "Regular"
+        };
+        (
+            false,
+            None,
+            None,
+            fmt_utc(entry.first_seen),
+            tree,
+            entry.tx_kind,
+            false,
+            entry.total_in_atoms,
+            entry.total_out_atoms,
+            entry.fee_atoms,
+            entry.tx.clone(),
+        )
+    } else {
+        return not_found(
+            &state,
+            "Transaction Not Found",
+            format!("No confirmed or mempool transaction found for {txid}."),
+        );
+    };
+
+    let tip = state
+        .store
+        .chain_summary()
+        .ok()
+        .and_then(|s| s.indexed_height)
+        .unwrap_or(0);
+    let confirmations = block_height.map_or(0, |h| tip.saturating_sub(h).saturating_add(1));
+
+    let inputs: Vec<TxInputRow> = tx
+        .tx_in
+        .iter()
+        .enumerate()
+        .map(|(idx, inp)| {
+            let op = &inp.previous_out_point;
+            let is_null = op.hash == Hash::ZERO && op.index == u32::MAX;
+            let special_label = if is_null {
+                match kind {
+                    TxKind::Coinbase => Some("Coinbase (Newly Generated)"),
+                    TxKind::Vote if idx == 0 => Some("Stakebase (Vote Subsidy)"),
+                    TxKind::TreasuryBase => Some("TreasuryBase (Block Subsidy)"),
+                    TxKind::TreasurySpend => Some("Decentralized Treasury"),
+                    _ => Some("Null Input"),
+                }
+            } else {
+                None
+            };
+            let prev_txid = op.hash.to_string();
+            TxInputRow {
+                index: idx,
+                special_label,
+                prev_txid_short: short_hash(&prev_txid),
+                prev_txid,
+                prev_vout: op.index,
+                prev_tree: if op.tree == 0 { "Regular" } else { "Stake" },
+                value_dcr: fmt_dcr(inp.value_in.max(0) as u64),
+            }
+        })
+        .collect();
+
+    let outputs: Vec<TxOutputRow> = tx
+        .tx_out
+        .iter()
+        .enumerate()
+        .map(|(idx, out)| {
+            let (script_kind, addr_key) =
+                AddrKey::from_script(out.version, &out.pk_script, state.network);
+            let address = addr_key.and_then(|k| k.to_address_string(state.network));
+            let spent = if confirmed {
+                state
+                    .store
+                    .get_spent_by(&txid, idx as u32)
+                    .ok()
+                    .flatten()
+                    .map(|(stx, _)| stx.to_string())
+            } else {
+                None
+            };
+            let spent_by_short = spent.as_deref().map(short_hash);
+            TxOutputRow {
+                index: idx,
+                value_dcr: fmt_dcr(out.value.max(0) as u64),
+                script_kind: script_kind_label(script_kind),
+                address,
+                spent_by: spent,
+                spent_by_short,
+            }
+        })
+        .collect();
+
+    let (vote_version, vote_bits_hex) = if kind == TxKind::Vote {
+        (
+            Some(dcroxide_stake::ssgen_version(&tx)),
+            Some(format!("0x{:04x}", dcroxide_stake::ssgen_vote_bits(&tx))),
+        )
+    } else {
+        (None, None)
+    };
+
+    let txid_disp = txid.to_string();
+    render_html(&TxDetailTemplate {
+        chrome: state.chrome(format!("Tx {}", short_hash(&txid_disp)), "blocks"),
+        txid: txid_disp,
+        confirmed,
+        confirmations,
+        block_height,
+        block_hash,
+        block_time_utc,
+        tree_label,
+        kind_label: kind.label(),
+        badge_class: tx_kind_badge_class(kind),
+        disapproved,
+        version: tx.version,
+        lock_time: tx.lock_time,
+        expiry: tx.expiry,
+        size_fmt: fmt_int(tx.serialize_size() as u64),
+        total_in_dcr: fmt_dcr(total_in),
+        total_out_dcr: fmt_dcr(total_out),
+        fee_dcr: fmt_dcr(fee),
+        vote_version,
+        vote_bits_hex,
+        inputs,
+        outputs,
+    })
+}
+
+// ── Address Detail (/address/{addr}) & CSV export ────────────────────────────
+
+#[derive(Deserialize)]
+pub struct AddrQuery {
+    before: Option<String>,
+}
+
+struct AddrTxRow {
+    height: u32,
+    tree_label: &'static str,
+    txid: String,
+    txid_short: String,
+    delta_dcr: String,
+    is_positive: bool,
+}
+
+struct AddrUtxoRow {
+    txid: String,
+    txid_short: String,
+    vout: u32,
+    value_dcr: String,
+}
+
+#[derive(Template)]
+#[template(path = "address.html")]
+struct AddressTemplate {
+    chrome: Chrome,
+    address: String,
+    kind_label: &'static str,
+    balance_dcr: String,
+    received_dcr: String,
+    spent_dcr: String,
+    tx_count: String,
+    utxo_count: String,
+    utxos: Vec<AddrUtxoRow>,
+    txs: Vec<AddrTxRow>,
+    next_cursor: Option<String>,
+}
+
+pub async fn address_page(
+    State(state): State<AppState>,
+    Path(addr_str): Path<String>,
+    Query(q): Query<AddrQuery>,
+) -> Response {
+    let Ok(addr) = decode_address_v0(&addr_str, state.network.params()) else {
+        return not_found(
+            &state,
+            "Invalid Decred Address",
+            format!(
+                "{addr_str:?} is not a valid Decred address for {}.",
+                state.network
+            ),
+        );
+    };
+
+    let addr_key = AddrKey::from_address(&addr);
+    let totals = state
+        .store
+        .get_addr_summary(&addr_key)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let utxos: Vec<AddrUtxoRow> = state
+        .store
+        .list_addr_utxos(&addr_key, 25)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(txid, vout, val)| {
+            let s = txid.to_string();
+            AddrUtxoRow {
+                txid_short: short_hash(&s),
+                txid: s,
+                vout,
+                value_dcr: fmt_dcr(val),
+            }
+        })
+        .collect();
+
+    let before = q.before.as_deref().and_then(parse_addr_cursor);
+    let raw_rows = state
+        .store
+        .list_addr_txs(&addr_key, before, 50)
+        .unwrap_or_default();
+
+    let next_cursor = if raw_rows.len() == 50 {
+        raw_rows
+            .last()
+            .map(|(h, tree, idx, _)| format!("{h}:{tree}:{idx}"))
+    } else {
+        None
+    };
+
+    let mut txs = Vec::with_capacity(raw_rows.len());
+    let mut cached_block: Option<(u32, Option<MsgBlock>)> = None;
+    for (height, tree, tx_idx, delta) in raw_rows {
+        let block_opt = match &cached_block {
+            Some((h, b)) if *h == height => b.as_ref(),
+            _ => {
+                let loaded = state.store.read_block(height).ok().flatten();
+                cached_block = Some((height, loaded));
+                cached_block.as_ref().and_then(|(_, b)| b.as_ref())
+            }
+        };
+        let txid = block_opt
+            .and_then(|b| {
+                let slice = if tree == 0 {
+                    &b.transactions
+                } else {
+                    &b.stransactions
+                };
+                slice.get(tx_idx as usize).map(MsgTx::tx_hash)
+            })
+            .map_or_else(
+                || format!("block-{height}-{tree}-{tx_idx}"),
+                |t| t.to_string(),
+            );
+        txs.push(AddrTxRow {
+            height,
+            tree_label: if tree == 0 { "Regular" } else { "Stake" },
+            txid_short: short_hash(&txid),
+            txid,
+            delta_dcr: fmt_dcr_signed(delta),
+            is_positive: delta >= 0,
+        });
+    }
+
+    let addr_encoded = addr.encode();
+    render_html(&AddressTemplate {
+        chrome: state.chrome(format!("Address {}", short_hash(&addr_encoded)), "blocks"),
+        address: addr_encoded,
+        kind_label: addr_key.kind_label(),
+        balance_dcr: fmt_dcr(totals.balance_atoms),
+        received_dcr: fmt_dcr(totals.received_atoms),
+        spent_dcr: fmt_dcr(totals.spent_atoms),
+        tx_count: fmt_int(totals.tx_count),
+        utxo_count: fmt_int(totals.utxo_count),
+        utxos,
+        txs,
+        next_cursor,
+    })
+}
+
+/// Bounds concurrent blocking CSV export tasks across all HTTP clients.
+#[derive(Clone)]
+pub struct DownloadLimiter {
+    permits: Arc<Semaphore>,
+}
+
+impl DownloadLimiter {
+    /// Creates a new [`DownloadLimiter`] allowing up to `max_concurrent` active exports.
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
+        }
+    }
+}
+
+pub async fn address_csv(
+    State(state): State<AppState>,
+    Extension(dl_limiter): Extension<DownloadLimiter>,
+    Path(addr_csv): Path<String>,
+) -> Response {
+    let addr_str = addr_csv.strip_suffix(".csv").unwrap_or(&addr_csv);
+    let Ok(addr) = decode_address_v0(addr_str, state.network.params()) else {
+        return (StatusCode::BAD_REQUEST, "invalid Decred address").into_response();
+    };
+    let Ok(_permit) = Arc::clone(&dl_limiter.permits).try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent CSV exports",
+        )
+            .into_response();
+    };
+
+    let addr_key = AddrKey::from_address(&addr);
+    let store = Arc::clone(&state.store);
+    let Ok(csv) = tokio::task::spawn_blocking(move || {
+        let rows = store
+            .list_addr_txs(&addr_key, None, 10_000)
+            .unwrap_or_default();
+
+        let mut csv = String::from("height,tree,tx_index,txid,delta_atoms,delta_dcr\n");
+        let mut cached_block: Option<(u32, Option<MsgBlock>)> = None;
+        for (h, tree, idx, delta) in rows {
+            if cached_block.as_ref().is_none_or(|(ch, _)| *ch != h) {
+                cached_block = Some((h, store.read_block(h).ok().flatten()));
+            }
+            let txid = cached_block
+                .as_ref()
+                .and_then(|(_, blk)| blk.as_ref())
+                .and_then(|b| {
+                    let slice = if tree == 0 {
+                        &b.transactions
+                    } else {
+                        &b.stransactions
+                    };
+                    slice.get(idx as usize).map(MsgTx::tx_hash)
+                })
+                .map_or_else(String::new, |t| t.to_string());
+            let tree_name = if tree == 0 { "regular" } else { "stake" };
+            let _ = writeln!(
+                csv,
+                "{h},{tree_name},{idx},{txid},{delta},{}",
+                fmt_dcr_signed(delta)
+            );
+        }
+        csv
+    })
+    .await
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "export failed").into_response();
+    };
+
+    let mut resp = Response::new(axum::body::Body::from(csv));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    resp
+}
+
+fn parse_addr_cursor(s: &str) -> Option<(u32, u8, u32)> {
+    let mut parts = s.split(':');
+    let h = parts.next()?.parse().ok()?;
+    let tree = parts.next()?.parse().ok()?;
+    let idx = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((h, tree, idx))
+}
+
+// ── Staking (/staking) ───────────────────────────────────────────────────────
+
+#[derive(Template)]
+#[template(path = "staking.html")]
+struct StakingTemplate {
+    chrome: Chrome,
+    ticket_price_dcr: String,
+    pool_size: String,
+    target_pool_size: String,
+    stake_version: u32,
+    total_tickets: String,
+    total_votes: String,
+    total_revocations: String,
+    window_size: i64,
+    ticket_maturity: u16,
+    ticket_expiry: u32,
+    recent_blocks: Vec<BlockRow>,
+}
+
+pub async fn staking_page(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let params = state.network.params();
+    let target_pool = u64::from(params.ticket_pool_size) * u64::from(params.tickets_per_block);
+
+    let mut recent_blocks = Vec::new();
+    if let Some(tip) = summary.indexed_height {
+        let low = tip.saturating_sub(24);
+        for m in state
+            .store
+            .list_block_metas_desc(low, tip)
+            .unwrap_or_default()
+        {
+            recent_blocks.push(BlockRow::from_meta(&m));
+        }
+    }
+
+    render_html(&StakingTemplate {
+        chrome: state.chrome("Staking & Tickets", "staking"),
+        ticket_price_dcr: fmt_dcr(summary.current_sbits),
+        pool_size: fmt_int(u64::from(summary.current_pool_size)),
+        target_pool_size: fmt_int(target_pool),
+        stake_version: summary.current_stake_version,
+        total_tickets: fmt_int(summary.total_tickets),
+        total_votes: fmt_int(summary.total_votes),
+        total_revocations: fmt_int(summary.total_revocations),
+        window_size: params.stake_diff_window_size,
+        ticket_maturity: params.ticket_maturity,
+        ticket_expiry: params.ticket_expiry,
+        recent_blocks,
+    })
+}
+
+// ── Treasury (/treasury) ─────────────────────────────────────────────────────
+
+struct TreasuryEventRow {
+    height: u32,
+    txid: String,
+    txid_short: String,
+    kind_label: &'static str,
+    is_spend: bool,
+    amount_dcr: String,
+    fee_dcr: String,
+}
+
+#[derive(Template)]
+#[template(path = "treasury.html")]
+struct TreasuryTemplate {
+    chrome: Chrome,
+    balance_dcr: String,
+    tbase_inflow_dcr: String,
+    tadd_inflow_dcr: String,
+    tspend_payout_dcr: String,
+    tbase_count: String,
+    tadd_count: String,
+    tspend_count: String,
+    events: Vec<TreasuryEventRow>,
+}
+
+pub async fn treasury_page(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let events: Vec<TreasuryEventRow> = state
+        .store
+        .list_treasury_events(100)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ev| {
+            let txid = Hash(ev.txid).to_string();
+            TreasuryEventRow {
+                height: ev.height,
+                txid_short: short_hash(&txid),
+                txid,
+                kind_label: ev.kind.label(),
+                is_spend: ev.kind == dcrdata_db::TreasuryEventKind::TSpend,
+                amount_dcr: fmt_dcr(ev.amount_atoms),
+                fee_dcr: fmt_dcr(ev.fee_atoms),
+            }
+        })
+        .collect();
+
+    render_html(&TreasuryTemplate {
+        chrome: state.chrome("Decentralized Treasury", "treasury"),
+        balance_dcr: fmt_dcr(summary.treasury_balance_atoms),
+        tbase_inflow_dcr: fmt_dcr(summary.treasury_tbase_atoms),
+        tadd_inflow_dcr: fmt_dcr(summary.treasury_tadd_atoms),
+        tspend_payout_dcr: fmt_dcr(summary.treasury_tspend_atoms),
+        tbase_count: fmt_int(summary.treasury_tbase_count),
+        tadd_count: fmt_int(summary.treasury_tadd_count),
+        tspend_count: fmt_int(summary.treasury_tspend_count),
+        events,
+    })
+}
+
+// ── Governance (/governance) ─────────────────────────────────────────────────
+
+struct AgendaChoiceRow {
+    id: String,
+    description: String,
+    votes_fmt: String,
+    percent_fmt: String,
+    bar_width: u8,
+}
+
+struct AgendaCard {
+    stake_version: u32,
+    id: String,
+    description: String,
+    status: String,
+    status_badge: &'static str,
+    activation_height_fmt: Option<String>,
+    total_votes_fmt: String,
+    choices: Vec<AgendaChoiceRow>,
+}
+
+#[derive(Template)]
+#[template(path = "governance.html")]
+struct GovernanceTemplate {
+    chrome: Chrome,
+    agenda_count: usize,
+    total_votes_indexed: String,
+    current_stake_version: u32,
+    agendas: Vec<AgendaCard>,
+}
+
+fn agenda_to_card(a: AgendaSummary) -> AgendaCard {
+    let status_badge = match a.status.as_str() {
+        "Active" => "badge badge-teal",
+        "Voting" => "badge badge-blue",
+        "Finished" => "badge badge-violet",
+        _ => "badge",
+    };
+    let choices = a
+        .choices
+        .into_iter()
+        .map(|c| AgendaChoiceRow {
+            id: c.id,
+            description: c.description,
+            votes_fmt: fmt_int(c.votes),
+            percent_fmt: fmt_float(c.percent, 1),
+            bar_width: c.percent.round().clamp(0.0, 100.0) as u8,
+        })
+        .collect();
+    AgendaCard {
+        stake_version: a.stake_version,
+        id: a.id,
+        description: a.description,
+        status: a.status,
+        status_badge,
+        activation_height_fmt: a.activation_height.map(|h| fmt_int(u64::from(h))),
+        total_votes_fmt: fmt_int(a.total_votes),
+        choices,
+    }
+}
+
+pub async fn governance_page(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let agendas: Vec<AgendaCard> = state
+        .store
+        .agenda_summaries()
+        .unwrap_or_default()
+        .into_iter()
+        .map(agenda_to_card)
+        .collect();
+
+    render_html(&GovernanceTemplate {
+        chrome: state.chrome("On-Chain Governance", "governance"),
+        agenda_count: agendas.len(),
+        total_votes_indexed: fmt_int(summary.total_votes),
+        current_stake_version: summary.current_stake_version,
+        agendas,
+    })
+}
+
+// ── Network Map (/map, /map/nodes, /map/node/{key}) ──────────────────────────
+
+#[derive(Template)]
+#[template(path = "map.html")]
+struct MapTemplate {
+    chrome: Chrome,
+    summary: NetworkSummary,
+    updated_utc: String,
+    nodes_json: String,
+}
+
+pub async fn map_page(State(state): State<AppState>) -> Response {
+    let snap = state.crawler_snap.load();
+    let nodes_json = json_for_html_script(&snap.nodes);
+    render_html(&MapTemplate {
+        chrome: state.chrome("Network Map", "map"),
+        updated_utc: fmt_utc(snap.summary.updated_at),
+        summary: snap.summary.clone(),
+        nodes_json,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct NodesQuery {
+    page: Option<usize>,
+    q: Option<String>,
+    net: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "map_nodes.html")]
+struct MapNodesTemplate {
+    chrome: Chrome,
+    total_matched: usize,
+    nodes: Vec<NetworkNode>,
+    page: usize,
+    total_pages: usize,
+    filter_q: String,
+    filter_net: String,
+}
+
+pub async fn map_nodes_page(
+    State(state): State<AppState>,
+    Query(q): Query<NodesQuery>,
+) -> Response {
+    const PER_PAGE: usize = 50;
+    let snap = state.crawler_snap.load();
+    let filter_q = q.q.unwrap_or_default().trim().to_string();
+    let filter_net = q.net.unwrap_or_default().trim().to_string();
+    let ql = filter_q.to_ascii_lowercase();
+
+    let filtered: Vec<&NetworkNode> = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            let net_ok = match filter_net.as_str() {
+                "" => true,
+                "full" => n.is_full_node,
+                other => n.net_type == other,
+            };
+            if !net_ok {
+                return false;
+            }
+            if ql.is_empty() {
+                return true;
+            }
+            n.key.to_ascii_lowercase().contains(&ql)
+                || n.country_name.to_ascii_lowercase().contains(&ql)
+                || n.city.to_ascii_lowercase().contains(&ql)
+                || n.user_agent.to_ascii_lowercase().contains(&ql)
+                || n.asn.to_ascii_lowercase().contains(&ql)
+        })
+        .collect();
+
+    let total_matched = filtered.len();
+    let total_pages = total_matched.div_ceil(PER_PAGE).max(1);
+    let page = q.page.unwrap_or(1).clamp(1, total_pages);
+    let start = (page - 1) * PER_PAGE;
+    let nodes = filtered
+        .into_iter()
+        .skip(start)
+        .take(PER_PAGE)
+        .cloned()
+        .collect();
+
+    render_html(&MapNodesTemplate {
+        chrome: state.chrome("Network Nodes", "nodes"),
+        total_matched,
+        nodes,
+        page,
+        total_pages,
+        filter_q,
+        filter_net,
+    })
+}
+
+#[derive(Template)]
+#[template(path = "map_node.html")]
+struct MapNodeDetailTemplate {
+    chrome: Chrome,
+    node: NetworkNode,
+    node_json: String,
+    services_hex: String,
+    first_seen_utc: String,
+    last_success_utc: String,
+}
+
+pub async fn map_node_detail(State(state): State<AppState>, Path(key): Path<String>) -> Response {
+    let snap = state.crawler_snap.load();
+    let Some(node) = snap
+        .nodes
+        .iter()
+        .find(|n| n.key == key || n.host == key)
+        .cloned()
+    else {
+        return not_found(
+            &state,
+            "Node Not Found",
+            format!("No reachable node matching {key:?} in the current crawl snapshot."),
+        );
+    };
+
+    let node_json = json_for_html_script(&[&node]);
+    render_html(&MapNodeDetailTemplate {
+        chrome: state.chrome(format!("Node {}", node.key), "nodes"),
+        services_hex: format!("{:x}", node.services),
+        first_seen_utc: fmt_utc(node.first_seen),
+        last_success_utc: fmt_utc(node.last_success),
+        node,
+        node_json,
+    })
+}
+
+// ── Charts (/charts) ─────────────────────────────────────────────────────────
+
+struct ChartCard {
+    title: &'static str,
+    color: &'static str,
+    line_pts: String,
+    area_pts: String,
+    min_fmt: String,
+    max_fmt: String,
+    latest_fmt: String,
+}
+
+#[derive(Template)]
+#[template(path = "charts.html")]
+struct ChartsTemplate {
+    chrome: Chrome,
+    day_count: usize,
+    charts: Vec<ChartCard>,
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub async fn charts_page(State(state): State<AppState>) -> Response {
+    let daily = state.store.list_daily_stats().unwrap_or_default();
+    let day_count = daily.len();
+    let mut charts = Vec::new();
+
+    if !daily.is_empty() {
+        let tx_vals: Vec<f64> = daily.iter().map(|(_, d)| d.tx_count as f64).collect();
+        let blk_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| f64::from(d.block_count))
+            .collect();
+        let ticket_vals: Vec<f64> = daily.iter().map(|(_, d)| d.ticket_count as f64).collect();
+        let issued_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| (d.issued_atoms as f64) / 1e8)
+            .collect();
+
+        let specs: [(&'static str, &'static str, Vec<f64>, bool); 4] = [
+            ("Daily Transactions", "#2ed6a1", tx_vals, false),
+            ("Blocks Mined / Day", "#5ba8ff", blk_vals, false),
+            ("Daily Ticket Purchases", "#36c5e0", ticket_vals, false),
+            ("Daily Issuance (DCR)", "#9b8cff", issued_vals, true),
+        ];
+
+        for (title, color, vals, is_dcr) in specs {
+            let (line_pts, area_pts, min_v, max_v) = build_svg_series(&vals, 600.0, 220.0);
+            let latest = vals.last().copied().unwrap_or(0.0);
+            let fmt = |v: f64| {
+                if is_dcr {
+                    fmt_float(v, 2)
+                } else {
+                    fmt_int(v.max(0.0) as u64)
+                }
+            };
+            charts.push(ChartCard {
+                title,
+                color,
+                line_pts,
+                area_pts,
+                min_fmt: fmt(min_v),
+                max_fmt: fmt(max_v),
+                latest_fmt: fmt(latest),
+            });
+        }
+    }
+
+    render_html(&ChartsTemplate {
+        chrome: state.chrome("Charts", "charts"),
+        day_count,
+        charts,
+    })
+}
+
+// ── Tools (/tools) ───────────────────────────────────────────────────────────
+
+#[derive(Template)]
+#[template(path = "tools.html")]
+struct ToolsTemplate {
+    chrome: Chrome,
+}
+
+pub async fn tools_page(State(state): State<AppState>) -> Response {
+    render_html(&ToolsTemplate {
+        chrome: state.chrome("Tools", "tools"),
+    })
+}
+
+// ── API Documentation (/api) ─────────────────────────────────────────────────
+
+#[derive(Template)]
+#[template(path = "api.html")]
+struct ApiDocsTemplate {
+    chrome: Chrome,
+    example_height: String,
+    example_txid: String,
+    example_address: String,
+}
+
+pub async fn api_docs_page(State(state): State<AppState>) -> Response {
+    let tip_height = state
+        .store
+        .chain_summary()
+        .ok()
+        .and_then(|s| s.indexed_height);
+    let example_height = tip_height.map_or_else(|| "best".to_string(), |h| h.to_string());
+    let mut example_txid = String::new();
+    let mut example_address = String::new();
+    if let Some(h) = tip_height
+        && let Ok(Some(block)) = state.store.read_block(h)
+        && let Some(tx) = block.transactions.first()
+    {
+        example_txid = tx.tx_hash().to_string();
+        for out in &tx.tx_out {
+            let (_, addr_key) = AddrKey::from_script(out.version, &out.pk_script, state.network);
+            if let Some(addr_str) = addr_key.and_then(|k| k.to_address_string(state.network)) {
+                example_address = addr_str;
+                break;
+            }
+        }
+    }
+
+    render_html(&ApiDocsTemplate {
+        chrome: state.chrome("API", "api"),
+        example_height,
+        example_txid,
+        example_address,
+    })
+}
+
+// ── Universal Search (/search?q=...) ─────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct SearchQuery {
+    q: Option<String>,
+}
+
+pub async fn search(State(state): State<AppState>, Query(query): Query<SearchQuery>) -> Response {
+    let q = query.q.unwrap_or_default().trim().to_string();
+    if q.is_empty() {
+        return Redirect::to("/").into_response();
+    }
+
+    // 1. Numeric block height first (before hash parsing).
+    if let Ok(h) = q.parse::<u32>()
+        && state.store.get_block_meta(h).ok().flatten().is_some()
+    {
+        return Redirect::to(&format!("/block/{h}")).into_response();
+    }
+
+    // 2. Exact 64-char hex: block hash or txid (confirmed or mempool).
+    if let Some(hash) = parse_exact_hash(&q) {
+        if state
+            .store
+            .get_block_by_hash(&hash)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Redirect::to(&format!("/block/{hash}")).into_response();
+        }
+        if state.store.get_tx_loc(&hash).ok().flatten().is_some() || state.mempool.contains(&hash) {
+            return Redirect::to(&format!("/tx/{hash}")).into_response();
+        }
+    }
+
+    // 3. Decred address for the active network.
+    if decode_address_v0(&q, state.network.params()).is_ok() {
+        return Redirect::to(&format!("/address/{q}")).into_response();
+    }
+
+    // 4. Network node IP or endpoint.
+    let snap = state.crawler_snap.load();
+    if let Some(node) = snap.nodes.iter().find(|n| n.key == q || n.host == q) {
+        return Redirect::to(&format!("/map/node/{}", node.key)).into_response();
+    }
+
+    not_found(
+        &state,
+        "No Match Found",
+        format!("Could not find a block, transaction, address, or node matching {q:?}."),
+    )
+}
+
+#[derive(Template)]
+#[template(path = "not_found.html")]
+struct NotFoundTemplate {
+    chrome: Chrome,
+    heading: String,
+    message: String,
+}

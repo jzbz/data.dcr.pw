@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Transaction</h1>
+    <p class="page-sub mono">{{ txid }}</p>
+  </div>
+  <div class="flex">
+    <span class="{{ badge_class }}">{{ kind_label }}</span>
+    <span class="badge">{{ tree_label }} Tree</span>
+    {% if disapproved %}
+      <span class="badge badge-rose">Disapproved by Stakeholders</span>
+    {% endif %}
+    <a class="btn" href="/api/v1/tx/{{ txid }}">JSON</a>
+  </div>
+</div>
+
+<section class="kpi-grid">
+  <div class="kpi">
+    <div class="label">Status</div>
+    <div class="value">
+      {% if confirmed %}
+        {{ confirmations|commas }} <span class="text-muted" style="font-size:13px">conf</span>
+      {% else %}
+        Unconfirmed
+      {% endif %}
+    </div>
+    <div class="sub">
+      {% if let Some(h) = block_height %}
+        Block <a class="link mono" href="/block/{{ h }}">#{{ h|commas }}</a>
+      {% else %}
+        In live mempool
+      {% endif %}
+    </div>
+  </div>
+  <div class="kpi">
+    <div class="label">Total Output</div>
+    <div class="value">{{ total_out_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">Input {{ total_in_dcr }} DCR</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Fee</div>
+    <div class="value">{{ fee_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ size_fmt }} B · v{{ version }}</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Timestamp</div>
+    <div class="value" style="font-size:15px">{{ block_time_utc }}</div>
+    <div class="sub">Locktime {{ lock_time }} · Expiry {{ expiry }}</div>
+  </div>
+</section>
+
+{% if let Some(vv) = vote_version %}
+<section class="panel">
+  <div class="panel-head"><h2>Stakeholder Vote Metadata (SSGen)</h2></div>
+  <div class="panel-body kv-grid">
+    <div class="kv"><div class="k">Vote Version</div><div class="v mono">v{{ vv }}</div></div>
+    {% if let Some(vb) = vote_bits_hex %}
+      <div class="kv"><div class="k">Vote Bits</div><div class="v mono">{{ vb }}</div></div>
+    {% endif %}
+    {% if let Some(bh) = block_hash %}
+      <div class="kv"><div class="k">Included In Block</div><div class="v mono"><a class="link" href="/block/{{ bh }}">{{ bh }}</a></div></div>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head"><h2>Inputs ({{ inputs.len()|commas }})</h2></div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Previous Output</th>
+          <th>Tree</th>
+          <th class="num">Value (DCR)</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for inp in inputs %}
+        <tr>
+          <td class="mono text-muted">{{ inp.index }}</td>
+          <td class="mono">
+            {% if let Some(lbl) = inp.special_label %}
+              <span class="badge badge-teal">{{ lbl }}</span>
+            {% else %}
+              <a class="link" href="/tx/{{ inp.prev_txid }}">{{ inp.prev_txid_short }}:{{ inp.prev_vout }}</a>
+            {% endif %}
+          </td>
+          <td>{{ inp.prev_tree }}</td>
+          <td class="num">{{ inp.value_dcr }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Outputs ({{ outputs.len()|commas }})</h2></div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Script / Address</th>
+          <th>Type</th>
+          <th class="num">Value (DCR)</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for out in outputs %}
+        <tr>
+          <td class="mono text-muted">{{ out.index }}</td>
+          <td class="mono">
+            {% if let Some(addr) = out.address %}
+              <a class="link" href="/address/{{ addr }}">{{ addr }}</a>
+            {% else %}
+              <span class="text-muted">{{ out.script_kind }}</span>
+            {% endif %}
+          </td>
+          <td><span class="badge">{{ out.script_kind }}</span></td>
+          <td class="num">{{ out.value_dcr }}</td>
+          <td class="mono">
+            {% if let Some(stx) = out.spent_by %}
+              <a class="link" href="/tx/{{ stx }}">Spent ({% if let Some(s) = out.spent_by_short %}{{ s }}{% endif %})</a>
+            {% else %}
+              <span class="badge badge-teal">Unspent</span>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

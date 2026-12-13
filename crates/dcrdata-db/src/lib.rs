@@ -1,0 +1,819 @@
+//! Embedded `redb` + LZ4 block storage and blockchain index for `data.dcr.pw`.
+
+pub mod blobs;
+pub mod chain;
+pub mod crawler;
+pub mod error;
+pub mod network;
+pub mod types;
+
+pub use blobs::BlockBlobStore;
+pub use chain::{ChainStore, MAX_UNDO_DEPTH};
+pub use crawler::CrawlerStore;
+pub use error::{DbError, Result};
+pub use network::DcrNetwork;
+pub use types::{
+    AddrKey, AddrTotals, AddrUndoDelta, AgendaChoiceTally, AgendaSummary, BlockBlobPtr, BlockMeta,
+    BlockUndo, ChainSummary, CrawledNode, DailyStats, GeoRecord, HeaderMeta, PowEra, ScriptKind,
+    TreasuryEvent, TreasuryEventKind, TreeUndo, TxKind, TxLoc, UtxoEntry, classify_standalone_tx,
+    classify_tx,
+};
+
+#[cfg(test)]
+mod tests {
+    use dcroxide_chainhash::Hash;
+    use dcroxide_standalone::calc_combined_tx_tree_merkle_root;
+    use dcroxide_txscript::stdaddr::{
+        Address, new_address_pub_key_hash_ecdsa_secp256k1_v0, new_address_script_hash_v0_from_hash,
+    };
+    use dcroxide_txscript::{
+        OP_0, OP_CHECKSIG, OP_DATA_20, OP_DUP, OP_EQUALVERIFY, OP_HASH160, OP_RETURN, OP_SSGEN,
+        OP_SSRTX, OP_SSTX, OP_SSTXCHANGE, OP_TADD, OP_TGEN, OP_TSPEND, ScriptBuilder,
+    };
+    use dcroxide_wire::{
+        BlockHeader, MsgBlock, MsgTx, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX, OutPoint,
+        TX_TREE_REGULAR, TX_TREE_STAKE, TxIn, TxOut, TxSerializeType,
+    };
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn p2pkh_script(hash: [u8; 20]) -> Vec<u8> {
+        let mut s = Vec::with_capacity(25);
+        s.push(OP_DUP);
+        s.push(OP_HASH160);
+        s.push(OP_DATA_20);
+        s.extend_from_slice(&hash);
+        s.push(OP_EQUALVERIFY);
+        s.push(OP_CHECKSIG);
+        s
+    }
+
+    fn stake_p2pkh_script(prefix_op: u8, hash: [u8; 20]) -> Vec<u8> {
+        let mut s = Vec::with_capacity(26);
+        s.push(prefix_op);
+        s.extend_from_slice(&p2pkh_script(hash));
+        s
+    }
+
+    fn make_coinbase(height: u32, payout_script: Vec<u8>, amount_atoms: i64) -> MsgTx {
+        let mut sig_script = Vec::new();
+        sig_script.extend_from_slice(&height.to_le_bytes());
+        let mut height_return = vec![OP_RETURN, 0x0c];
+        height_return.extend_from_slice(&height.to_le_bytes());
+        height_return.extend_from_slice(&[0u8; 8]);
+        MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: dcroxide_stake::TX_VERSION_TREASURY,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: amount_atoms,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: sig_script,
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: height_return,
+                },
+                TxOut {
+                    value: amount_atoms,
+                    version: 0,
+                    pk_script: payout_script,
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        }
+    }
+
+    fn make_treasury_base(height: u32, amount_atoms: i64) -> MsgTx {
+        let mut op_ret = vec![OP_RETURN, 0x0c];
+        op_ret.extend_from_slice(&height.to_le_bytes());
+        op_ret.extend_from_slice(&[0u8; 8]);
+        MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: dcroxide_stake::TX_VERSION_TREASURY,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: amount_atoms,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: amount_atoms,
+                    version: 0,
+                    pk_script: vec![OP_TADD],
+                },
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: op_ret,
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        }
+    }
+
+    fn make_sstx(
+        prev_hash: Hash,
+        prev_vout: u32,
+        prev_val: i64,
+        ticket_price: i64,
+        fee: i64,
+        owner_hash: [u8; 20],
+    ) -> MsgTx {
+        let mut commit_data = Vec::with_capacity(30);
+        commit_data.extend_from_slice(&owner_hash);
+        commit_data.extend_from_slice(&(ticket_price as u64).to_le_bytes());
+        commit_data.extend_from_slice(&0u16.to_le_bytes());
+        let commit_script = ScriptBuilder::new()
+            .add_op(OP_RETURN)
+            .add_data(&commit_data)
+            .script()
+            .unwrap();
+        let change = prev_val - ticket_price - fee;
+        MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: prev_hash,
+                    index: prev_vout,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: prev_val,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: ticket_price,
+                    version: 0,
+                    pk_script: stake_p2pkh_script(OP_SSTX, owner_hash),
+                },
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: commit_script,
+                },
+                TxOut {
+                    value: change,
+                    version: 0,
+                    pk_script: stake_p2pkh_script(OP_SSTXCHANGE, owner_hash),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_ssgen(
+        voted_block_hash: Hash,
+        voted_height: u32,
+        ticket_hash: Hash,
+        ticket_price: i64,
+        vote_reward: i64,
+        vote_bits: u16,
+        vote_version: u32,
+        owner_hash: [u8; 20],
+    ) -> MsgTx {
+        let block_ref =
+            dcroxide_txscript::generate_ssgen_block_ref(voted_block_hash, voted_height).unwrap();
+        let mut vb_data = Vec::with_capacity(6);
+        vb_data.extend_from_slice(&vote_bits.to_le_bytes());
+        vb_data.extend_from_slice(&vote_version.to_le_bytes());
+        let vote_script = ScriptBuilder::new()
+            .add_op(OP_RETURN)
+            .add_data(&vb_data)
+            .script()
+            .unwrap();
+
+        MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash::ZERO,
+                        index: u32::MAX,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: vote_reward,
+                    block_height: NULL_BLOCK_HEIGHT,
+                    block_index: NULL_BLOCK_INDEX,
+                    signature_script: DcrNetwork::Simnet.params().stake_base_sig_script.clone(),
+                },
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: ticket_hash,
+                        index: 0,
+                        tree: TX_TREE_STAKE,
+                    },
+                    sequence: u32::MAX,
+                    value_in: ticket_price,
+                    block_height: 1,
+                    block_index: 1,
+                    signature_script: vec![OP_0],
+                },
+            ],
+            tx_out: vec![
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: block_ref,
+                },
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: vote_script,
+                },
+                TxOut {
+                    value: ticket_price + vote_reward,
+                    version: 0,
+                    pk_script: stake_p2pkh_script(OP_SSGEN, owner_hash),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        }
+    }
+
+    fn make_ssrtx(ticket_hash: Hash, ticket_price: i64, fee: i64, owner_hash: [u8; 20]) -> MsgTx {
+        MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: ticket_hash,
+                    index: 0,
+                    tree: TX_TREE_STAKE,
+                },
+                sequence: u32::MAX,
+                value_in: ticket_price,
+                block_height: 1,
+                block_index: 1,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![TxOut {
+                value: ticket_price - fee,
+                version: 0,
+                pk_script: stake_p2pkh_script(OP_SSRTX, owner_hash),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        }
+    }
+
+    fn make_tadd(
+        prev_hash: Hash,
+        prev_vout: u32,
+        prev_val: i64,
+        add_amount: i64,
+        fee: i64,
+        change_hash: [u8; 20],
+    ) -> MsgTx {
+        MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: dcroxide_stake::TX_VERSION_TREASURY,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: prev_hash,
+                    index: prev_vout,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: prev_val,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: add_amount,
+                    version: 0,
+                    pk_script: vec![OP_TADD],
+                },
+                TxOut {
+                    value: prev_val - add_amount - fee,
+                    version: 0,
+                    pk_script: stake_p2pkh_script(OP_SSTXCHANGE, change_hash),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        }
+    }
+
+    fn make_tspend(payout: i64, fee: i64, recipient_hash: [u8; 20]) -> MsgTx {
+        let mut op_ret = vec![OP_RETURN, 0x20];
+        op_ret.extend_from_slice(&[0xab; 32]);
+        let mut sig_script = Vec::with_capacity(100);
+        sig_script.push(64);
+        sig_script.extend_from_slice(&[0x11; 64]);
+        sig_script.push(33);
+        sig_script.extend_from_slice(&[
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ]);
+        sig_script.push(OP_TSPEND);
+        MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: dcroxide_stake::TX_VERSION_TREASURY,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: payout + fee,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: sig_script,
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: op_ret,
+                },
+                TxOut {
+                    value: payout,
+                    version: 0,
+                    pk_script: stake_p2pkh_script(OP_TGEN, recipient_hash),
+                },
+            ],
+            lock_time: 0,
+            expiry: 50,
+        }
+    }
+
+    fn make_block(
+        prev: &MsgBlock,
+        height: u32,
+        timestamp: u32,
+        vote_bits: u16,
+        transactions: Vec<MsgTx>,
+        stransactions: Vec<MsgTx>,
+    ) -> MsgBlock {
+        let merkle_root = calc_combined_tx_tree_merkle_root(&transactions, &stransactions);
+        let mut block = MsgBlock {
+            header: BlockHeader {
+                version: 9,
+                prev_block: prev.block_hash(),
+                merkle_root,
+                stake_root: Hash::ZERO,
+                vote_bits,
+                final_state: [0; 6],
+                voters: stransactions
+                    .iter()
+                    .filter(|t| dcroxide_stake::is_ssgen(t))
+                    .count() as u16,
+                fresh_stake: stransactions
+                    .iter()
+                    .filter(|t| dcroxide_stake::is_sstx(t))
+                    .count() as u8,
+                revocations: stransactions
+                    .iter()
+                    .filter(|t| dcroxide_stake::is_ssrtx(t))
+                    .count() as u8,
+                pool_size: 40_960,
+                bits: 0x207f_ffff,
+                sbits: 100_0000_0000,
+                height,
+                size: 0,
+                timestamp,
+                nonce: height,
+                extra_data: [0; 32],
+                stake_version: 11,
+            },
+            transactions,
+            stransactions,
+        };
+        block.header.size = block.serialize_size() as u32;
+        block
+    }
+
+    fn p2pkh_addr(hash: [u8; 20]) -> (Address, AddrKey) {
+        let addr = new_address_pub_key_hash_ecdsa_secp256k1_v0(&hash, DcrNetwork::Simnet.params())
+            .unwrap();
+        let key = AddrKey::from_address(&addr);
+        (addr, key)
+    }
+
+    #[test]
+    fn connect_dual_tree_stake_treasury_and_rollback() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 16 * 1024 * 1024).unwrap();
+
+        let alice_h = [0x11; 20];
+        let bob_h = [0x22; 20];
+        let carol_h = [0x33; 20];
+        let (_, alice_key) = p2pkh_addr(alice_h);
+        let (_, bob_key) = p2pkh_addr(bob_h);
+        let (_, carol_key) = p2pkh_addr(carol_h);
+        let zero_addr_key = AddrKey([0u8; 21]);
+
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+
+        // Block 1: Coinbase (100 DCR) to Alice + TreasuryBase (10 DCR).
+        let cb1 = make_coinbase(1, p2pkh_script(alice_h), 100_0000_0000);
+        let cb1_txid = cb1.tx_hash();
+        let tbase1 = make_treasury_base(1, 10_0000_0000);
+        assert!(dcroxide_stake::is_treasury_base(&tbase1));
+        let blk1 = make_block(&genesis, 1, 1_700_000_000, 0x0001, vec![cb1], vec![tbase1]);
+
+        // Block 2:
+        // Regular: Coinbase (10 DCR + 0.01 fee) to Alice + Alice sends 20 DCR to Bob (0.01 fee, 79.99 change).
+        // Stake: TreasuryBase (5 DCR) + Alice buys 30 DCR ticket (0.005 fee, 49.985 change) + TAdd 2 DCR from Bob (0.001 fee).
+        let pay_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1_txid,
+                    index: 1,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 100_0000_0000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 20_0000_0000,
+                    version: 0,
+                    pk_script: p2pkh_script(bob_h),
+                },
+                TxOut {
+                    value: 79_9900_0000,
+                    version: 0,
+                    pk_script: p2pkh_script(alice_h),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let pay_txid = pay_tx.tx_hash();
+        let cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0100_0000);
+
+        let tbase2 = make_treasury_base(2, 5_0000_0000);
+        let ticket = make_sstx(pay_txid, 1, 79_9900_0000, 30_0000_0000, 50_0000, alice_h);
+        assert!(dcroxide_stake::is_sstx(&ticket));
+        let ticket_txid = ticket.tx_hash();
+        let tadd = make_tadd(pay_txid, 0, 20_0000_0000, 2_0000_0000, 10_0000, bob_h);
+        assert!(dcroxide_stake::is_tadd(&tadd));
+        let blk2 = make_block(
+            &blk1,
+            2,
+            1_700_000_300,
+            0x0001,
+            vec![cb2, pay_tx],
+            vec![tbase2, ticket, tadd],
+        );
+
+        // Block 3:
+        // Regular: Coinbase (10 DCR).
+        // Stake: TreasuryBase (5 DCR) + Vote on ticket (1.5 DCR reward, version 11, vote_bits 0x0005)
+        //        + TSpend (4 DCR payout to Carol, 0.01 DCR fee).
+        let cb3 = make_coinbase(3, p2pkh_script(alice_h), 10_0000_0000);
+        let tbase3 = make_treasury_base(3, 5_0000_0000);
+        let vote = make_ssgen(
+            blk2.block_hash(),
+            2,
+            ticket_txid,
+            30_0000_0000,
+            1_5000_0000,
+            0x0005,
+            11,
+            alice_h,
+        );
+        assert!(dcroxide_stake::is_ssgen(&vote));
+        let tspend = make_tspend(4_0000_0000, 100_0000, carol_h);
+        assert!(dcroxide_stake::is_tspend(&tspend));
+        let blk3 = make_block(
+            &blk2,
+            3,
+            1_700_000_600,
+            0x0001,
+            vec![cb3],
+            vec![tbase3, vote, tspend],
+        );
+
+        let summary = store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2), (3, &blk3)])
+            .unwrap();
+        assert_eq!(summary.indexed_height, Some(3));
+        assert_eq!(summary.total_tickets, 1);
+        assert_eq!(summary.total_votes, 1);
+        // Supply: blk1 (100 + 10) + blk2 (10 + 5) + blk3 (10 + 5 + 1.5) = 141.5 DCR
+        assert_eq!(summary.total_issued_atoms, 141_5000_0000);
+        // Treasury: +10 +5 +2 +5 - 4.01 = 17.99 DCR
+        assert_eq!(summary.treasury_balance_atoms, 17_9900_0000);
+        assert_eq!(summary.treasury_tbase_count, 3);
+        assert_eq!(summary.treasury_tadd_count, 1);
+        assert_eq!(summary.treasury_tspend_count, 1);
+
+        // TreasuryBase must NEVER create a dummy zero-hash address UTXO.
+        assert!(store.get_addr_summary(&zero_addr_key).unwrap().is_none());
+
+        // Carol received 4 DCR from TSpend.
+        let carol_tot = store.get_addr_summary(&carol_key).unwrap().unwrap();
+        assert_eq!(carol_tot.balance_atoms, 4_0000_0000);
+        assert_eq!(carol_tot.utxo_count, 1);
+
+        // Bob received 20 DCR, spent 20 DCR in TAdd, got 17.999 DCR change.
+        let bob_tot = store.get_addr_summary(&bob_key).unwrap().unwrap();
+        assert_eq!(bob_tot.balance_atoms, 17_9990_0000);
+        assert_eq!(bob_tot.tx_count, 2);
+
+        // Both TAdd and TSpend appear in treasury_events (TreasuryBase does not bloat it).
+        let tevs = store.list_treasury_events(10).unwrap();
+        assert_eq!(tevs.len(), 2);
+        assert_eq!(tevs[0].kind, TreasuryEventKind::TSpend);
+        assert_eq!(tevs[1].kind, TreasuryEventKind::TAdd);
+
+        // Roll back to block 1 and verify exact pre-block-2 state.
+        let rolled = store.rollback_to_height(1).unwrap();
+        assert_eq!(rolled.indexed_height, Some(1));
+        assert_eq!(rolled.total_issued_atoms, 110_0000_0000);
+        assert_eq!(rolled.treasury_balance_atoms, 10_0000_0000);
+        assert_eq!(rolled.total_tickets, 0);
+        assert_eq!(rolled.total_votes, 0);
+        assert!(store.get_addr_summary(&carol_key).unwrap().is_none());
+        assert!(store.get_addr_summary(&bob_key).unwrap().is_none());
+        assert_eq!(store.list_treasury_events(10).unwrap().len(), 0);
+        let alice_after = store.get_addr_summary(&alice_key).unwrap().unwrap();
+        assert_eq!(alice_after.balance_atoms, 100_0000_0000);
+        assert_eq!(alice_after.utxo_count, 1);
+    }
+
+    #[test]
+    fn parent_regular_tree_disapproval_and_rollback_restore() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 16 * 1024 * 1024).unwrap();
+
+        let alice_h = [0x41; 20];
+        let bob_h = [0x42; 20];
+        let (_, alice_key) = p2pkh_addr(alice_h);
+        let (_, bob_key) = p2pkh_addr(bob_h);
+
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+        let cb1 = make_coinbase(1, p2pkh_script(alice_h), 50_0000_0000);
+        let cb1_txid = cb1.tx_hash();
+        let blk1 = make_block(&genesis, 1, 1_700_000_000, 0x0001, vec![cb1], vec![]);
+
+        // Block 2: Regular transfer of 20 DCR from Alice to Bob (0.01 fee) + Stake ticket of 10 DCR?
+        // To keep block 2's stake tx valid independently, spend cb1 in regular tree AND have a separate
+        // coinbase in block 2 (10.01 DCR to Alice) plus a TreasuryBase (5 DCR) in stake tree.
+        let pay_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1_txid,
+                    index: 1,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 50_0000_0000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 20_0000_0000,
+                    version: 0,
+                    pk_script: p2pkh_script(bob_h),
+                },
+                TxOut {
+                    value: 29_9900_0000,
+                    version: 0,
+                    pk_script: p2pkh_script(alice_h),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let pay_txid = pay_tx.tx_hash();
+        let cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0100_0000);
+        let tbase2 = make_treasury_base(2, 5_0000_0000);
+        let blk2 = make_block(
+            &blk1,
+            2,
+            1_700_000_300,
+            0x0001,
+            vec![cb2, pay_tx],
+            vec![tbase2],
+        );
+
+        // Block 3 DISAPPROVES Block 2's regular tree (`vote_bits = 0x0000`)!
+        let cb3 = make_coinbase(3, p2pkh_script(alice_h), 10_0000_0000);
+        let blk3 = make_block(&blk2, 3, 1_700_000_600, 0x0000, vec![cb3], vec![]);
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+        assert_eq!(
+            store
+                .get_addr_summary(&bob_key)
+                .unwrap()
+                .unwrap()
+                .balance_atoms,
+            20_0000_0000
+        );
+
+        // Connect disapproving block 3.
+        let sum3 = store.connect_blocks_batch(&[(3, &blk3)]).unwrap();
+        assert!(
+            store
+                .get_block_meta(2)
+                .unwrap()
+                .unwrap()
+                .regular_disapproved
+        );
+        assert!(store.get_tx_loc(&pay_txid).unwrap().unwrap().disapproved);
+        // Bob's 20 DCR regular payment is undone, cb1 is unspent again, and Block 2's
+        // stake tree TreasuryBase (5 DCR) remains valid!
+        assert!(store.get_addr_summary(&bob_key).unwrap().is_none());
+        assert!(store.get_utxo(&cb1_txid, 1).unwrap().is_some());
+        // Alice has cb1 (50 DCR) + cb3 (10 DCR) = 60 DCR (cb2 was disapproved!).
+        assert_eq!(
+            store
+                .get_addr_summary(&alice_key)
+                .unwrap()
+                .unwrap()
+                .balance_atoms,
+            60_0000_0000
+        );
+        // Total supply: blk1 (50) + blk2 stake (5) + blk3 (10) = 65 DCR.
+        assert_eq!(sum3.total_issued_atoms, 65_0000_0000);
+        assert_eq!(sum3.treasury_balance_atoms, 5_0000_0000);
+
+        // Roll back block 3 -> Block 2's regular tree MUST be restored!
+        let sum2 = store.rollback_to_height(2).unwrap();
+        assert!(
+            !store
+                .get_block_meta(2)
+                .unwrap()
+                .unwrap()
+                .regular_disapproved
+        );
+        assert!(!store.get_tx_loc(&pay_txid).unwrap().unwrap().disapproved);
+        assert_eq!(
+            store
+                .get_addr_summary(&bob_key)
+                .unwrap()
+                .unwrap()
+                .balance_atoms,
+            20_0000_0000
+        );
+        assert!(store.get_utxo(&cb1_txid, 1).unwrap().is_none());
+        // Total supply back to blk1 (50) + blk2 (10 + 5) = 65 DCR.
+        assert_eq!(sum2.total_issued_atoms, 65_0000_0000);
+        // Alice back to 29.99 (change) + 10.01 (cb2) = 40.00 DCR.
+        assert_eq!(
+            store
+                .get_addr_summary(&alice_key)
+                .unwrap()
+                .unwrap()
+                .balance_atoms,
+            40_0000_0000
+        );
+    }
+
+    #[test]
+    fn rollback_intra_block_spend_and_revocation_no_phantom_utxos() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 16 * 1024 * 1024).unwrap();
+
+        let alice_h = [0x51; 20];
+        let bob_h = [0x52; 20];
+        let (_, alice_key) = p2pkh_addr(alice_h);
+        let (_, bob_key) = p2pkh_addr(bob_h);
+        let p2sh =
+            new_address_script_hash_v0_from_hash(&[0x53; 20], DcrNetwork::Simnet.params()).unwrap();
+        let p2sh_key = AddrKey::from_address(&p2sh);
+        assert_eq!(
+            p2sh_key.to_address_string(DcrNetwork::Simnet),
+            Some(p2sh.encode())
+        );
+
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+        let cb1 = make_coinbase(1, p2pkh_script(alice_h), 50_0000_0000);
+        let cb1_txid = cb1.tx_hash();
+        let blk1 = make_block(&genesis, 1, 1_700_000_000, 0x0001, vec![cb1], vec![]);
+
+        let tx1 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1_txid,
+                    index: 1,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 50_0000_0000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![TxOut {
+                value: 49_9900_0000,
+                version: 0,
+                pk_script: p2pkh_script(bob_h),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let tx1_id = tx1.tx_hash();
+
+        // Intra-block spend: tx2 spends tx1[0] inside the same block 2!
+        let tx2 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: tx1_id,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 49_9900_0000,
+                block_height: 2,
+                block_index: 1,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![TxOut {
+                value: 49_9800_0000,
+                version: 0,
+                pk_script: p2pkh_script(alice_h),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let ticket = make_sstx(
+            tx2.tx_hash(),
+            0,
+            49_9800_0000,
+            10_0000_0000,
+            10_0000,
+            alice_h,
+        );
+        let rev = make_ssrtx(ticket.tx_hash(), 10_0000_0000, 10_0000, alice_h);
+        assert!(dcroxide_stake::is_ssrtx(&rev));
+
+        let cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0200_0000);
+        let blk2 = make_block(
+            &blk1,
+            2,
+            1_700_000_300,
+            0x0001,
+            vec![cb2, tx1, tx2],
+            vec![ticket, rev],
+        );
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+        assert!(store.get_utxo(&tx1_id, 0).unwrap().is_none());
+
+        store.rollback_to_height(1).unwrap();
+        assert!(store.get_utxo(&tx1_id, 0).unwrap().is_none());
+        assert!(store.get_addr_summary(&bob_key).unwrap().is_none());
+        assert!(store.get_utxo(&cb1_txid, 1).unwrap().is_some());
+        assert_eq!(
+            store
+                .get_addr_summary(&alice_key)
+                .unwrap()
+                .unwrap()
+                .balance_atoms,
+            50_0000_0000
+        );
+    }
+}

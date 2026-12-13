@@ -1,0 +1,300 @@
+//! Shared web server state and formatting/SVG helpers for `data.dcr.pw`.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
+use dcrdata_crawler::NetworkSnapshot;
+use dcrdata_db::{ChainStore, DcrNetwork, ScriptKind, TxKind};
+use dcrdata_sync::{LiveEvent, Mempool, SyncStatus, TxBroadcaster};
+use dcroxide_chainhash::Hash;
+use tokio::sync::broadcast;
+
+/// Shared state injected into all Axum route handlers.
+#[derive(Clone)]
+pub struct AppState {
+    /// Embedded `chain.redb` + LZ4 block store.
+    pub store: Arc<ChainStore>,
+    /// Lock-free sync status snapshot.
+    pub sync_status: Arc<ArcSwap<SyncStatus>>,
+    /// Lock-free live mempool.
+    pub mempool: Arc<Mempool>,
+    /// Raw transaction P2P broadcaster.
+    pub broadcaster: Arc<TxBroadcaster>,
+    /// Lock-free network map snapshot.
+    pub crawler_snap: Arc<ArcSwap<NetworkSnapshot>>,
+    /// Broadcast channel pushing real-time events to `/ws` subscribers.
+    pub events_tx: broadcast::Sender<LiveEvent>,
+    /// Configured Decred network.
+    pub network: DcrNetwork,
+}
+
+/// Shared layout chrome data embedded into every Askama page template.
+#[derive(Debug, Clone)]
+pub struct Chrome {
+    /// Page `<title>` prefix.
+    pub title: String,
+    /// Active sidebar navigation key (`dashboard`, `blocks`, `mempool`, `staking`, `treasury`, `governance`, `map`, `nodes`, `charts`, `tools`, `api`).
+    pub active_nav: &'static str,
+    /// Network label (`Mainnet`, `Testnet3`, `Simnet`, `Regnet`).
+    pub net_name: &'static str,
+    /// Whether IBD/catch-up syncing is active.
+    pub syncing: bool,
+    /// Current indexed block height (formatted with commas).
+    pub tip_height: String,
+    /// Current header tip height (formatted with commas).
+    pub header_height: String,
+    /// Reachable network peers count.
+    pub peer_count: usize,
+    /// Versioned CSS URL.
+    pub css_url: String,
+    /// Versioned JS URL.
+    pub js_url: String,
+    /// Versioned worldmap JS URL.
+    pub map_js_url: String,
+    /// Versioned Decred SVG mark URL.
+    pub logo_url: String,
+    /// Absolute versioned Open Graph card PNG URL.
+    pub og_image_url: String,
+    /// Binary version string.
+    pub version: &'static str,
+}
+
+impl AppState {
+    /// Builds [`Chrome`] for the given page title and active nav section.
+    pub fn chrome(&self, title: impl Into<String>, active_nav: &'static str) -> Chrome {
+        let sync = self.sync_status.load();
+        let net = self.crawler_snap.load();
+        let net_name = match self.network {
+            DcrNetwork::Mainnet => "Mainnet",
+            DcrNetwork::Testnet3 => "Testnet3",
+            DcrNetwork::Simnet => "Simnet",
+            DcrNetwork::Regnet => "Regnet",
+        };
+        Chrome {
+            title: title.into(),
+            active_nav,
+            net_name,
+            syncing: sync.syncing,
+            tip_height: fmt_int(u64::from(sync.indexed_height)),
+            header_height: fmt_int(u64::from(sync.header_height)),
+            peer_count: net.summary.total_reachable,
+            css_url: crate::assets::asset_url("css/main.css"),
+            js_url: crate::assets::asset_url("js/app.js"),
+            map_js_url: crate::assets::asset_url("js/worldmap.js"),
+            logo_url: crate::assets::asset_url("images/dcr.svg"),
+            og_image_url: format!(
+                "https://data.dcr.pw{}",
+                crate::assets::asset_url("images/og-card.png")
+            ),
+            version: env!("CARGO_PKG_VERSION"),
+        }
+    }
+}
+
+/// Strictly parses a 64-character hexadecimal Decred hash (`block_hash` or `txid`).
+///
+/// Rejects short hex strings so `dcroxide_chainhash::Hash::from_str`'s zero-left-padding
+/// behavior can never misinterpret a short numeric height or query as a hash.
+pub fn parse_exact_hash(s: &str) -> Option<Hash> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    s.parse::<Hash>().ok()
+}
+
+/// Formats atoms as a clean DCR decimal string (e.g. `12,345.67890000`).
+pub fn fmt_dcr(atoms: u64) -> String {
+    let whole = atoms / 100_000_000;
+    let frac = atoms % 100_000_000;
+    format!("{}.{frac:08}", fmt_int(whole))
+}
+
+/// Formats atoms as a compact 2-decimal DCR string for KPI cards (e.g. `25,001.16`).
+pub fn fmt_dcr_short(atoms: u64) -> String {
+    let whole = atoms / 100_000_000;
+    let cents = (atoms % 100_000_000) / 1_000_000;
+    format!("{}.{cents:02}", fmt_int(whole))
+}
+
+/// Formats a signed atom delta (`+1.25000000` / `-0.50000000`).
+pub fn fmt_dcr_signed(delta: i64) -> String {
+    if delta >= 0 {
+        format!("+{}", fmt_dcr(delta as u64))
+    } else {
+        format!("-{}", fmt_dcr(delta.unsigned_abs()))
+    }
+}
+
+/// Inserts ASCII comma thousands separators into an unsigned decimal digit string.
+fn fmt_digits(digits: &str) -> String {
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// Formats an unsigned integer with thousands separators.
+pub fn fmt_int(n: u64) -> String {
+    fmt_digits(&n.to_string())
+}
+
+/// Formats a signed integer with thousands separators.
+pub fn fmt_signed_int(n: i128) -> String {
+    if n < 0 {
+        format!("-{}", fmt_digits(&n.unsigned_abs().to_string()))
+    } else {
+        fmt_digits(&n.to_string())
+    }
+}
+
+/// Formats a floating-point number with thousands separators and fixed decimals.
+pub fn fmt_float(v: f64, decimals: usize) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    let formatted = format!("{v:.decimals$}");
+    let (sign, rest) = formatted
+        .strip_prefix('-')
+        .map_or(("", formatted.as_str()), |r| ("-", r));
+    match rest.split_once('.') {
+        Some((int_part, frac_part)) => format!("{sign}{}.{frac_part}", fmt_digits(int_part)),
+        None => format!("{sign}{}", fmt_digits(rest)),
+    }
+}
+
+/// Shortens a 64-char hex hash for table display (`4a2cf033…adc7bf4c`).
+pub fn short_hash(hex_str: &str) -> String {
+    if hex_str.len() <= 18 {
+        hex_str.to_string()
+    } else {
+        format!("{}…{}", &hex_str[..10], &hex_str[hex_str.len() - 8..])
+    }
+}
+
+/// Formats a Unix timestamp (seconds) as `YYYY-MM-DD HH:MM:SS UTC`.
+pub fn fmt_utc(ts: u64) -> String {
+    if ts == 0 {
+        return "—".to_string();
+    }
+    let days = (ts / 86_400) as i64;
+    let secs_of_day = ts % 86_400;
+    let hour = secs_of_day / 3_600;
+    let min = (secs_of_day % 3_600) / 60;
+    let sec = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
+/// Howard Hinnant's civil-from-days algorithm (UTC, no external datetime crate needed).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+/// Computes floating-point mining difficulty from compact `nBits`.
+pub fn difficulty_from_bits(bits: u32) -> f64 {
+    let shift = (bits >> 24) & 0xff;
+    let mant = f64::from(bits & 0x00ff_ffff);
+    if mant == 0.0 {
+        return 0.0;
+    }
+    let mut diff = f64::from(0x0000_ffff) / mant;
+    let mut s = shift;
+    while s < 29 {
+        diff *= 256.0;
+        s += 1;
+    }
+    while s > 29 {
+        diff /= 256.0;
+        s -= 1;
+    }
+    diff
+}
+
+/// CSS badge class for a Decred [`TxKind`].
+pub const fn tx_kind_badge_class(kind: TxKind) -> &'static str {
+    match kind {
+        TxKind::Regular => "badge",
+        TxKind::Coinbase => "badge badge-amber",
+        TxKind::Ticket => "badge badge-blue",
+        TxKind::Vote => "badge badge-teal",
+        TxKind::Revocation => "badge badge-rose",
+        TxKind::TreasuryBase | TxKind::TreasurySpend => "badge badge-violet",
+        TxKind::TreasuryAdd => "badge badge-cyan",
+    }
+}
+
+/// Human-readable label for a Decred [`ScriptKind`].
+pub const fn script_kind_label(kind: ScriptKind) -> &'static str {
+    kind.label()
+}
+
+/// Builds an inline SVG polyline + area polygon for a series of `f64` values (zero JS needed).
+#[allow(clippy::cast_precision_loss)]
+pub fn build_svg_series(values: &[f64], width: f64, height: f64) -> (String, String, f64, f64) {
+    if values.is_empty() {
+        return (String::new(), String::new(), 0.0, 0.0);
+    }
+    let min_v = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_v = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = (max_v - min_v).max(1e-9);
+    let pad_y = 14.0;
+    let usable_h = (height - pad_y * 2.0).max(1.0);
+    let n = values.len();
+
+    let mut line_pts = String::with_capacity(n * 14);
+    for (i, &v) in values.iter().enumerate() {
+        let x = if n == 1 {
+            width / 2.0
+        } else {
+            (i as f64) / ((n - 1) as f64) * width
+        };
+        let y = height - pad_y - ((v - min_v) / span) * usable_h;
+        if i > 0 {
+            line_pts.push(' ');
+        }
+        let _ = write!(line_pts, "{x:.1},{y:.1}");
+    }
+
+    let area_pts = format!("0,{height:.1} {line_pts} {width:.1},{height:.1}");
+    (line_pts, area_pts, min_v, max_v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fmt_float, fmt_int, fmt_signed_int, parse_exact_hash};
+
+    #[test]
+    fn number_formatters_add_thousands_commas() {
+        assert_eq!(fmt_int(0), "0");
+        assert_eq!(fmt_int(999), "999");
+        assert_eq!(fmt_int(1_000), "1,000");
+        assert_eq!(fmt_int(1_234_567), "1,234,567");
+        assert_eq!(fmt_signed_int(-1_234_567), "-1,234,567");
+        assert_eq!(fmt_float(12_345.678_9, 2), "12,345.68");
+        assert_eq!(fmt_float(f64::NAN, 2), "—");
+    }
+
+    #[test]
+    fn parse_exact_hash_rejects_short_hex() {
+        assert!(parse_exact_hash("1234").is_none());
+        assert!(parse_exact_hash("deadbeef").is_none());
+        assert!(parse_exact_hash(&"g".repeat(64)).is_none());
+        assert!(parse_exact_hash(&"ab".repeat(32)).is_some());
+    }
+}

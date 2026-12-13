@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Staking &amp; Ticket Pool</h1>
+    <p class="page-sub">Decred hybrid Proof-of-Stake consensus metrics indexed directly from on-chain headers and stake trees</p>
+  </div>
+  <a class="btn" href="/api/v1/staking">JSON</a>
+</div>
+
+<section class="kpi-grid kpi-grid-3">
+  <div class="kpi">
+    <div class="label">Ticket Price (sBits)</div>
+    <div class="value">{{ ticket_price_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">Window size {{ window_size|commas }} blocks</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Live Ticket Pool</div>
+    <div class="value">{{ pool_size }}</div>
+    <div class="sub">Target pool {{ target_pool_size }} tickets</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Stake Version</div>
+    <div class="value">v{{ stake_version }}</div>
+    <div class="sub">Maturity {{ ticket_maturity|commas }} · Expiry {{ ticket_expiry|commas }} blks</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Indexed Tickets (SStx)</div>
+    <div class="value">{{ total_tickets }}</div>
+    <div class="sub">Cumulative ticket purchases</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Indexed Votes (SSGen)</div>
+    <div class="value">{{ total_votes }}</div>
+    <div class="sub">Stakeholder block validations</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Revocations (SSRtx)</div>
+    <div class="value">{{ total_revocations }}</div>
+    <div class="sub">Missed/expired ticket revocations</div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Recent Stake Activity</h2></div>
+  {% if recent_blocks.is_empty() %}
+    <div class="empty">No blocks indexed yet.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Height</th>
+          <th class="num">Ticket Price (DCR)</th>
+          <th class="num">Pool Size</th>
+          <th class="num">Voters</th>
+          <th class="num">New Tickets</th>
+          <th class="num">Revocations</th>
+          <th>Time</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for b in recent_blocks %}
+        <tr>
+          <td class="mono"><a class="link" href="/block/{{ b.height }}">{{ b.height_fmt }}</a></td>
+          <td class="num">{{ b.sbits_dcr }}</td>
+          <td class="num">{{ b.pool_size|commas }}</td>
+          <td class="num"><span class="badge badge-teal">{{ b.voters }}</span></td>
+          <td class="num"><span class="badge badge-blue">{{ b.fresh_stake }}</span></td>
+          <td class="num">{{ b.revocations }}</td>
+          <td class="mono text-muted" style="font-size:12px">{{ b.time_utc }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

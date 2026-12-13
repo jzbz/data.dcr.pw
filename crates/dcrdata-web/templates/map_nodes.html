@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Reachable Nodes ({{ total_matched|commas }})</h1>
+    <p class="page-sub">Live snapshot of reachable Decred P2P peers</p>
+  </div>
+  <div class="flex">
+    <a class="btn" href="/map">← World Map</a>
+    <a class="btn" href="/api/v1/map/nodes">JSON</a>
+  </div>
+</div>
+
+<section class="panel">
+  <div class="panel-head" style="flex-wrap:wrap">
+    <form class="flex" action="/map/nodes" method="get">
+      <input class="text-input filter-input" type="search" name="q" value="{{ filter_q }}" placeholder="Filter IP, country, city, ASN, UA…">
+      <input type="hidden" name="net" value="{{ filter_net }}">
+      <button type="submit" class="btn btn-primary">Filter</button>
+    </form>
+    <div class="flex">
+      <a class="btn {% if filter_net == "" %}active{% endif %}" href="/map/nodes?q={{ filter_q }}">All</a>
+      <a class="btn {% if filter_net == "full" %}active{% endif %}" href="/map/nodes?net=full&q={{ filter_q }}">Full Nodes</a>
+      <a class="btn {% if filter_net == "ipv4" %}active{% endif %}" href="/map/nodes?net=ipv4&q={{ filter_q }}">IPv4</a>
+      <a class="btn {% if filter_net == "ipv6" %}active{% endif %}" href="/map/nodes?net=ipv6&q={{ filter_q }}">IPv6</a>
+      <a class="btn {% if filter_net == "onion" %}active{% endif %}" href="/map/nodes?net=onion&q={{ filter_q }}">Tor</a>
+    </div>
+  </div>
+  {% if nodes.is_empty() %}
+    <div class="empty">No reachable nodes match the current filter.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Endpoint</th>
+          <th>Net</th>
+          <th>User Agent</th>
+          <th>Location</th>
+          <th>Network (ASN)</th>
+          <th class="num">Height</th>
+          <th class="num">RTT</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for n in nodes %}
+        <tr>
+          <td class="mono">
+            <a class="link" href="/map/node/{{ n.key }}">{{ n.key }}</a>
+            {% if n.is_full_node %}<span class="badge badge-teal">Full</span>{% endif %}
+          </td>
+          <td><span class="badge">{{ n.net_type }}</span></td>
+          <td class="mono"><span class="truncate" title="{{ n.user_agent }}">{{ n.user_agent }}</span></td>
+          <td>
+            {% if !n.city.is_empty() %}{{ n.city }}, {% endif %}
+            {% if !n.country_name.is_empty() %}{{ n.country_name }}{% else %}<span class="text-muted">—</span>{% endif %}
+          </td>
+          <td><span class="truncate text-muted" title="{{ n.asn }}">{{ n.asn }}</span></td>
+          <td class="num">{{ n.start_height|commas }}</td>
+          <td class="num">{{ n.latency_ms|commas }} ms</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="pager">
+    <div>
+      {% if page > 1 %}
+        <a class="btn" href="/map/nodes?page={{ page - 1 }}&net={{ filter_net }}&q={{ filter_q }}">← Prev</a>
+      {% endif %}
+    </div>
+    <span class="mono text-muted">Page {{ page|commas }} of {{ total_pages|commas }}</span>
+    <div>
+      {% if page < total_pages %}
+        <a class="btn" href="/map/nodes?page={{ page + 1 }}&net={{ filter_net }}&q={{ filter_q }}">Next →</a>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

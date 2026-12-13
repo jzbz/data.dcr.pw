@@ -1,0 +1,497 @@
+//! Live Decred P2P event stream: mempool announcements, new-block tip wakeups,
+//! and raw transaction broadcasting across a rotating peer pool.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::time::{Duration, Instant};
+
+use dcrdata_db::{ChainStore, DcrNetwork};
+use dcroxide_chainhash::Hash;
+use dcroxide_wire::{InvType, InvVect, Message, MsgGetData, MsgInv, MsgPing, MsgPong, MsgTx};
+use serde::Serialize;
+use tokio::sync::{broadcast, watch};
+use tracing::{debug, info, warn};
+
+use crate::mempool::{Mempool, MempoolSummary};
+use crate::peer_pool::{ConnectedPeerInfo, connect_peer, discover_candidates};
+use crate::wire_io::PeerConnection;
+
+/// Real-time events pushed to WebSocket subscribers (`/ws`) and internal coordinators.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveEvent {
+    /// A new block was indexed onto the main chain.
+    NewBlock {
+        /// Block height.
+        height: u32,
+        /// Block hash hex.
+        hash: String,
+        /// Total transactions (regular + stake).
+        tx_count: u32,
+        /// Number of stakeholder votes included in the block.
+        voters: u16,
+        /// Number of new tickets purchased in the block.
+        tickets: u8,
+        /// Block Unix timestamp in seconds.
+        time: u32,
+    },
+    /// A new unconfirmed transaction entered the mempool.
+    MempoolTx(MempoolSummary),
+}
+
+/// Coordinates user-submitted raw transaction broadcasts across connected live P2P peers.
+pub struct TxBroadcaster {
+    pending: RwLock<HashMap<Hash, MsgTx>>,
+    announce_tx: broadcast::Sender<Hash>,
+}
+
+impl Default for TxBroadcaster {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TxBroadcaster {
+    /// Creates a new [`TxBroadcaster`].
+    pub fn new() -> Self {
+        let (announce_tx, _) = broadcast::channel(128);
+        Self {
+            pending: RwLock::new(HashMap::new()),
+            announce_tx,
+        }
+    }
+
+    /// Queues `tx` for P2P announcement (`inv`) to all connected live peers and returns its txid.
+    pub fn queue_broadcast(&self, tx: MsgTx) -> Hash {
+        let txid = tx.tx_hash();
+        if let Ok(mut guard) = self.pending.write() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(txid, tx);
+        }
+        let _ = self.announce_tx.send(txid);
+        txid
+    }
+
+    /// Looks up a queued broadcast transaction when a peer responds with `getdata`.
+    pub fn get_queued(&self, txid: &Hash) -> Option<MsgTx> {
+        self.pending.read().ok().and_then(|g| g.get(txid).cloned())
+    }
+
+    /// Subscribes a live peer task to broadcast announcements.
+    pub fn subscribe(&self) -> broadcast::Receiver<Hash> {
+        self.announce_tx.subscribe()
+    }
+}
+
+/// Configuration for the resilient rotating live P2P listener pool.
+#[derive(Debug, Clone)]
+pub struct LivePeerPoolConfig {
+    /// Number of concurrent live P2P listeners to maintain.
+    pub peer_count: usize,
+    /// Optional explicit peer addresses prioritized ahead of seed discovery.
+    pub explicit_peers: Vec<SocketAddr>,
+    /// Whether to query HTTPS seeders and DNS seeds to refresh candidates.
+    pub discover_seeds: bool,
+    /// Handshake/connect timeout per candidate attempt.
+    pub connect_timeout: Duration,
+}
+
+impl Default for LivePeerPoolConfig {
+    fn default() -> Self {
+        Self {
+            peer_count: 3,
+            explicit_peers: Vec::new(),
+            discover_seeds: true,
+            connect_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+struct ActivePeerGuard {
+    addr: SocketAddr,
+    active: Arc<StdMutex<HashSet<SocketAddr>>>,
+}
+
+impl ActivePeerGuard {
+    fn try_acquire(addr: SocketAddr, active: &Arc<StdMutex<HashSet<SocketAddr>>>) -> Option<Self> {
+        let mut guard = active.lock().ok()?;
+        if guard.insert(addr) {
+            Some(Self {
+                addr,
+                active: Arc::clone(active),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ActivePeerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(&self.addr);
+        }
+    }
+}
+
+async fn resolve_live_candidates(network: DcrNetwork, cfg: &LivePeerPoolConfig) -> Vec<SocketAddr> {
+    if cfg.discover_seeds {
+        discover_candidates(network, &cfg.explicit_peers, 32).await
+    } else {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(cfg.explicit_peers.len());
+        for &addr in &cfg.explicit_peers {
+            if seen.insert(addr) {
+                out.push(addr);
+            }
+        }
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_and_connect_peer(
+    candidates: &[SocketAddr],
+    cursor: &mut usize,
+    connect_timeout: Duration,
+    network: DcrNetwork,
+    tip_h: u32,
+    active_peers: &Arc<StdMutex<HashSet<SocketAddr>>>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<(ActivePeerGuard, PeerConnection, ConnectedPeerInfo)> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let len = candidates.len();
+    let start = *cursor % len;
+
+    for offset in 0..len {
+        if *shutdown.borrow() {
+            return None;
+        }
+        let idx = (start + offset) % len;
+        let addr = candidates[idx];
+        let Some(guard) = ActivePeerGuard::try_acquire(addr, active_peers) else {
+            continue;
+        };
+
+        let conn_res = tokio::select! {
+            res = connect_peer(addr, network, tip_h, connect_timeout) => res,
+            _ = shutdown.changed() => return None,
+        };
+        match conn_res {
+            Ok((peer, info)) => {
+                *cursor = (idx + 1) % len;
+                return Some((guard, peer, info));
+            }
+            Err(e) => {
+                debug!("live peer {addr} connect failed: {e}");
+            }
+        }
+    }
+
+    None
+}
+
+/// Runs a pool of long-lived Decred P2P listeners that rotate across candidate peers on failure,
+/// avoid duplicate connections, ingest live mempool transactions, wake sync on new blocks,
+/// and relay user-submitted raw transactions.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_live_peer_pool(
+    cfg: LivePeerPoolConfig,
+    store: Arc<ChainStore>,
+    mempool: Arc<Mempool>,
+    broadcaster: Arc<TxBroadcaster>,
+    events_tx: broadcast::Sender<LiveEvent>,
+    tip_notify: watch::Sender<u64>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let initial_candidates = resolve_live_candidates(store.network(), &cfg).await;
+    let active_peers = Arc::new(StdMutex::new(HashSet::new()));
+    let worker_count = cfg.peer_count.max(1);
+    let mut handles = Vec::with_capacity(worker_count);
+
+    for worker_id in 0..worker_count {
+        let mut worker_candidates = initial_candidates.clone();
+        if !worker_candidates.is_empty() {
+            let shift = worker_id % worker_candidates.len();
+            worker_candidates.rotate_left(shift);
+        }
+        handles.push(tokio::spawn(run_live_peer_worker(
+            worker_id,
+            worker_candidates,
+            cfg.clone(),
+            Arc::clone(&active_peers),
+            Arc::clone(&store),
+            Arc::clone(&mempool),
+            Arc::clone(&broadcaster),
+            events_tx.clone(),
+            tip_notify.clone(),
+            shutdown.clone(),
+        )));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+}
+
+/// Runs a single long-lived P2P listener on `addr` until `shutdown` triggers.
+pub async fn run_live_peer(
+    addr: SocketAddr,
+    store: Arc<ChainStore>,
+    mempool: Arc<Mempool>,
+    broadcaster: Arc<TxBroadcaster>,
+    events_tx: broadcast::Sender<LiveEvent>,
+    tip_notify: watch::Sender<u64>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let cfg = LivePeerPoolConfig {
+        peer_count: 1,
+        explicit_peers: vec![addr],
+        discover_seeds: false,
+        connect_timeout: Duration::from_secs(15),
+    };
+    let active_peers = Arc::new(StdMutex::new(HashSet::new()));
+    run_live_peer_worker(
+        0,
+        vec![addr],
+        cfg,
+        active_peers,
+        store,
+        mempool,
+        broadcaster,
+        events_tx,
+        tip_notify,
+        shutdown,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_live_peer_worker(
+    worker_id: usize,
+    mut candidates: Vec<SocketAddr>,
+    cfg: LivePeerPoolConfig,
+    active_peers: Arc<StdMutex<HashSet<SocketAddr>>>,
+    store: Arc<ChainStore>,
+    mempool: Arc<Mempool>,
+    broadcaster: Arc<TxBroadcaster>,
+    events_tx: broadcast::Sender<LiveEvent>,
+    tip_notify: watch::Sender<u64>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let network = store.network();
+    let mut bcast_rx = broadcaster.subscribe();
+    let mut backoff = Duration::from_secs(2);
+    let mut cursor = 0usize;
+
+    while !*shutdown.borrow() {
+        if candidates.is_empty() && cfg.discover_seeds {
+            candidates = resolve_live_candidates(network, &cfg).await;
+            if !candidates.is_empty() {
+                let shift = worker_id % candidates.len();
+                candidates.rotate_left(shift);
+                cursor = 0;
+            }
+        }
+
+        let tip_h = store
+            .chain_summary()
+            .ok()
+            .and_then(|s| s.indexed_height)
+            .unwrap_or(0);
+
+        let Some((_peer_guard, mut peer, info)) = select_and_connect_peer(
+            &candidates,
+            &mut cursor,
+            cfg.connect_timeout,
+            network,
+            tip_h,
+            &active_peers,
+            &mut shutdown,
+        )
+        .await
+        else {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(backoff) => {}
+                _ = shutdown.changed() => break,
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(60));
+            if cfg.discover_seeds {
+                let refreshed = resolve_live_candidates(network, &cfg).await;
+                if !refreshed.is_empty() {
+                    candidates = refreshed;
+                    let shift = worker_id % candidates.len();
+                    candidates.rotate_left(shift);
+                    cursor = 0;
+                }
+            }
+            continue;
+        };
+
+        let addr = info.addr;
+        let connected_at = Instant::now();
+        info!(
+            "live stream [{worker_id}] connected to {addr} ({}, pver={})",
+            info.user_agent, info.protocol_version
+        );
+
+        // Request initial mempool inventory once per connection.
+        if let Err(e) = peer.send(&Message::MemPool).await {
+            debug!("live peer {addr} mempool request failed: {e}");
+        }
+
+        peer.set_timeout(Duration::from_secs(10));
+        let mut ping_nonce: u64 = 1;
+        let mut ticks_since_ping = 0u32;
+
+        while !*shutdown.borrow() {
+            // Drain any pending user tx broadcast announcements first.
+            let mut bcast_failed = false;
+            while let Ok(txid) = bcast_rx.try_recv() {
+                let inv = Message::Inv(MsgInv {
+                    inv_list: vec![InvVect {
+                        inv_type: InvType::TX,
+                        hash: txid,
+                    }],
+                });
+                if let Err(e) = peer.send(&inv).await {
+                    warn!("live peer {addr} failed announcing broadcast tx {txid}: {e}");
+                    bcast_failed = true;
+                    break;
+                }
+            }
+            if bcast_failed {
+                break;
+            }
+
+            match tokio::time::timeout(Duration::from_secs(3), peer.recv_raw()).await {
+                Ok(Ok(Message::Ping(p))) => {
+                    if peer
+                        .send(&Message::Pong(MsgPong { nonce: p.nonce }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Ok(Message::Inv(inv))) => {
+                    let mut to_fetch = Vec::new();
+                    let mut saw_block = false;
+                    for item in inv.inv_list {
+                        match item.inv_type {
+                            InvType::TX => {
+                                if !mempool.contains(&item.hash)
+                                    && store.get_tx_loc(&item.hash).ok().flatten().is_none()
+                                {
+                                    to_fetch.push(item);
+                                }
+                            }
+                            InvType::BLOCK => {
+                                saw_block = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if saw_block {
+                        tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                    }
+                    if !to_fetch.is_empty()
+                        && peer
+                            .send(&Message::GetData(MsgGetData { inv_list: to_fetch }))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Ok(Message::Headers(h))) if !h.headers.is_empty() => {
+                    tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                }
+                Ok(Ok(Message::MiningState(_))) => {
+                    tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                }
+                Ok(Ok(Message::Tx(tx))) => {
+                    if let Some(entry) = mempool.insert(tx, &store) {
+                        let summary = MempoolSummary {
+                            txid: entry.txid.to_string(),
+                            tx_kind: entry.tx_kind.api_name(),
+                            tx_kind_label: entry.tx_kind.label(),
+                            size: entry.size,
+                            total_out_atoms: entry.total_out_atoms,
+                            fee_atoms: entry.fee_atoms,
+                            first_seen: entry.first_seen,
+                        };
+                        let _ = events_tx.send(LiveEvent::MempoolTx(summary));
+                    }
+                }
+                Ok(Ok(Message::GetData(gd))) => {
+                    let mut send_err = false;
+                    for item in gd.inv_list {
+                        if item.inv_type == InvType::TX
+                            && let Some(tx) = broadcaster.get_queued(&item.hash)
+                            && peer.send(&Message::Tx(tx)).await.is_err()
+                        {
+                            send_err = true;
+                            break;
+                        }
+                    }
+                    if send_err {
+                        break;
+                    }
+                }
+                Ok(Ok(Message::Reject(r))) => {
+                    warn!(
+                        "live peer {addr} sent reject for {} ({:?}): {}",
+                        r.cmd, r.code, r.reason
+                    );
+                }
+                Ok(Ok(_)) => {}
+                Err(_timeout) => {
+                    ticks_since_ping += 1;
+                    if ticks_since_ping >= 20 {
+                        ticks_since_ping = 0;
+                        ping_nonce = ping_nonce.wrapping_add(1);
+                        if peer
+                            .send(&Message::Ping(MsgPing { nonce: ping_nonce }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    debug!("live peer {addr} disconnected: {e}");
+                    break;
+                }
+            }
+        }
+
+        if *shutdown.borrow() {
+            break;
+        }
+        if connected_at.elapsed() >= Duration::from_secs(10) {
+            backoff = Duration::from_secs(2);
+        } else if candidates.len() <= 1 {
+            tokio::select! {
+                () = tokio::time::sleep(backoff) => {}
+                _ = shutdown.changed() => break,
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(60));
+        } else if connected_at.elapsed() < Duration::from_secs(2) {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = shutdown.changed() => break,
+            }
+        }
+    }
+}

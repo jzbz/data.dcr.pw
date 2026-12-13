@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Blocks</h1>
+    <p class="page-sub">Indexed chain tip {{ tip_height }} · Showing range {{ range_label }}</p>
+  </div>
+</div>
+
+<section class="panel">
+  {% if blocks.is_empty() %}
+    <div class="empty">No blocks indexed yet.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Height</th>
+          <th>Hash</th>
+          <th>PoW Era</th>
+          <th class="num">Reg / Stake</th>
+          <th class="num">Voters / Tickets</th>
+          <th class="num">Ticket Price</th>
+          <th class="num">Subsidy (DCR)</th>
+          <th class="num">Size</th>
+          <th>Timestamp</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for b in blocks %}
+        <tr>
+          <td class="mono"><a class="link" href="/block/{{ b.height }}">{{ b.height_fmt }}</a></td>
+          <td class="mono">
+            <a class="link" href="/block/{{ b.hash }}">{{ b.hash_short }}</a>
+            {% if b.regular_disapproved %}<span class="badge badge-rose">Reg Disapproved</span>{% endif %}
+          </td>
+          <td><span class="badge badge-cyan">{{ b.pow_era }}</span></td>
+          <td class="num">{{ b.regular_tx_count|commas }} / {{ b.stake_tx_count|commas }}</td>
+          <td class="num">{{ b.voters }} / {{ b.fresh_stake }}</td>
+          <td class="num">{{ b.sbits_dcr }}</td>
+          <td class="num">{{ b.subsidy_dcr }}</td>
+          <td class="num">{{ b.size_fmt }} B</td>
+          <td class="mono text-muted" style="font-size:12px">{{ b.time_utc }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="pager">
+    <div>
+      {% if let Some(nf) = newer_from %}
+        <a class="btn" href="/blocks?from={{ nf }}">← Newer</a>
+      {% endif %}
+    </div>
+    <span class="mono text-muted">{{ range_label }}</span>
+    <div>
+      {% if let Some(of) = older_from %}
+        <a class="btn" href="/blocks?from={{ of }}">Older →</a>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

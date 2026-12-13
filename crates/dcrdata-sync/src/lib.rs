@@ -1,0 +1,540 @@
+//! Pure-Rust Decred P2P sync engine (BLAKE-256 / DCP-0011 BLAKE3 headers, parallel blocks,
+//! DCP-0005 merkle verification, reorg rollback, and live mempool streaming).
+
+pub mod blocks;
+pub mod checkpoints;
+pub mod error;
+pub mod headers;
+pub mod live;
+pub mod mempool;
+pub mod peer_pool;
+pub mod wire_io;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use dcrdata_db::{ChainStore, DcrNetwork};
+use serde::Serialize;
+use tokio::sync::{broadcast, watch};
+use tracing::{info, warn};
+
+pub use blocks::{
+    BlockSyncConfig, ensure_genesis_block, reconcile_reorg, sync_blocks_to_height,
+    verify_block_integrity,
+};
+pub use checkpoints::{
+    add_u256_be, block_work_from_bits, checkpoints_for, highest_checkpoint_at_or_below,
+    verify_checkpoint,
+};
+pub use error::{Result, SyncError};
+pub use headers::{
+    HeaderSyncReport, ensure_genesis_header, header_meta_from_wire, sync_headers_from_peer,
+    verify_header_pow,
+};
+pub use live::{LiveEvent, LivePeerPoolConfig, TxBroadcaster, run_live_peer, run_live_peer_pool};
+pub use mempool::{Mempool, MempoolEntry, MempoolSnapshot, MempoolSummary};
+pub use peer_pool::{
+    ConnectedPeerInfo, connect_best_full_node, connect_peer, discover_candidates,
+    parse_seeder_response, query_https_seeders, sync_peer_config,
+};
+pub use wire_io::{
+    AsyncStream, BoxedStream, PeerConfig, PeerConnection, net_addr_to_socket, socket_to_net_addr,
+};
+
+/// Live status snapshot exposed lock-free to the web/API layer and CLI.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SyncStatus {
+    /// Target network name (`main`, `test`, `sim`, `reg`).
+    pub network: String,
+    /// Highest synced header height.
+    pub header_height: u32,
+    /// Highest fully indexed block height.
+    pub indexed_height: u32,
+    /// Whether IBD / catch-up syncing is still in progress.
+    pub syncing: bool,
+    /// Number of candidate peers discovered.
+    pub candidate_peers: usize,
+    /// Active primary sync peer address (if connected).
+    pub primary_peer: Option<String>,
+    /// Current ticket price (`sbits`) in atoms at tip.
+    pub current_sbits: u64,
+    /// Current live ticket pool size at tip.
+    pub current_pool_size: u32,
+}
+
+/// Top-level configuration for [`SyncEngine`].
+#[derive(Debug, Clone)]
+pub struct SyncConfig {
+    /// Target Decred network.
+    pub network: DcrNetwork,
+    /// Optional explicit peer addresses prioritized ahead of seeders/DNS seeds.
+    pub connect_peers: Vec<SocketAddr>,
+    /// Block download / batching configuration.
+    pub blocks: BlockSyncConfig,
+    /// Optional ceiling on blocks to index (`None` = sync all the way to tip).
+    pub max_height: Option<u32>,
+    /// If `true`, sync headers only (useful for fast smoke checks).
+    pub headers_only: bool,
+    /// Interval between tip-follow polls once caught up.
+    pub poll_interval: Duration,
+}
+
+impl SyncConfig {
+    /// Creates a sensible default configuration for `network`.
+    pub fn for_network(network: DcrNetwork) -> Self {
+        Self {
+            network,
+            connect_peers: Vec::new(),
+            blocks: BlockSyncConfig::default(),
+            max_height: None,
+            headers_only: false,
+            poll_interval: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Orchestrates header sync, parallel block indexing, reorg reconciliation, and tip following.
+pub struct SyncEngine {
+    store: Arc<ChainStore>,
+    cfg: SyncConfig,
+    status: Arc<ArcSwap<SyncStatus>>,
+    mempool: Option<Arc<Mempool>>,
+    events_tx: Option<broadcast::Sender<LiveEvent>>,
+    tip_notify: Option<watch::Receiver<u64>>,
+}
+
+impl SyncEngine {
+    /// Creates a new [`SyncEngine`] sharing `store` and returning a lock-free [`SyncStatus`] handle.
+    pub fn new(store: Arc<ChainStore>, cfg: SyncConfig) -> (Self, Arc<ArcSwap<SyncStatus>>) {
+        let initial = store.chain_summary().unwrap_or_default();
+        let status = Arc::new(ArcSwap::from_pointee(SyncStatus {
+            network: cfg.network.id().to_string(),
+            header_height: initial.header_height.unwrap_or(0),
+            indexed_height: initial.indexed_height.unwrap_or(0),
+            syncing: true,
+            candidate_peers: 0,
+            primary_peer: None,
+            current_sbits: initial.current_sbits,
+            current_pool_size: initial.current_pool_size,
+        }));
+        let engine = Self {
+            store,
+            cfg,
+            status: Arc::clone(&status),
+            mempool: None,
+            events_tx: None,
+            tip_notify: None,
+        };
+        (engine, status)
+    }
+
+    /// Attaches a live [`Mempool`] so confirmed transactions are evicted as blocks are indexed
+    /// and stale entries are pruned on each sync cycle.
+    pub fn with_mempool(mut self, mempool: Arc<Mempool>) -> Self {
+        self.mempool = Some(mempool);
+        self
+    }
+
+    /// Attaches a [`LiveEvent`] broadcast channel so newly indexed blocks emit [`LiveEvent::NewBlock`].
+    pub fn with_events(mut self, events_tx: broadcast::Sender<LiveEvent>) -> Self {
+        self.events_tx = Some(events_tx);
+        self
+    }
+
+    /// Attaches a tip-notification watcher so `run_forever` wakes immediately when live peers
+    /// observe a new block or header announcement.
+    pub fn with_tip_notify(mut self, tip_notify: watch::Receiver<u64>) -> Self {
+        self.tip_notify = Some(tip_notify);
+        self
+    }
+
+    /// Executes a single sync cycle (discover peers -> sync headers -> sync blocks -> prune mempool).
+    pub async fn sync_once(&self, shutdown: &watch::Receiver<bool>) -> Result<SyncStatus> {
+        let mut candidates =
+            discover_candidates(self.cfg.network, &self.cfg.connect_peers, 64).await;
+        if candidates.is_empty() {
+            return Err(SyncError::NoPeers);
+        }
+
+        let start_h = self.store.chain_summary()?.header_height.unwrap_or(0);
+        let (mut primary, peer_info) = connect_best_full_node(
+            &candidates,
+            self.cfg.network,
+            start_h,
+            self.cfg.blocks.peer_timeout,
+        )
+        .await?;
+
+        self.update_status(|s| {
+            s.candidate_peers = candidates.len();
+            s.primary_peer = Some(peer_info.addr.to_string());
+        });
+
+        let max_new_headers = self.cfg.max_height.map(|cap| cap.saturating_sub(start_h));
+        let hdr_report =
+            sync_headers_from_peer(&self.store, &mut primary, max_new_headers, shutdown).await?;
+
+        for addr in hdr_report.discovered_peers {
+            if !candidates.contains(&addr) && candidates.len() < 128 {
+                candidates.push(addr);
+            }
+        }
+
+        self.update_status(|s| {
+            s.header_height = hdr_report.tip_height;
+            s.candidate_peers = candidates.len();
+        });
+
+        if !self.cfg.headers_only && !*shutdown.borrow() {
+            let target = self
+                .cfg
+                .max_height
+                .map_or(hdr_report.tip_height, |cap| cap.min(hdr_report.tip_height));
+
+            blocks::sync_blocks_to_height_with_hooks(
+                Arc::clone(&self.store),
+                candidates,
+                target,
+                &self.cfg.blocks,
+                Arc::clone(&self.status),
+                shutdown.clone(),
+                self.mempool.clone(),
+                self.events_tx.clone(),
+            )
+            .await?;
+        }
+
+        if let Some(mp) = &self.mempool {
+            mp.prune_older_than(6 * 3600);
+        }
+
+        let summary = self.store.chain_summary()?;
+        self.update_status(|s| {
+            s.header_height = summary.header_height.unwrap_or(0);
+            s.indexed_height = summary.indexed_height.unwrap_or(0);
+            s.syncing = s.indexed_height < s.header_height && !self.cfg.headers_only;
+            s.current_sbits = summary.current_sbits;
+            s.current_pool_size = summary.current_pool_size;
+        });
+
+        Ok((**self.status.load()).clone())
+    }
+
+    /// Runs continuously until `shutdown` transitions to `true`.
+    pub async fn run_forever(&self, mut shutdown: watch::Receiver<bool>) {
+        let mut tip_notify = self.tip_notify.clone();
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            match self.sync_once(&shutdown).await {
+                Ok(snap) => {
+                    info!(
+                        "sync cycle complete: headers={} indexed={} pool_size={}",
+                        snap.header_height, snap.indexed_height, snap.current_pool_size
+                    );
+                }
+                Err(e) => {
+                    warn!("sync cycle error: {e}; retrying after backoff");
+                }
+            }
+
+            tokio::select! {
+                () = tokio::time::sleep(self.cfg.poll_interval) => {}
+                _ = shutdown.changed() => {}
+                () = async {
+                    if let Some(rx) = tip_notify.as_mut() {
+                        let _ = rx.changed().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+    }
+
+    fn update_status(&self, f: impl FnOnce(&mut SyncStatus)) {
+        let mut next = (**self.status.load()).clone();
+        f(&mut next);
+        self.status.store(Arc::new(next));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dcrdata_db::DcrNetwork;
+    use dcroxide_chainhash::Hash;
+    use dcroxide_wire::{
+        BlockHeader, CurrencyNet, MESSAGE_HEADER_SIZE, Message, MsgBlock, MsgHeaders, MsgTx,
+        MsgVersion, NetAddress, OutPoint, PROTOCOL_VERSION, ServiceFlag, TxIn, TxOut, read_message,
+        read_message_header, write_message,
+    };
+    use tempfile::tempdir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    #[test]
+    fn parse_seeder_response_handles_concatenated_json_and_filters_private() {
+        let body = br#"{"host":"1.2.3.4:9108","services":1}{"host":"[2001:4860:4860::8888]:9108","services":1}{"host":"127.0.0.1:9108","services":1}{"host":"192.168.1.5:9108","services":1}{"host":"8.8.8.8:0","services":1}"#;
+        let addrs = parse_seeder_response(body);
+        assert_eq!(addrs.len(), 2);
+        assert_eq!(addrs[0].to_string(), "1.2.3.4:9108");
+        assert_eq!(addrs[1].to_string(), "[2001:4860:4860::8888]:9108");
+    }
+
+    #[test]
+    fn mempool_insert_snapshot_and_eviction() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        let mp = Mempool::new();
+
+        let tx = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x11; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 500_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 499_990_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let txid = tx.tx_hash();
+        let entry = mp.insert(tx.clone(), &store).unwrap();
+        assert_eq!(entry.fee_atoms, 10_000);
+        assert!(mp.insert(tx, &store).is_none(), "duplicate insert ignored");
+
+        let snap = mp.snapshot();
+        assert_eq!(snap.tx_count, 1);
+        assert_eq!(snap.total_fees_atoms, 10_000);
+
+        assert_eq!(mp.evict_confirmed(&[txid]), 1);
+        assert!(!mp.contains(&txid));
+    }
+
+    async fn read_wire_msg(stream: &mut TcpStream, net: CurrencyNet) -> Option<Message> {
+        let mut hdr_buf = [0u8; MESSAGE_HEADER_SIZE];
+        stream.read_exact(&mut hdr_buf).await.ok()?;
+        let hdr = read_message_header(&hdr_buf, PROTOCOL_VERSION, net).ok()?;
+        let mut frame = vec![0u8; MESSAGE_HEADER_SIZE + hdr.payload_len as usize];
+        frame[..MESSAGE_HEADER_SIZE].copy_from_slice(&hdr_buf);
+        if hdr.payload_len > 0 {
+            stream
+                .read_exact(&mut frame[MESSAGE_HEADER_SIZE..])
+                .await
+                .ok()?;
+        }
+        let (msg, _) = read_message(&frame, PROTOCOL_VERSION, net).ok()?;
+        Some(msg)
+    }
+
+    async fn write_wire_msg(stream: &mut TcpStream, msg: &Message, net: CurrencyNet) {
+        let bytes = write_message(msg, PROTOCOL_VERSION, net).unwrap();
+        let _ = stream.write_all(&bytes).await;
+        let _ = stream.flush().await;
+    }
+
+    fn mine_simnet_block(
+        prev_hash: Hash,
+        height: u32,
+        timestamp: u32,
+        txs: Vec<MsgTx>,
+        stxs: Vec<MsgTx>,
+    ) -> MsgBlock {
+        let params = DcrNetwork::Simnet.params();
+        let merkle_root = dcroxide_standalone::calc_combined_tx_tree_merkle_root(&txs, &stxs);
+        let stake_root = Hash::ZERO;
+        let mut blk = MsgBlock {
+            header: BlockHeader {
+                version: 1,
+                prev_block: prev_hash,
+                merkle_root,
+                stake_root,
+                vote_bits: 0x0001,
+                final_state: [0u8; 6],
+                voters: 0,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 0,
+                bits: params.pow_limit_bits,
+                sbits: params.minimum_stake_diff,
+                height,
+                size: 0,
+                timestamp,
+                nonce: 0,
+                extra_data: [0u8; 32],
+                stake_version: 0,
+            },
+            transactions: txs,
+            stransactions: stxs,
+        };
+        blk.header.size = blk.serialize_size() as u32;
+        let pow_limit = dcroxide_standalone::compact_to_big(params.pow_limit_bits);
+        for nonce in 0..1_000_000u32 {
+            blk.header.nonce = nonce;
+            let pow = blk.header.pow_hash_v2();
+            if dcroxide_standalone::check_proof_of_work(&pow, blk.header.bits, &pow_limit).is_ok() {
+                return blk;
+            }
+        }
+        panic!("failed to mine simnet block");
+    }
+
+    #[tokio::test]
+    async fn sync_engine_syncs_block_and_evicts_mempool_over_loopback_p2p() {
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let net = network.currency_net();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap());
+        let genesis = &network.params().genesis_block;
+
+        let coinbase = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x01, 0x01, 0x02, 0x03],
+            }],
+            tx_out: vec![TxOut {
+                value: 3_000_000_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let extra_tx = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x55; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 99_990_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let extra_txid = extra_tx.tx_hash();
+        let blk1 = mine_simnet_block(
+            genesis.block_hash(),
+            1,
+            genesis.header.timestamp + 60,
+            vec![coinbase, extra_tx.clone()],
+            Vec::new(),
+        );
+
+        let mempool = Arc::new(Mempool::new());
+        mempool.insert(extra_tx, &store).unwrap();
+        assert!(mempool.contains(&extra_txid));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let blk1_clone = blk1.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let b1 = blk1_clone.clone();
+                tokio::spawn(async move {
+                    let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                        return;
+                    };
+                    let reply_ver = Message::Version(MsgVersion {
+                        protocol_version: PROTOCOL_VERSION as i32,
+                        services: ServiceFlag::NODE_NETWORK,
+                        timestamp: v.timestamp,
+                        addr_you: NetAddress::default(),
+                        addr_me: NetAddress::default(),
+                        nonce: v.nonce.wrapping_add(1),
+                        user_agent: "/mock-dcrd:2.0.0/".into(),
+                        last_block: 1,
+                        disable_relay_tx: false,
+                    });
+                    write_wire_msg(&mut sock, &reply_ver, net).await;
+                    write_wire_msg(&mut sock, &Message::VerAck, net).await;
+
+                    let mut sent_headers = false;
+                    while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                        match msg {
+                            Message::GetHeaders(_) => {
+                                let headers = if sent_headers {
+                                    Vec::new()
+                                } else {
+                                    sent_headers = true;
+                                    vec![b1.header]
+                                };
+                                write_wire_msg(
+                                    &mut sock,
+                                    &Message::Headers(MsgHeaders { headers }),
+                                    net,
+                                )
+                                .await;
+                            }
+                            Message::GetData(gd) => {
+                                for item in gd.inv_list {
+                                    if item.hash == b1.block_hash() {
+                                        write_wire_msg(&mut sock, &Message::Block(b1.clone()), net)
+                                            .await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = SyncConfig::for_network(network);
+        cfg.connect_peers = vec![peer_addr];
+        cfg.blocks.workers = 1;
+        cfg.blocks.peer_timeout = Duration::from_secs(3);
+
+        let (engine, _status) = SyncEngine::new(Arc::clone(&store), cfg);
+        let engine = engine.with_mempool(Arc::clone(&mempool));
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let snap = engine.sync_once(&stop_rx).await.unwrap();
+
+        assert_eq!(snap.header_height, 1);
+        assert_eq!(snap.indexed_height, 1);
+        assert!(
+            !mempool.contains(&extra_txid),
+            "confirmed tx must be evicted from mempool"
+        );
+    }
+}

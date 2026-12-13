@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Live Mempool</h1>
+    <p class="page-sub">Real-time unconfirmed regular and stake transactions streamed directly from Decred P2P peers</p>
+  </div>
+  <a class="btn" href="/api/v1/mempool">JSON</a>
+</div>
+
+<section class="kpi-grid" data-mempool-live>
+  <div class="kpi">
+    <div class="label">Transactions</div>
+    <div class="value" data-mp-count>{{ tx_count|commas }}</div>
+    <div class="sub">Live P2P stream</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Total Size</div>
+    <div class="value"><span data-mp-bytes>{{ total_bytes }}</span> <span class="text-muted" style="font-size:13px">B</span></div>
+    <div class="sub">Serialized wire bytes</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Total Fees</div>
+    <div class="value"><span data-mp-fees>{{ total_fees }}</span> <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">Estimated pending fees</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Stake Activity</div>
+    <div class="value"><span data-mp-votes>{{ vote_count|commas }}</span> <span class="text-muted" style="font-size:13px">votes</span></div>
+    <div class="sub"><span data-mp-tickets>{{ ticket_count|commas }}</span> pending tickets</div>
+  </div>
+</section>
+
+<section class="panel" data-mp-panel>
+  {% if txs.is_empty() %}
+    <div class="empty">Mempool is currently empty — waiting for new transactions over P2P.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Txid</th>
+          <th>Kind</th>
+          <th class="num">Total Out (DCR)</th>
+          <th class="num">Fee (DCR)</th>
+          <th class="num">Size</th>
+          <th>First Seen</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for t in txs %}
+        <tr>
+          <td class="mono"><a class="link" href="/tx/{{ t.txid }}">{{ t.txid_short }}</a></td>
+          <td><span class="{{ t.badge_class }}">{{ t.tx_kind_label }}</span></td>
+          <td class="num">{{ t.out_dcr }}</td>
+          <td class="num">{{ t.fee_dcr }}</td>
+          <td class="num">{{ t.size|commas }} B</td>
+          <td class="mono text-muted" style="font-size:12px">{{ t.first_seen_utc }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

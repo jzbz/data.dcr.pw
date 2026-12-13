@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Protocol Tools</h1>
+    <p class="page-sub">Pure-Rust Decred transaction decoder, P2P transaction broadcaster, and message signature verifier</p>
+  </div>
+</div>
+
+<section class="panel">
+  <div class="panel-head"><h2>Decode Raw Transaction</h2></div>
+  <div class="panel-body">
+    <form id="tool-decode-form">
+      <textarea class="code-input" name="hex" rows="4" placeholder="Paste raw hex-encoded Decred transaction…" required></textarea>
+      <div class="mt-2"><button type="submit" class="btn btn-primary">Decode Transaction</button></div>
+    </form>
+    <pre id="tool-decode-out" class="code-out" hidden></pre>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Broadcast Raw Transaction</h2></div>
+  <div class="panel-body">
+    <p class="text-muted" style="margin-bottom:10px">Announces a signed full-serialization Decred transaction directly to connected P2P peers via inventory relay.</p>
+    <form id="tool-broadcast-form">
+      <textarea class="code-input" name="hex" rows="4" placeholder="Paste signed raw hex Decred transaction…" required></textarea>
+      <div class="mt-2"><button type="submit" class="btn btn-primary">Broadcast to P2P Network</button></div>
+    </form>
+    <pre id="tool-broadcast-out" class="code-out" hidden></pre>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Verify Signed Message</h2></div>
+  <div class="panel-body">
+    <p class="text-muted" style="margin-bottom:10px">Verifies a compact secp256k1 signature over the standard <code>Decred Signed Message:\n</code> prefix.</p>
+    <form id="tool-verify-form">
+      <div class="kv-grid">
+        <div class="kv">
+          <label class="k" for="vm-addr">Decred Address</label>
+          <input id="vm-addr" class="text-input mt-2" name="address" placeholder="Ds…" required>
+        </div>
+        <div class="kv">
+          <label class="k" for="vm-sig">Base64 Signature</label>
+          <input id="vm-sig" class="text-input mt-2" name="signature" placeholder="65-byte compact base64 signature…" required>
+        </div>
+      </div>
+      <div class="kv mt-4">
+        <label class="k" for="vm-msg">Message</label>
+        <textarea id="vm-msg" class="code-input mt-2" name="message" rows="3" placeholder="Exact signed message text…" required></textarea>
+      </div>
+      <div class="mt-2"><button type="submit" class="btn btn-primary">Verify Signature</button></div>
+    </form>
+    <pre id="tool-verify-out" class="code-out" hidden></pre>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Decred Network Map</h1>
+    <p class="page-sub">Live pure-Rust P2P crawler (HTTPS seeders, DNS seeds, addrv2 &amp; embedded Arti Tor) · Snapshot {{ updated_utc }}</p>
+  </div>
+  <div class="flex">
+    <a class="btn" href="/map/nodes">Node list ({{ summary.total_reachable|commas }})</a>
+    <a class="btn" href="/api/v1/map/summary">JSON</a>
+  </div>
+</div>
+
+<section class="kpi-grid">
+  <div class="kpi">
+    <div class="label">Reachable Nodes</div>
+    <div class="value">{{ summary.total_reachable|commas }}</div>
+    <div class="sub">{{ summary.total_discovered|commas }} discovered endpoints</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Full Nodes</div>
+    <div class="value">{{ summary.full_node_count|commas }}</div>
+    <div class="sub">Advertising SFNodeNetwork</div>
+  </div>
+  <div class="kpi">
+    <div class="label">IPv4 / IPv6 / Tor</div>
+    <div class="value">{{ summary.ipv4_count|commas }} <span class="text-muted" style="font-size:13px">/ {{ summary.ipv6_count|commas }} / {{ summary.onion_count|commas }}</span></div>
+    <div class="sub">Clearnet &amp; Tor v3 .onion</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Countries &amp; ASNs</div>
+    <div class="value">{{ summary.countries.len()|commas }}</div>
+    <div class="sub">{{ summary.asns.len()|commas }} distinct networks</div>
+  </div>
+</section>
+
+<section class="map-card">
+  <div class="map-head">
+    <div class="map-legend">
+      <i><span class="legend-dot is-full"></span>Full Node (IPv4)</i>
+      <i><span class="legend-dot"></span>Peer (IPv4)</i>
+      <i><span class="legend-dot is-v6"></span>IPv6 Peer</i>
+    </div>
+    <div class="map-filters">
+      <button type="button" class="btn active" data-map-filter="all">All</button>
+      <button type="button" class="btn" data-map-filter="full">Full Nodes</button>
+      <button type="button" class="btn" data-map-filter="v4">IPv4</button>
+      <button type="button" class="btn" data-map-filter="v6">IPv6</button>
+    </div>
+  </div>
+  <div id="world-map" role="img" aria-label="Global Decred node distribution map"></div>
+  <script id="world-map-data" type="application/json">{{ nodes_json|safe }}</script>
+</section>
+
+<div class="grid-2">
+  <section class="panel">
+    <div class="panel-head"><h2>Top Countries</h2></div>
+    {% if summary.countries.is_empty() %}
+      <div class="empty">Waiting for geolocation snapshot.</div>
+    {% else %}
+    <ul class="rank-list">
+      {% for c in summary.countries %}
+      {% if loop.index0 < 15 %}
+      <li class="rank-row">
+        <span class="rank-num">{{ loop.index }}</span>
+        <div class="rank-main">
+          <div class="rank-line">
+            <span class="rank-name">{{ c.value }}</span>
+            <span class="rank-count">{{ c.count|commas }} <span class="pct">({{ c.abs_percent }}%)</span></span>
+          </div>
+          <div class="bar"><div class="bar-fill" style="width:{{ c.rel_percent }}%"></div></div>
+        </div>
+      </li>
+      {% endif %}
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h2>Top Networks (ASN)</h2></div>
+    {% if summary.asns.is_empty() %}
+      <div class="empty">Waiting for ASN geolocation data.</div>
+    {% else %}
+    <ul class="rank-list">
+      {% for a in summary.asns %}
+      {% if loop.index0 < 15 %}
+      <li class="rank-row">
+        <span class="rank-num">{{ loop.index }}</span>
+        <div class="rank-main">
+          <div class="rank-line">
+            <span class="rank-name" title="{{ a.value }}">{{ a.value }}</span>
+            <span class="rank-count">{{ a.count|commas }} <span class="pct">({{ a.abs_percent }}%)</span></span>
+          </div>
+          <div class="bar"><div class="bar-fill" style="width:{{ a.rel_percent }}%"></div></div>
+        </div>
+      </li>
+      {% endif %}
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+</div>
+
+<section class="panel">
+  <div class="panel-head"><h2>User Agents</h2></div>
+  {% if summary.user_agents.is_empty() %}
+    <div class="empty">No user agents recorded yet.</div>
+  {% else %}
+  <ul class="rank-list">
+    {% for u in summary.user_agents %}
+    {% if loop.index0 < 15 %}
+    <li class="rank-row">
+      <span class="rank-num">{{ loop.index }}</span>
+      <div class="rank-main">
+        <div class="rank-line">
+          <span class="rank-name mono">{{ u.value }}</span>
+          <span class="rank-count">{{ u.count|commas }} <span class="pct">({{ u.abs_percent }}%)</span></span>
+        </div>
+        <div class="bar"><div class="bar-fill" style="width:{{ u.rel_percent }}%"></div></div>
+      </div>
+    </li>
+    {% endif %}
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ chrome.map_js_url }}"></script>
+{% endblock %}

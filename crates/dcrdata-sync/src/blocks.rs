@@ -1,0 +1,600 @@
+//! Parallel multi-peer P2P block downloader, pre/post-DCP-0005 merkle verifier,
+//! sequential indexer bridge, and reorg reconciler.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use dcrdata_db::{ChainStore, DcrNetwork};
+use dcroxide_chainhash::Hash;
+use dcroxide_wire::{InvType, InvVect, Message, MsgBlock, MsgGetData, MsgPong};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
+use tracing::{debug, info, warn};
+
+use crate::SyncStatus;
+use crate::error::{Result, SyncError};
+use crate::live::LiveEvent;
+use crate::mempool::Mempool;
+use crate::peer_pool::connect_peer;
+
+/// Tuning parameters for parallel block downloading and batch indexing.
+#[derive(Debug, Clone)]
+pub struct BlockSyncConfig {
+    /// Number of concurrent P2P block-download worker tasks.
+    pub workers: usize,
+    /// Number of blocks requested per `getdata` message.
+    pub chunk_size: usize,
+    /// Number of contiguous blocks committed per `redb` transaction during IBD.
+    pub ibd_batch_size: usize,
+    /// Maximum out-of-order verified blocks buffered in memory ahead of the indexer.
+    pub max_buffered_blocks: usize,
+    /// Per-operation peer I/O timeout.
+    pub peer_timeout: Duration,
+}
+
+impl Default for BlockSyncConfig {
+    fn default() -> Self {
+        Self {
+            workers: 6,
+            chunk_size: 16,
+            ibd_batch_size: 512,
+            max_buffered_blocks: 512,
+            peer_timeout: Duration::from_secs(20),
+        }
+    }
+}
+
+/// Validates a downloaded Decred [`MsgBlock`]'s hash, height, serialized size, and
+/// transaction merkle roots (pre-DCP-0005 separate regular+stake roots or DCP-0005
+/// combined merkle root).
+pub fn verify_block_integrity(
+    block: &MsgBlock,
+    expected_height: u32,
+    expected_hash: Hash,
+    network: DcrNetwork,
+) -> Result<()> {
+    let actual_hash = block.block_hash();
+    if actual_hash != expected_hash {
+        return Err(SyncError::Protocol(format!(
+            "block hash mismatch at height {expected_height}: expected {expected_hash}, got {actual_hash}"
+        )));
+    }
+    if block.header.height != expected_height {
+        return Err(SyncError::Protocol(format!(
+            "block header height mismatch: expected {expected_height}, got {}",
+            block.header.height
+        )));
+    }
+    if expected_height > 0 {
+        let actual_size = block.serialize_size() as u32;
+        if block.header.size != actual_size {
+            return Err(SyncError::Protocol(format!(
+                "block size mismatch at height {expected_height}: header says {}, actual {actual_size}",
+                block.header.size
+            )));
+        }
+    }
+
+    if network.is_dcp0005_active(expected_height) {
+        let combined = dcroxide_standalone::calc_combined_tx_tree_merkle_root(
+            &block.transactions,
+            &block.stransactions,
+        );
+        if combined != block.header.merkle_root {
+            return Err(SyncError::Protocol(format!(
+                "DCP-0005 combined merkle root mismatch at height {expected_height}: header {}, computed {combined}",
+                block.header.merkle_root
+            )));
+        }
+    } else {
+        let reg_root = dcroxide_standalone::calc_tx_tree_merkle_root(&block.transactions);
+        if reg_root != block.header.merkle_root {
+            return Err(SyncError::Protocol(format!(
+                "regular merkle root mismatch at height {expected_height}: header {}, computed {reg_root}",
+                block.header.merkle_root
+            )));
+        }
+        let stake_root = dcroxide_standalone::calc_tx_tree_merkle_root(&block.stransactions);
+        if stake_root != block.header.stake_root {
+            return Err(SyncError::Protocol(format!(
+                "stake merkle root mismatch at height {expected_height}: header {}, computed {stake_root}",
+                block.header.stake_root
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ensures genesis block (height `0`) is indexed if `chain.redb` has no blocks yet.
+pub fn ensure_genesis_block(store: &ChainStore) -> Result<()> {
+    let summary = store.chain_summary()?;
+    if summary.indexed_height.is_some() {
+        return Ok(());
+    }
+    let genesis = &store.network().params().genesis_block;
+    store.connect_blocks_batch(&[(0, genesis)])?;
+    info!("indexed genesis block 0 ({})", genesis.block_hash());
+    Ok(())
+}
+
+/// Reconciles the indexed chain against the verified header chain, rolling back
+/// via `undo_log` if a reorg moved the canonical header tip onto a different branch.
+pub fn reconcile_reorg(store: &ChainStore) -> Result<Option<u32>> {
+    let summary = store.chain_summary()?;
+    let (Some(indexed_h), Some(header_h)) = (summary.indexed_height, summary.header_height) else {
+        return Ok(None);
+    };
+
+    let check_h = indexed_h.min(header_h);
+    let indexed_matches = match (store.get_block_meta(check_h)?, store.get_header(check_h)?) {
+        (Some(b), Some(h)) => b.hash == h.hash,
+        _ => false,
+    };
+    if indexed_h <= header_h && indexed_matches {
+        return Ok(None);
+    }
+
+    let mut ancestor = check_h;
+    loop {
+        if let (Some(b), Some(h)) = (store.get_block_meta(ancestor)?, store.get_header(ancestor)?)
+            && b.hash == h.hash
+        {
+            break;
+        }
+        if ancestor == 0 {
+            return Err(SyncError::Protocol(
+                "genesis block hash mismatch between indexed blocks and headers".into(),
+            ));
+        }
+        ancestor -= 1;
+    }
+
+    warn!(
+        "reorg detected: rolling back indexed chain from height {indexed_h} to common ancestor {ancestor}"
+    );
+    store.rollback_to_height(ancestor)?;
+    Ok(Some(ancestor))
+}
+
+/// Downloads and sequentially indexes blocks up to `target_height` using parallel
+/// P2P workers, updating `status` on every committed batch.
+pub async fn sync_blocks_to_height(
+    store: Arc<ChainStore>,
+    candidates: Vec<SocketAddr>,
+    target_height: u32,
+    cfg: &BlockSyncConfig,
+    status: Arc<ArcSwap<SyncStatus>>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<u32> {
+    sync_blocks_to_height_with_hooks(
+        store,
+        candidates,
+        target_height,
+        cfg,
+        status,
+        shutdown,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_blocks_to_height_with_hooks(
+    store: Arc<ChainStore>,
+    candidates: Vec<SocketAddr>,
+    target_height: u32,
+    cfg: &BlockSyncConfig,
+    status: Arc<ArcSwap<SyncStatus>>,
+    shutdown: watch::Receiver<bool>,
+    mempool: Option<Arc<Mempool>>,
+    events_tx: Option<broadcast::Sender<LiveEvent>>,
+) -> Result<u32> {
+    ensure_genesis_block(&store)?;
+    let _ = reconcile_reorg(&store)?;
+
+    let summary = store.chain_summary()?;
+    let start_height = summary.indexed_height.map_or(0, |h| h + 1);
+    if start_height > target_height {
+        return Ok(0);
+    }
+    if candidates.is_empty() {
+        return Err(SyncError::NoPeers);
+    }
+
+    let header_hashes = store.list_header_hashes(start_height, target_height)?;
+    let mut header_iter = header_hashes.into_iter();
+    let mut chunks: VecDeque<Vec<(u32, Hash)>> = VecDeque::new();
+    let mut cur_chunk = Vec::with_capacity(cfg.chunk_size);
+    for expected in start_height..=target_height {
+        let Some((h, hash)) = header_iter.next() else {
+            return Err(SyncError::Protocol(format!(
+                "missing header at height {expected} during block sync"
+            )));
+        };
+        if h != expected {
+            return Err(SyncError::Protocol(format!(
+                "missing header at height {expected} during block sync"
+            )));
+        }
+        cur_chunk.push((h, hash));
+        if cur_chunk.len() >= cfg.chunk_size {
+            chunks.push_back(std::mem::take(&mut cur_chunk));
+            cur_chunk = Vec::with_capacity(cfg.chunk_size);
+        }
+    }
+    if !cur_chunk.is_empty() {
+        chunks.push_back(cur_chunk);
+    }
+
+    let total_needed = target_height - start_height + 1;
+    let total_chunks = chunks.len();
+    let worker_count = cfg.workers.min(candidates.len()).max(1);
+    info!(
+        "downloading {total_needed} blocks ({start_height}..={target_height}) across {worker_count} workers ({total_chunks} chunks)"
+    );
+
+    let queue = Arc::new(Mutex::new(chunks));
+    let buffered_count = Arc::new(AtomicUsize::new(0));
+    let next_needed = Arc::new(AtomicU32::new(start_height));
+    let (tx, mut rx) = mpsc::channel::<(u32, MsgBlock)>(cfg.max_buffered_blocks.max(64));
+
+    let network = store.network();
+    let mut handles = Vec::with_capacity(worker_count);
+
+    for worker_id in 0..worker_count {
+        let queue = Arc::clone(&queue);
+        let candidates = candidates.clone();
+        let tx = tx.clone();
+        let buffered_count = Arc::clone(&buffered_count);
+        let next_needed = Arc::clone(&next_needed);
+        let shutdown = shutdown.clone();
+        let peer_timeout = cfg.peer_timeout;
+        let max_buffered = cfg.max_buffered_blocks;
+
+        handles.push(tokio::spawn(async move {
+            download_worker(
+                worker_id,
+                network,
+                candidates,
+                queue,
+                tx,
+                buffered_count,
+                next_needed,
+                max_buffered,
+                peer_timeout,
+                shutdown,
+            )
+            .await;
+        }));
+    }
+    drop(tx);
+
+    let mut next_height = start_height;
+    let mut pending: BTreeMap<u32, MsgBlock> = BTreeMap::new();
+    let mut indexed_count = 0u32;
+    let started = Instant::now();
+
+    while let Some((height, block)) = rx.recv().await {
+        if *shutdown.borrow() {
+            break;
+        }
+        if height < next_height || pending.insert(height, block).is_some() {
+            buffered_count.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        let mut ready: Vec<(u32, MsgBlock)> = Vec::new();
+        while let Some(blk) = pending.remove(&next_height) {
+            ready.push((next_height, blk));
+            next_height += 1;
+            if ready.len() >= cfg.ibd_batch_size {
+                break;
+            }
+        }
+
+        let should_commit = !ready.is_empty()
+            && (ready.len() >= cfg.ibd_batch_size
+                || next_height > target_height
+                || target_height.saturating_sub(next_height) < 16);
+
+        if should_commit {
+            let batch_len = ready.len();
+            let refs: Vec<(u32, &MsgBlock)> = ready.iter().map(|(h, b)| (*h, b)).collect();
+            let new_summary = store.connect_blocks_batch(&refs)?;
+            if let Some(mp) = &mempool {
+                let confirmed_txids: Vec<Hash> = ready
+                    .iter()
+                    .flat_map(|(_, b)| {
+                        b.transactions
+                            .iter()
+                            .chain(&b.stransactions)
+                            .map(dcroxide_wire::MsgTx::tx_hash)
+                    })
+                    .collect();
+                mp.evict_confirmed(&confirmed_txids);
+            }
+            if let Some(ev_tx) = &events_tx {
+                emit_committed_blocks(ev_tx, &ready);
+            }
+            buffered_count.fetch_sub(batch_len, Ordering::Relaxed);
+            next_needed.store(next_height, Ordering::Release);
+            indexed_count = indexed_count.saturating_add(batch_len as u32);
+
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let bps = f64::from(indexed_count) / elapsed;
+            info!(
+                "indexed block {}/{} ({:.1} blk/s, total_txs={})",
+                new_summary.indexed_height.unwrap_or(0),
+                target_height,
+                bps,
+                new_summary.total_txs
+            );
+
+            let mut snap = (**status.load()).clone();
+            snap.indexed_height = new_summary.indexed_height.unwrap_or(0);
+            snap.header_height = new_summary.header_height.unwrap_or(0);
+            snap.syncing = snap.indexed_height < snap.header_height;
+            snap.current_sbits = new_summary.current_sbits;
+            snap.current_pool_size = new_summary.current_pool_size;
+            status.store(Arc::new(snap));
+        } else if !ready.is_empty() {
+            for (h, b) in ready.into_iter().rev() {
+                next_height -= 1;
+                pending.insert(h, b);
+            }
+            next_needed.store(next_height, Ordering::Release);
+        }
+
+        if next_height > target_height {
+            break;
+        }
+    }
+
+    let mut tail: Vec<(u32, MsgBlock)> = Vec::new();
+    while let Some(blk) = pending.remove(&next_height) {
+        tail.push((next_height, blk));
+        next_height += 1;
+    }
+    if !tail.is_empty() {
+        let refs: Vec<(u32, &MsgBlock)> = tail.iter().map(|(h, b)| (*h, b)).collect();
+        let new_summary = store.connect_blocks_batch(&refs)?;
+        if let Some(mp) = &mempool {
+            let confirmed_txids: Vec<Hash> = tail
+                .iter()
+                .flat_map(|(_, b)| {
+                    b.transactions
+                        .iter()
+                        .chain(&b.stransactions)
+                        .map(dcroxide_wire::MsgTx::tx_hash)
+                })
+                .collect();
+            mp.evict_confirmed(&confirmed_txids);
+        }
+        if let Some(ev_tx) = &events_tx {
+            emit_committed_blocks(ev_tx, &tail);
+        }
+        indexed_count = indexed_count.saturating_add(tail.len() as u32);
+        let mut snap = (**status.load()).clone();
+        snap.indexed_height = new_summary.indexed_height.unwrap_or(0);
+        snap.header_height = new_summary.header_height.unwrap_or(0);
+        snap.syncing = snap.indexed_height < snap.header_height;
+        snap.current_sbits = new_summary.current_sbits;
+        snap.current_pool_size = new_summary.current_pool_size;
+        status.store(Arc::new(snap));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+
+    Ok(indexed_count)
+}
+
+fn emit_committed_blocks(ev_tx: &broadcast::Sender<LiveEvent>, committed: &[(u32, MsgBlock)]) {
+    if committed.len() <= 4 {
+        for (h, b) in committed {
+            let _ = ev_tx.send(LiveEvent::NewBlock {
+                height: *h,
+                hash: b.block_hash().to_string(),
+                tx_count: (b.transactions.len() + b.stransactions.len()) as u32,
+                voters: b.header.voters,
+                tickets: b.header.fresh_stake,
+                time: b.header.timestamp,
+            });
+        }
+    } else if let Some((h, b)) = committed.last() {
+        let _ = ev_tx.send(LiveEvent::NewBlock {
+            height: *h,
+            hash: b.block_hash().to_string(),
+            tx_count: (b.transactions.len() + b.stransactions.len()) as u32,
+            voters: b.header.voters,
+            tickets: b.header.fresh_stake,
+            time: b.header.timestamp,
+        });
+    }
+}
+
+type ChunkQueue = Arc<Mutex<VecDeque<Vec<(u32, Hash)>>>>;
+
+#[allow(clippy::too_many_arguments)]
+async fn download_worker(
+    worker_id: usize,
+    network: DcrNetwork,
+    candidates: Vec<SocketAddr>,
+    queue: ChunkQueue,
+    tx: mpsc::Sender<(u32, MsgBlock)>,
+    buffered_count: Arc<AtomicUsize>,
+    next_needed: Arc<AtomicU32>,
+    max_buffered: usize,
+    peer_timeout: Duration,
+    shutdown: watch::Receiver<bool>,
+) {
+    let mut peer_idx = worker_id % candidates.len();
+    let mut conn_opt = None;
+    let mut consecutive_failures = 0usize;
+
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+
+        // Pop the next chunk, checking whether it contains `next_needed` so we never deadlock
+        // when out-of-order blocks fill `max_buffered`.
+        let chunk_opt = {
+            let mut q = queue.lock().await;
+            let needed = next_needed.load(Ordering::Acquire);
+            let front_has_needed = q
+                .front()
+                .is_some_and(|c| c.iter().any(|(h, _)| *h <= needed));
+            if !front_has_needed && buffered_count.load(Ordering::Relaxed) >= max_buffered {
+                drop(q);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+            q.pop_front()
+        };
+        let Some(chunk) = chunk_opt else {
+            return;
+        };
+
+        // Ensure we hold a live full-node connection.
+        if conn_opt.is_none() {
+            let mut connected = false;
+            for _ in 0..candidates.len() {
+                if *shutdown.borrow() {
+                    queue.lock().await.push_front(chunk);
+                    return;
+                }
+                let addr = candidates[peer_idx % candidates.len()];
+                peer_idx = peer_idx.wrapping_add(1);
+                match connect_peer(addr, network, 0, peer_timeout).await {
+                    Ok((c, info)) if info.is_full_node() => {
+                        debug!(
+                            "worker {worker_id} connected to {addr} ({})",
+                            info.user_agent
+                        );
+                        conn_opt = Some(c);
+                        connected = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        debug!("worker {worker_id} connect {addr} failed: {e}");
+                    }
+                }
+            }
+            if !connected {
+                consecutive_failures += 1;
+                queue.lock().await.push_front(chunk);
+                if consecutive_failures >= 3 {
+                    warn!("worker {worker_id} could not connect to any full peer, exiting");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        }
+
+        let Some(conn) = conn_opt.as_mut() else {
+            queue.lock().await.push_front(chunk);
+            continue;
+        };
+
+        match fetch_chunk(conn, &chunk, network, peer_timeout, &shutdown).await {
+            Ok(downloaded) => {
+                consecutive_failures = 0;
+                for (h, blk) in downloaded {
+                    buffered_count.fetch_add(1, Ordering::Relaxed);
+                    if tx.send((h, blk)).await.is_err() {
+                        buffered_count.fetch_sub(1, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                debug!("worker {worker_id} chunk download failed: {e}");
+                conn_opt = None;
+                consecutive_failures += 1;
+                queue.lock().await.push_front(chunk);
+                if consecutive_failures >= candidates.len().saturating_mul(2).max(6) {
+                    warn!("worker {worker_id} hit retry limit, exiting");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn fetch_chunk(
+    conn: &mut crate::wire_io::PeerConnection,
+    chunk: &[(u32, Hash)],
+    network: DcrNetwork,
+    peer_timeout: Duration,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<Vec<(u32, MsgBlock)>> {
+    let inv_list: Vec<InvVect> = chunk
+        .iter()
+        .map(|(_, hash)| InvVect {
+            inv_type: InvType::BLOCK,
+            hash: *hash,
+        })
+        .collect();
+    conn.send(&Message::GetData(MsgGetData { inv_list }))
+        .await?;
+
+    let mut expected: HashMap<Hash, u32> = chunk.iter().map(|&(h, hash)| (hash, h)).collect();
+    let mut out = Vec::with_capacity(chunk.len());
+    let deadline = Instant::now() + peer_timeout.saturating_mul(chunk.len().min(8) as u32);
+    let mut non_matching = 0usize;
+
+    while !expected.is_empty() {
+        if *shutdown.borrow() {
+            return Err(SyncError::Shutdown);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(SyncError::Protocol(
+                "chunk download deadline exceeded".into(),
+            ));
+        };
+        let msg = tokio::time::timeout(remaining.min(peer_timeout), conn.recv_raw())
+            .await
+            .map_err(|_| SyncError::Protocol("timed out waiting for block".into()))??;
+
+        match msg {
+            Message::Block(blk) => {
+                let hash = blk.block_hash();
+                if let Some(height) = expected.remove(&hash) {
+                    verify_block_integrity(&blk, height, hash, network)?;
+                    out.push((height, blk));
+                }
+            }
+            Message::NotFound(nf) => {
+                for iv in nf.inv_list {
+                    if expected.contains_key(&iv.hash) {
+                        return Err(SyncError::Protocol(format!(
+                            "peer reported notfound for block {}",
+                            iv.hash
+                        )));
+                    }
+                }
+            }
+            Message::Ping(p) => {
+                conn.send(&Message::Pong(MsgPong { nonce: p.nonce }))
+                    .await?;
+            }
+            _ => {
+                non_matching += 1;
+                if non_matching > 512 {
+                    return Err(SyncError::Protocol(
+                        "too many non-block frames while waiting for chunk".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}

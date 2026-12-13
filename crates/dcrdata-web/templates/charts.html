@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Chain Analytics Charts</h1>
+    <p class="page-sub">Server-rendered SVG time series from {{ day_count|commas }} indexed UTC days · zero third-party chart scripts</p>
+  </div>
+  <a class="btn" href="/api/v1/charts">JSON</a>
+</div>
+
+{% if charts.is_empty() %}
+<section class="panel">
+  <div class="empty">No daily chain statistics indexed yet.</div>
+</section>
+{% else %}
+<div class="grid-2">
+  {% for c in charts %}
+  <section class="panel">
+    <div class="panel-head">
+      <h2>{{ c.title }}</h2>
+      <span class="mono" style="font-weight:600">{{ c.latest_fmt }}</span>
+    </div>
+    <div class="panel-body">
+      <svg class="chart-svg" viewBox="0 0 600 220" preserveAspectRatio="none" role="img" aria-label="{{ c.title }}">
+        <polygon points="{{ c.area_pts }}" fill="{{ c.color }}" fill-opacity="0.16"/>
+        <polyline points="{{ c.line_pts }}" fill="none" stroke="{{ c.color }}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+      </svg>
+      <div class="flex mt-2" style="justify-content:space-between;font-size:12px">
+        <span class="text-muted mono">Min: {{ c.min_fmt }}</span>
+        <span class="text-muted mono">Max: {{ c.max_fmt }}</span>
+      </div>
+    </div>
+  </section>
+  {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

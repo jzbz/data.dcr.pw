@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Decentralized Treasury</h1>
+    <p class="page-sub">On-chain DCP-0006 treasury accounting tracked from TreasuryBase, TAdd, and TSpend stake transactions</p>
+  </div>
+  <a class="btn" href="/api/v1/treasury">JSON</a>
+</div>
+
+<section class="kpi-grid">
+  <div class="kpi">
+    <div class="label">Treasury Balance</div>
+    <div class="value">{{ balance_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">Net on-chain decentralized balance</div>
+  </div>
+  <div class="kpi">
+    <div class="label">TreasuryBase Inflows</div>
+    <div class="value">{{ tbase_inflow_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ tbase_count }} block subsidy allocations</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Voluntary TAdd Inflows</div>
+    <div class="value">{{ tadd_inflow_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ tadd_count }} TAdd transactions</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Approved TSpend Payouts</div>
+    <div class="value">{{ tspend_payout_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ tspend_count }} TSpend transactions</div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Recent Treasury Events (TAdd &amp; TSpend)</h2></div>
+  {% if events.is_empty() %}
+    <div class="empty">No decentralized treasury TAdd or TSpend events indexed yet (activates at DCP-0006 height).</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Block</th>
+          <th>Kind</th>
+          <th>Txid</th>
+          <th class="num">Amount (DCR)</th>
+          <th class="num">Fee (DCR)</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for ev in events %}
+        <tr>
+          <td class="mono"><a class="link" href="/block/{{ ev.height }}">{{ ev.height|commas }}</a></td>
+          <td>
+            {% if ev.is_spend %}
+              <span class="badge badge-violet">{{ ev.kind_label }}</span>
+            {% else %}
+              <span class="badge badge-cyan">{{ ev.kind_label }}</span>
+            {% endif %}
+          </td>
+          <td class="mono"><a class="link" href="/tx/{{ ev.txid }}">{{ ev.txid_short }}</a></td>
+          <td class="num">{{ ev.amount_dcr }}</td>
+          <td class="num">{{ ev.fee_dcr }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

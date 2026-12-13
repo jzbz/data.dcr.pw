@@ -1,0 +1,602 @@
+//! Unified Axum web server for `data.dcr.pw` (Block Explorer + Network Map + API + WS).
+
+pub mod api;
+pub mod assets;
+pub mod pages;
+pub mod ratelimit;
+pub mod state;
+
+use axum::http::{HeaderName, HeaderValue, header};
+use axum::routing::{get, post};
+use axum::{Extension, Router, middleware};
+use tower_http::compression::CompressionLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
+
+pub use ratelimit::{RateLimitConfig, RateLimiter};
+pub use state::{AppState, Chrome};
+
+/// Builds the complete `data.dcr.pw` Axum [`Router`] with default rate limiting,
+/// CSP/security headers, and gzip compression.
+pub fn build_router(state: AppState) -> Router {
+    build_router_with_config(state, RateLimitConfig::default())
+}
+
+/// Builds the complete `data.dcr.pw` Axum [`Router`] with explicit [`RateLimitConfig`].
+pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) -> Router {
+    let limiter = RateLimiter::new(rate_limit);
+    let ws_limiter = api::WsLimiter::new(rate_limit.max_ws_connections, rate_limit.ws_send_timeout);
+    let dl_limiter = pages::DownloadLimiter::new(rate_limit.max_concurrent_downloads);
+    Router::new()
+        // Static assets embedded at compile time
+        .route("/public/{*path}", get(assets::serve_asset))
+        // HTML Explorer + Network Map routes
+        .route("/", get(pages::dashboard))
+        .route("/blocks", get(pages::blocks_list))
+        .route("/block/{id}", get(pages::block_detail))
+        .route("/mempool", get(pages::mempool_page))
+        .route("/tx/{txid}", get(pages::tx_detail))
+        .route("/address/{addr}", get(pages::address_page))
+        .route("/download/address/{addr_csv}", get(pages::address_csv))
+        .route("/staking", get(pages::staking_page))
+        .route("/treasury", get(pages::treasury_page))
+        .route("/governance", get(pages::governance_page))
+        .route("/map", get(pages::map_page))
+        .route("/map/nodes", get(pages::map_nodes_page))
+        .route("/map/node/{key}", get(pages::map_node_detail))
+        .route("/charts", get(pages::charts_page))
+        .route("/tools", get(pages::tools_page))
+        .route("/api", get(pages::api_docs_page))
+        .route("/search", get(pages::search))
+        // REST JSON API (/api/v1)
+        .route("/api/v1", get(api::api_index))
+        .route("/api/v1/status", get(api::api_status))
+        .route("/api/v1/blocks", get(api::api_blocks))
+        .route("/api/v1/block/{id}", get(api::api_block))
+        .route("/api/v1/tx/{txid}", get(api::api_tx))
+        .route("/api/v1/address/{addr}", get(api::api_address))
+        .route("/api/v1/mempool", get(api::api_mempool))
+        .route("/api/v1/staking", get(api::api_staking))
+        .route("/api/v1/treasury", get(api::api_treasury))
+        .route("/api/v1/agendas", get(api::api_agendas))
+        .route("/api/v1/charts", get(api::api_charts))
+        .route("/api/v1/map/summary", get(api::api_map_summary))
+        .route("/api/v1/map/nodes", get(api::api_map_nodes))
+        .route("/api/v1/tools/decode", post(api::api_tool_decode))
+        .route("/api/v1/tools/broadcast", post(api::api_tool_broadcast))
+        .route(
+            "/api/v1/tools/verify-message",
+            post(api::api_tool_verify_message),
+        )
+        // Live WebSocket feed
+        .route("/ws", get(api::ws_handler))
+        .layer(Extension(ws_limiter))
+        .layer(Extension(dl_limiter))
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(
+            limiter,
+            ratelimit::rate_limit_middleware,
+        ))
+        .layer(CompressionLayer::new())
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'",
+            ),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("referrer-policy"),
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arc_swap::ArcSwap;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use base64::Engine as _;
+    use dcrdata_crawler::{NetworkNode, NetworkSnapshot, NetworkSummary, RankedCount};
+    use dcrdata_db::{ChainStore, DcrNetwork};
+    use dcrdata_sync::{Mempool, SyncStatus, TxBroadcaster};
+    use dcroxide_chainhash::{Hash, hash_b};
+    use dcroxide_dcrec::secp256k1::{PrivateKey, ecdsa};
+    use dcroxide_txscript::stdaddr::{hash160, new_address_pub_key_hash_ecdsa_secp256k1_v0};
+    use dcroxide_txscript::{OP_CHECKSIG, OP_DATA_20, OP_DUP, OP_EQUALVERIFY, OP_HASH160};
+    use dcroxide_wire::{
+        BlockHeader, MsgBlock, MsgTx, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX, OutPoint,
+        TX_TREE_REGULAR, TxIn, TxOut, TxSerializeType, write_var_int,
+    };
+    use tempfile::tempdir;
+    use tokio::sync::broadcast;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn test_state(store: Arc<ChainStore>, network: DcrNetwork, snap: NetworkSnapshot) -> AppState {
+        let (events_tx, _) = broadcast::channel(16);
+        let tip = store
+            .chain_summary()
+            .ok()
+            .and_then(|s| s.indexed_height)
+            .unwrap_or(0);
+        AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus {
+                network: network.id().into(),
+                header_height: tip,
+                indexed_height: tip,
+                ..Default::default()
+            })),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(snap)),
+            events_tx,
+            network,
+        }
+    }
+
+    #[tokio::test]
+    async fn core_html_and_api_routes_respond_ok() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let genesis = &DcrNetwork::Mainnet.params().genesis_block;
+        store.connect_blocks_batch(&[(0, genesis)]).unwrap();
+
+        let app = build_router(test_state(
+            store,
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+        ));
+
+        for path in [
+            "/",
+            "/blocks",
+            "/block/0",
+            "/mempool",
+            "/staking",
+            "/treasury",
+            "/governance",
+            "/map",
+            "/map/nodes",
+            "/charts",
+            "/tools",
+            "/api",
+            "/api/v1",
+            "/api/v1/status",
+            "/api/v1/blocks",
+            "/api/v1/block/0",
+            "/api/v1/block/best",
+            "/api/v1/mempool",
+            "/api/v1/staking",
+            "/api/v1/treasury",
+            "/api/v1/agendas",
+            "/api/v1/charts",
+            "/api/v1/map/summary",
+            "/api/v1/map/nodes",
+            "/public/css/main.css",
+            "/public/js/worldmap.js",
+            "/public/js/app.js",
+            "/public/images/dcr.svg",
+            "/public/images/og-card.png",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "route {path} failed");
+        }
+
+        // Verify OG metadata and title on dashboard.
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("<title>Decred Dashboard · data.dcr.pw</title>"));
+        assert!(html.contains(
+            r#"property="og:image" content="https://data.dcr.pw/public/images/og-card.png?v="#
+        ));
+        assert!(html.contains(r#"name="twitter:card" content="summary_large_image""#));
+
+        // Short hex strings must never be parsed as left-padded hashes.
+        for bad in ["/block/deadbeef", "/api/v1/block/deadbeef", "/tx/deadbeef"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(bad).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "route {bad}");
+        }
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tx/deadbeef")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn map_and_node_pages_escape_script_tags_in_embedded_json() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let malicious_ua = "/dcrd:</script><script>alert(1)</script>/";
+        let node = NetworkNode {
+            key: "1.2.3.4:9108".to_string(),
+            host: "1.2.3.4".to_string(),
+            port: 9108,
+            net_type: "ipv4".to_string(),
+            user_agent: malicious_ua.to_string(),
+            protocol_version: 12,
+            services: 1,
+            is_full_node: true,
+            start_height: 950_000,
+            latency_ms: 42,
+            country_code: "US".to_string(),
+            country_name: "A&B<Country>".to_string(),
+            city: "Test".to_string(),
+            lat: 39.0,
+            lon: -77.0,
+            asn: "AS1".to_string(),
+            first_seen: 1_750_000_000,
+            last_seen: 1_750_000_000,
+            last_success: 1_750_000_000,
+        };
+        let snapshot = NetworkSnapshot {
+            summary: NetworkSummary {
+                total_reachable: 1,
+                total_discovered: 1,
+                full_node_count: 1,
+                ipv4_count: 1,
+                countries: vec![RankedCount {
+                    value: "A&B<Country>".to_string(),
+                    code: Some("US".to_string()),
+                    count: 1,
+                    abs_percent: 100,
+                    rel_percent: 100,
+                }],
+                ..Default::default()
+            },
+            nodes: vec![node],
+        };
+        let app = build_router(test_state(store, DcrNetwork::Mainnet, snapshot));
+
+        for uri in ["/map", "/map/node/1.2.3.4:9108"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(
+                !html.contains("</script><script>"),
+                "unescaped </script><script> injection found on {uri}"
+            );
+            let marker = r#"<script id="world-map-data" type="application/json">"#;
+            let start = html.find(marker).expect("world-map-data tag") + marker.len();
+            let end = html[start..].find("</script>").expect("closing script") + start;
+            let parsed: Vec<serde_json::Value> =
+                serde_json::from_str(&html[start..end]).expect("valid JSON inside script tag");
+            assert_eq!(parsed[0]["user_agent"].as_str(), Some(malicious_ua));
+            assert_eq!(parsed[0]["country_name"].as_str(), Some("A&B<Country>"));
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_decode_and_verify_message_round_trip() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let app = build_router(test_state(
+            store,
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+        ));
+
+        // 1. Decode a valid Decred MsgTx.
+        let tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x22; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 99_990_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let raw_hex = hex::encode(tx.serialize());
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/decode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"hex":"{raw_hex}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let decoded: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            decoded["txid"].as_str(),
+            Some(tx.tx_hash().to_string().as_str())
+        );
+
+        // 2. Sign and verify a Decred signed message.
+        let sk = PrivateKey::from_bytes(&[0x42; 32]).unwrap();
+        let pk_hash = hash160(&sk.public_key().serialize_compressed());
+        let addr =
+            new_address_pub_key_hash_ecdsa_secp256k1_v0(&pk_hash, DcrNetwork::Mainnet.params())
+                .unwrap()
+                .encode();
+        let message = "Decred pure Rust verification check";
+        let mut preimage = Vec::new();
+        let magic = "Decred Signed Message:\n";
+        write_var_int(&mut preimage, magic.len() as u64);
+        preimage.extend_from_slice(magic.as_bytes());
+        write_var_int(&mut preimage, message.len() as u64);
+        preimage.extend_from_slice(message.as_bytes());
+        let digest = hash_b(&preimage);
+        let sig = ecdsa::sign_compact(&sk, &digest, true);
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig);
+
+        let payload = serde_json::json!({
+            "address": addr,
+            "signature": sig_b64,
+            "message": message,
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/verify-message")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let verified: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(verified["valid"].as_bool(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn download_csv_exports_history_and_enforces_rate_limit() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let genesis = &DcrNetwork::Mainnet.params().genesis_block;
+        let hash20 = [0x44; 20];
+        let alice =
+            new_address_pub_key_hash_ecdsa_secp256k1_v0(&hash20, DcrNetwork::Mainnet.params())
+                .unwrap()
+                .encode();
+        let mut p2pkh = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+        p2pkh.extend_from_slice(&hash20);
+        p2pkh.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+
+        let cb = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![1, 2, 3, 4],
+            }],
+            tx_out: vec![TxOut {
+                value: 3_000_000_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let spend = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb.tx_hash(),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 2_999_990_000,
+                version: 0,
+                pk_script: p2pkh,
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let blk1 = MsgBlock {
+            header: BlockHeader {
+                version: 1,
+                prev_block: genesis.block_hash(),
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits: 0x0001,
+                final_state: [0; 6],
+                voters: 0,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 0,
+                bits: 0x1d00_ffff,
+                sbits: 200_000_000,
+                height: 1,
+                size: 0,
+                timestamp: genesis.header.timestamp + 300,
+                nonce: 1,
+                extra_data: [0; 32],
+                stake_version: 0,
+            },
+            transactions: vec![cb, spend],
+            stransactions: Vec::new(),
+        };
+        store
+            .connect_blocks_batch(&[(0, genesis), (1, &blk1)])
+            .unwrap();
+
+        let app = build_router(test_state(
+            store,
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+        ));
+        let uri = format!("/download/address/{alice}.csv");
+
+        let resp1 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let csv = String::from_utf8(
+            axum::body::to_bytes(resp1.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(csv.lines().count(), 3, "header + 2 tx rows expected: {csv}");
+
+        let resp2 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+
+        let resp3 = app
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn websocket_endpoint_enforces_max_concurrent_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn open_ws(addr: std::net::SocketAddr) -> (TcpStream, String) {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).await.unwrap();
+            let status_line = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            (stream, status_line)
+        }
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let app = build_router_with_config(
+            test_state(store, DcrNetwork::Mainnet, NetworkSnapshot::default()),
+            RateLimitConfig {
+                max_ws_connections: 2,
+                ..RateLimitConfig::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let (s1, line1) = open_ws(addr).await;
+        assert!(line1.contains("101"), "expected 101, got {line1}");
+        let (_s2, line2) = open_ws(addr).await;
+        assert!(line2.contains("101"), "expected 101, got {line2}");
+        let (_s3, line3) = open_ws(addr).await;
+        assert!(line3.contains("503"), "expected 503, got {line3}");
+
+        drop(s1);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (_s4, line4) = open_ws(addr).await;
+        assert!(
+            line4.contains("101"),
+            "expected 101 after release, got {line4}"
+        );
+
+        server.abort();
+    }
+}

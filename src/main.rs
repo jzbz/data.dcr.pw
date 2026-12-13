@@ -1,0 +1,504 @@
+//! `dcrdata` — pure-Rust Decred block explorer and P2P network mapper binary.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use dcrdata_crawler::{CrawlerConfig, NetworkCrawler};
+use dcrdata_db::{ChainStore, CrawlerStore, DcrNetwork};
+use dcrdata_sync::{
+    BlockSyncConfig, LiveEvent, LivePeerPoolConfig, Mempool, SyncConfig, SyncEngine, TxBroadcaster,
+    run_live_peer_pool,
+};
+use dcrdata_web::state::fmt_dcr;
+use dcrdata_web::{AppState, RateLimitConfig, build_router_with_config};
+use dcroxide_chainhash::Hash;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, watch};
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "dcrdata",
+    version,
+    about = "Pure-Rust Decred block explorer and P2P network mapper (no dcrd or PostgreSQL required)"
+)]
+struct Cli {
+    /// Target Decred network (`main`, `test`, `sim`, `reg`).
+    #[arg(long, env = "DCRDATA_NETWORK", default_value = "main")]
+    network: DcrNetwork,
+
+    /// Data directory holding `chain.redb`, `crawler.redb`, and `blocks/`.
+    #[arg(long, env = "DCRDATA_DATA_DIR", default_value = "./data")]
+    data_dir: PathBuf,
+
+    /// `redb` cache size in MiB (larger speeds up initial block download).
+    #[arg(
+        long,
+        alias = "db-cache-mb",
+        env = "DCRDATA_CACHE_MB",
+        default_value_t = 512
+    )]
+    cache_mb: usize,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the unified web server (Block Explorer + Network Map + API + WS) alongside
+    /// background P2P syncing, live mempool streaming, and network crawling.
+    Serve {
+        /// HTTP listen address (`ip:port`).
+        #[arg(
+            long,
+            alias = "bind",
+            env = "DCRDATA_LISTEN",
+            default_value = "127.0.0.1:8888"
+        )]
+        listen: SocketAddr,
+
+        /// Optional explicit peer `ip:port` addresses to prioritize before seeders.
+        #[arg(long = "connect")]
+        connect_peers: Vec<SocketAddr>,
+
+        /// Number of parallel P2P block-download workers.
+        #[arg(long, default_value_t = 6)]
+        workers: usize,
+
+        /// Maximum simultaneous clearnet crawler probes.
+        #[arg(long, default_value_t = 256)]
+        crawl_concurrency: usize,
+
+        /// Interval in seconds between network crawl cycles.
+        #[arg(long, env = "DCRDATA_CRAWL_INTERVAL_SECS", default_value_t = 300)]
+        crawl_interval_secs: u64,
+
+        /// Optional external SOCKS5 proxy (e.g. `127.0.0.1:9050`) for `.onion` peers
+        /// (overrides the built-in Arti Tor client).
+        #[arg(long, alias = "tor-socks5", env = "DCRDATA_TOR_SOCKS5")]
+        socks5: Option<SocketAddr>,
+
+        /// Disable Tor `.onion` probing (skip bootstrapping the built-in Arti client).
+        #[arg(long, env = "DCRDATA_NO_TOR")]
+        no_tor: bool,
+
+        /// Optional local `.mmdb` City database path (overrides `ip-api.com`).
+        #[arg(long, alias = "geo-city-mmdb", env = "DCRDATA_GEO_CITY_MMDB")]
+        geoip_city: Option<PathBuf>,
+
+        /// Optional local `.mmdb` ASN database path (overrides `ip-api.com`).
+        #[arg(long, alias = "geo-asn-mmdb", env = "DCRDATA_GEO_ASN_MMDB")]
+        geoip_asn: Option<PathBuf>,
+
+        /// Trust `X-Real-IP` / `X-Forwarded-For` headers when behind a reverse proxy (e.g. Caddy).
+        #[arg(long, env = "DCRDATA_TRUST_PROXY")]
+        trust_proxy: bool,
+
+        /// Disable background blockchain syncing (serve existing `chain.redb` only).
+        #[arg(long)]
+        no_sync: bool,
+
+        /// Disable background network map crawling (serve existing `crawler.redb` only).
+        #[arg(long, alias = "no-crawler")]
+        no_crawl: bool,
+    },
+    /// Sync headers and blocks directly from the Decred P2P network into `chain.redb`.
+    Sync {
+        /// Optional explicit peer `ip:port` addresses to prioritize before seeders.
+        #[arg(long = "connect")]
+        connect_peers: Vec<SocketAddr>,
+
+        /// Number of parallel P2P block-download worker connections.
+        #[arg(long, default_value_t = 6)]
+        workers: usize,
+
+        /// Number of blocks per `getdata` request chunk.
+        #[arg(long, default_value_t = 16)]
+        chunk_size: usize,
+
+        /// Number of blocks committed per `redb` transaction during IBD.
+        #[arg(long, default_value_t = 512)]
+        batch_size: usize,
+
+        /// Optional maximum height to sync up to (useful for smoke tests).
+        #[arg(long)]
+        max_height: Option<u32>,
+
+        /// Only sync and verify headers without downloading full blocks.
+        #[arg(long)]
+        headers_only: bool,
+
+        /// Exit after a single sync cycle instead of following the chain tip continuously.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Crawl the Decred P2P network, geolocate reachable nodes, and persist to `crawler.redb`.
+    Crawl {
+        /// Maximum simultaneous clearnet TCP probes.
+        #[arg(long, default_value_t = 256)]
+        concurrency: usize,
+
+        /// Optional cap on probes per crawl cycle (useful for quick smoke checks).
+        #[arg(long)]
+        max_probes: Option<usize>,
+
+        /// Optional external SOCKS5 proxy (e.g. `127.0.0.1:9050`) for `.onion` peers
+        /// (overrides the built-in Arti Tor client).
+        #[arg(long, alias = "tor-socks5", env = "DCRDATA_TOR_SOCKS5")]
+        socks5: Option<SocketAddr>,
+
+        /// Disable Tor `.onion` probing (skip bootstrapping the built-in Arti client).
+        #[arg(long, env = "DCRDATA_NO_TOR")]
+        no_tor: bool,
+
+        /// Optional local `.mmdb` City database path (overrides `ip-api.com`).
+        #[arg(long, alias = "geo-city-mmdb", env = "DCRDATA_GEO_CITY_MMDB")]
+        geoip_city: Option<PathBuf>,
+
+        /// Optional local `.mmdb` ASN database path (overrides `ip-api.com`).
+        #[arg(long, alias = "geo-asn-mmdb", env = "DCRDATA_GEO_ASN_MMDB")]
+        geoip_asn: Option<PathBuf>,
+
+        /// Skip IP geolocation lookups.
+        #[arg(long)]
+        skip_geo: bool,
+
+        /// Run a single crawl cycle and print the summary.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Print current database sync status and chain statistics.
+    Status,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let cache_bytes = cli.cache_mb.saturating_mul(1024 * 1024);
+
+    let store = match ChainStore::open(&cli.data_dir, cli.network, cache_bytes) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            error!(
+                "failed opening ChainStore at {}: {e}",
+                cli.data_dir.display()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    match cli.command {
+        Command::Serve {
+            listen,
+            connect_peers,
+            workers,
+            crawl_concurrency,
+            crawl_interval_secs,
+            socks5,
+            no_tor,
+            geoip_city,
+            geoip_asn,
+            trust_proxy,
+            no_sync,
+            no_crawl,
+        } => {
+            let crawler_store = match CrawlerStore::open(&cli.data_dir) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    error!("failed opening CrawlerStore: {e}");
+                    std::process::exit(1);
+                }
+            };
+
+            let mut sync_cfg = SyncConfig::for_network(cli.network);
+            sync_cfg.connect_peers.clone_from(&connect_peers);
+            sync_cfg.blocks.workers = workers.max(1);
+            let (sync_engine, sync_status) = SyncEngine::new(Arc::clone(&store), sync_cfg);
+
+            let mut crawl_cfg = CrawlerConfig::for_network(cli.network);
+            crawl_cfg.max_concurrent_clearnet = crawl_concurrency.max(1);
+            crawl_cfg.crawl_interval = Duration::from_secs(crawl_interval_secs.max(30));
+            crawl_cfg.socks5_proxy = socks5;
+            crawl_cfg.arti_dir = (!no_tor && socks5.is_none()).then(|| cli.data_dir.join("arti"));
+            crawl_cfg.geo_city_mmdb = geoip_city;
+            crawl_cfg.geo_asn_mmdb = geoip_asn;
+            let (crawler, crawler_snap) = match NetworkCrawler::new(crawl_cfg, crawler_store) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    error!("failed initializing NetworkCrawler: {e}");
+                    std::process::exit(1);
+                }
+            };
+
+            let mempool = Arc::new(Mempool::new());
+            let broadcaster = Arc::new(TxBroadcaster::new());
+            let (events_tx, _) = broadcast::channel::<LiveEvent>(256);
+            let (tip_notify_tx, tip_notify_rx) = watch::channel(0u64);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+            let sync_engine = sync_engine
+                .with_mempool(Arc::clone(&mempool))
+                .with_events(events_tx.clone())
+                .with_tip_notify(tip_notify_rx);
+
+            spawn_shutdown_handler(shutdown_tx);
+
+            if !no_sync {
+                let rx = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    sync_engine.run_forever(rx).await;
+                });
+
+                let live_cfg = LivePeerPoolConfig {
+                    explicit_peers: connect_peers,
+                    ..LivePeerPoolConfig::default()
+                };
+                tokio::spawn(run_live_peer_pool(
+                    live_cfg,
+                    Arc::clone(&store),
+                    Arc::clone(&mempool),
+                    Arc::clone(&broadcaster),
+                    events_tx.clone(),
+                    tip_notify_tx,
+                    shutdown_rx.clone(),
+                ));
+            }
+
+            if !no_crawl {
+                let rx = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    crawler.run_forever(rx).await;
+                });
+            }
+
+            let state = AppState {
+                store,
+                sync_status,
+                mempool,
+                broadcaster,
+                crawler_snap,
+                events_tx,
+                network: cli.network,
+            };
+            let rl_cfg = RateLimitConfig {
+                trust_proxy,
+                ..RateLimitConfig::default()
+            };
+            let app = build_router_with_config(state, rl_cfg);
+
+            let listener = match TcpListener::bind(listen).await {
+                Ok(l) => l,
+                Err(e) => {
+                    error!("failed binding HTTP listener on {listen}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            info!("data.dcr.pw listening on http://{listen}/");
+
+            let mut stop_rx = shutdown_rx.clone();
+            if let Err(e) = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.changed().await;
+            })
+            .await
+            {
+                error!("HTTP server exited with error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Command::Status => match store.chain_summary() {
+            Ok(s) => {
+                let crawled_count = CrawlerStore::open(&cli.data_dir)
+                    .ok()
+                    .and_then(|c| c.load_nodes().ok())
+                    .map_or(0, |v| v.len());
+                println!("network:        {}", cli.network);
+                println!(
+                    "headers:        {} ({})",
+                    s.header_height
+                        .map_or_else(|| "none".into(), |h| h.to_string()),
+                    Hash(s.header_hash)
+                );
+                println!(
+                    "indexed:        {} ({})",
+                    s.indexed_height
+                        .map_or_else(|| "none".into(), |h| h.to_string()),
+                    Hash(s.indexed_hash)
+                );
+                println!("total_txs:      {}", s.total_txs);
+                println!("total_issued:   {} DCR", fmt_dcr(s.total_issued_atoms));
+                println!(
+                    "staking:        sbits={} DCR pool={} tickets={} votes={} revocations={}",
+                    fmt_dcr(s.current_sbits),
+                    s.current_pool_size,
+                    s.total_tickets,
+                    s.total_votes,
+                    s.total_revocations
+                );
+                println!(
+                    "treasury:       balance={} DCR (tbase={} tadd={} tspend={})",
+                    fmt_dcr(s.treasury_balance_atoms),
+                    s.treasury_tbase_count,
+                    s.treasury_tadd_count,
+                    s.treasury_tspend_count
+                );
+                println!("crawled_nodes:  {crawled_count}");
+            }
+            Err(e) => {
+                error!("failed reading chain summary: {e}");
+                std::process::exit(1);
+            }
+        },
+        Command::Sync {
+            connect_peers,
+            workers,
+            chunk_size,
+            batch_size,
+            max_height,
+            headers_only,
+            once,
+        } => {
+            let mut cfg = SyncConfig::for_network(cli.network);
+            cfg.connect_peers = connect_peers;
+            cfg.max_height = max_height;
+            cfg.headers_only = headers_only;
+            cfg.blocks = BlockSyncConfig {
+                workers: workers.max(1),
+                chunk_size: chunk_size.max(1),
+                ibd_batch_size: batch_size.max(1),
+                max_buffered_blocks: (batch_size.max(1) * 2).max(256),
+                peer_timeout: Duration::from_secs(20),
+            };
+
+            let (engine, _status) = SyncEngine::new(store, cfg);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            spawn_shutdown_handler(shutdown_tx);
+
+            if once {
+                match engine.sync_once(&shutdown_rx).await {
+                    Ok(snap) => {
+                        info!(
+                            "sync finished: headers={} indexed={} pool_size={}",
+                            snap.header_height, snap.indexed_height, snap.current_pool_size
+                        );
+                    }
+                    Err(e) => {
+                        error!("sync failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                engine.run_forever(shutdown_rx).await;
+            }
+        }
+        Command::Crawl {
+            concurrency,
+            max_probes,
+            socks5,
+            no_tor,
+            geoip_city,
+            geoip_asn,
+            skip_geo,
+            once,
+        } => {
+            let crawler_store = match CrawlerStore::open(&cli.data_dir) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    error!("failed opening CrawlerStore: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let mut cfg = CrawlerConfig::for_network(cli.network);
+            cfg.max_concurrent_clearnet = concurrency.max(1);
+            cfg.max_probes_per_cycle = max_probes;
+            cfg.socks5_proxy = socks5;
+            cfg.arti_dir = (!no_tor && socks5.is_none()).then(|| cli.data_dir.join("arti"));
+            cfg.geo_city_mmdb = geoip_city;
+            cfg.geo_asn_mmdb = geoip_asn;
+            cfg.skip_geo = skip_geo;
+
+            let (crawler, _snap) = match NetworkCrawler::new(cfg, crawler_store) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    error!("failed initializing NetworkCrawler: {e}");
+                    std::process::exit(1);
+                }
+            };
+
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            spawn_shutdown_handler(shutdown_tx);
+
+            if once {
+                let snap = crawler.crawl_once(&shutdown_rx).await;
+                println!("reachable:      {}", snap.summary.total_reachable);
+                println!("discovered:     {}", snap.summary.total_discovered);
+                println!(
+                    "networks:       full={} v4={} v6={} onion={}",
+                    snap.summary.full_node_count,
+                    snap.summary.ipv4_count,
+                    snap.summary.ipv6_count,
+                    snap.summary.onion_count
+                );
+                if !snap.summary.countries.is_empty() {
+                    println!("top_countries:");
+                    for c in snap.summary.countries.iter().take(5) {
+                        println!("  {:20} {} ({}%)", c.value, c.count, c.abs_percent);
+                    }
+                }
+                if !snap.summary.user_agents.is_empty() {
+                    println!("top_versions:");
+                    for ua in snap.summary.user_agents.iter().take(5) {
+                        println!("  {:28} {} ({}%)", ua.value, ua.count, ua.abs_percent);
+                    }
+                }
+            } else {
+                crawler.run_forever(shutdown_rx).await;
+            }
+        }
+    }
+}
+
+fn spawn_shutdown_handler(shutdown_tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!("received SIGINT, shutting down gracefully...");
+                }
+                () = async {
+                    if let Some(s) = sigterm.as_mut() {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    info!("received SIGTERM, shutting down gracefully...");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                info!("received Ctrl-C, shutting down gracefully...");
+            }
+        }
+        let _ = shutdown_tx.send(true);
+    });
+}

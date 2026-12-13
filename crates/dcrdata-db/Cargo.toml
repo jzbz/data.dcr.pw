@@ -1,0 +1,28 @@
+[package]
+name = "dcrdata-db"
+description = "Embedded redb and LZ4 block storage for data.dcr.pw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dcroxide-chaincfg.workspace = true
+dcroxide-chainhash.workspace = true
+dcroxide-stake.workspace = true
+dcroxide-standalone.workspace = true
+dcroxide-txscript.workspace = true
+dcroxide-wire.workspace = true
+lz4_flex.workspace = true
+postcard.workspace = true
+redb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+dcroxide-crypto.workspace = true
+tempfile = "3"

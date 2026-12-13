@@ -1,0 +1,105 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dcrdata-db",
+    "crates/dcrdata-sync",
+    "crates/dcrdata-crawler",
+    "crates/dcrdata-web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "ISC"
+repository = "https://github.com/jzbz/data.dcr.pw"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+doc_markdown = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+return_self_not_must_use = "allow"
+
+[workspace.dependencies]
+dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "513effb09cbe2edfe0e9040281f5da5ae1637fdc" }
+dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "513effb09cbe2edfe0e9040281f5da5ae1637fdc" }
+dcroxide-crypto = { git = "https://github.com/jzbz/dcroxide", rev = "513effb09cbe2edfe0e9040281f5da5ae1637fdc" }
+dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "513effb09cbe2edfe0e9040281f5da5ae1637fdc" }
+dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "513effb09cbe2edfe0e9040281f5da5ae1637fdc", default-features = false, features = ["precomputed-tables"] }
+dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "513effb09cbe2edfe0e9040281f5da5ae1637fdc" }
+dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "513effb09cbe2edfe0e9040281f5da5ae1637fdc" }
+dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "513effb09cbe2edfe0e9040281f5da5ae1637fdc" }
+
+dcrdata-db = { path = "crates/dcrdata-db" }
+dcrdata-sync = { path = "crates/dcrdata-sync" }
+dcrdata-crawler = { path = "crates/dcrdata-crawler" }
+dcrdata-web = { path = "crates/dcrdata-web" }
+
+arc-swap = "1.9"
+arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "static-sqlite", "onion-service-client", "compression"] }
+tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio", "rustls"] }
+askama = "0.16"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive", "env"] }
+hex = "0.4"
+lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode"] }
+maxminddb = "0.33"
+mime_guess = "2.0"
+postcard = { version = "1.2", features = ["alloc"] }
+redb = "5.0"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rust-embed = "8.14"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha3 = "0.12"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["full"] }
+tower-http = { version = "0.7", features = ["compression-gzip", "set-header"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[package]
+name = "dcrdata"
+description = "Pure-Rust Decred block explorer and network mapper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+dcroxide-chainhash.workspace = true
+dcrdata-db.workspace = true
+dcrdata-sync.workspace = true
+dcrdata-crawler.workspace = true
+dcrdata-web.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[profile.dev.package.redb]
+opt-level = 3
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+codegen-units = 1

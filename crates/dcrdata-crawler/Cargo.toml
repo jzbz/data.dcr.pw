@@ -1,0 +1,31 @@
+[package]
+name = "dcrdata-crawler"
+description = "Pure-Rust Decred P2P network mapper crawler with embedded Arti Tor and geolocation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+arti-client.workspace = true
+dcrdata-db.workspace = true
+dcrdata-sync.workspace = true
+dcroxide-wire.workspace = true
+maxminddb.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha3.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tor-rtcompat.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27"

@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Address</h1>
+    <p class="page-sub mono">{{ address }}</p>
+  </div>
+  <div class="flex">
+    <span class="badge badge-blue">{{ kind_label }}</span>
+    <a class="btn" href="/download/address/{{ address }}.csv">Export CSV</a>
+    <a class="btn" href="/api/v1/address/{{ address }}">JSON</a>
+  </div>
+</div>
+
+<section class="kpi-grid">
+  <div class="kpi">
+    <div class="label">Balance</div>
+    <div class="value">{{ balance_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ utxo_count }} active UTXOs</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Total Received</div>
+    <div class="value">{{ received_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">Across regular &amp; stake trees</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Total Spent</div>
+    <div class="value">{{ spent_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ tx_count }} indexed transactions</div>
+  </div>
+</section>
+
+{% if !utxos.is_empty() %}
+<section class="panel">
+  <div class="panel-head"><h2>Unspent Outputs (showing up to 25)</h2></div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Txid</th><th class="num">Vout</th><th class="num">Value (DCR)</th></tr></thead>
+      <tbody>
+      {% for u in utxos %}
+        <tr>
+          <td class="mono"><a class="link" href="/tx/{{ u.txid }}">{{ u.txid_short }}</a></td>
+          <td class="num">{{ u.vout }}</td>
+          <td class="num">{{ u.value_dcr }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head"><h2>Transaction History</h2></div>
+  {% if txs.is_empty() %}
+    <div class="empty">No confirmed transactions recorded for this address yet.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Block</th><th>Tree</th><th>Txid</th><th class="num">Net Change (DCR)</th></tr></thead>
+      <tbody>
+      {% for t in txs %}
+        <tr>
+          <td class="mono"><a class="link" href="/block/{{ t.height }}">{{ t.height|commas }}</a></td>
+          <td><span class="badge">{{ t.tree_label }}</span></td>
+          <td class="mono"><a class="link" href="/tx/{{ t.txid }}">{{ t.txid_short }}</a></td>
+          <td class="num {% if t.is_positive %}text-accent{% else %}text-rose{% endif %}">{{ t.delta_dcr }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if let Some(cur) = next_cursor %}
+  <div class="pager">
+    <div></div>
+    <a class="btn" href="/address/{{ address }}?before={{ cur }}">Older transactions →</a>
+  </div>
+  {% endif %}
+  {% endif %}
+</section>
+{% endblock %}

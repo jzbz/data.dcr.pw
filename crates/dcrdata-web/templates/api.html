@@ -1,0 +1,148 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>HTTP &amp; WebSocket API</h1>
+    <p class="page-sub">Public read-only JSON REST API (<code>/api/v1</code>), CSV exports, and live WebSocket feed (<code>/ws</code>)</p>
+  </div>
+  <a class="btn btn-primary" href="/api/v1">Machine Index (JSON)</a>
+</div>
+
+<section class="panel">
+  <div class="panel-head"><h2>REST Endpoints</h2></div>
+  <div class="table-wrap">
+    <table class="data api-table">
+      <thead>
+        <tr>
+          <th>Method</th>
+          <th>Path</th>
+          <th>Parameters / Body</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1">/api/v1</a></td>
+          <td class="api-param">—</td>
+          <td class="api-desc">Machine-readable endpoint directory and server metadata.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/status">/api/v1/status</a></td>
+          <td class="api-param">—</td>
+          <td class="api-desc">Chain tip, issued supply, ticket price, pool size, treasury balance, mempool, and reachable peer count.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/blocks">/api/v1/blocks</a></td>
+          <td class="api-param mono">?from=&lt;height&gt;&amp;limit=&lt;1..100&gt;</td>
+          <td class="api-desc">Paginated descending block header and subsidy summaries.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/block/{{ example_height }}">/api/v1/block/{id}</a></td>
+          <td class="api-param mono">height, 64-char hash, or best</td>
+          <td class="api-desc">Full header metadata, staking counters, and regular + stake tree txids.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap">
+            {% if !example_txid.is_empty() %}
+              <a class="link" href="/api/v1/tx/{{ example_txid }}">/api/v1/tx/{txid}</a>
+            {% else %}
+              /api/v1/tx/{txid}
+            {% endif %}
+          </td>
+          <td class="api-param mono">64-char hex txid</td>
+          <td class="api-desc">Confirmed or unconfirmed transaction summary, tree, kind, fee, and vote metadata.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap">
+            {% if !example_address.is_empty() %}
+              <a class="link" href="/api/v1/address/{{ example_address }}">/api/v1/address/{addr}</a>
+            {% else %}
+              /api/v1/address/{addr}
+            {% endif %}
+          </td>
+          <td class="api-param mono">Decred Base58Check address</td>
+          <td class="api-desc">O(1) balance, received/spent totals, tx count, and up to 200 active UTXOs.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/mempool">/api/v1/mempool</a></td>
+          <td class="api-param">—</td>
+          <td class="api-desc">Live unconfirmed regular and stake transactions sorted newest-first.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/staking">/api/v1/staking</a></td>
+          <td class="api-param">—</td>
+          <td class="api-desc">Current ticket price (sBits), live/target ticket pool size, and cumulative ticket/vote/revocation totals.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/treasury">/api/v1/treasury</a></td>
+          <td class="api-param">—</td>
+          <td class="api-desc">Decentralized treasury balance, inflows/payouts, and recent TAdd/TSpend events.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/agendas">/api/v1/agendas</a></td>
+          <td class="api-param">—</td>
+          <td class="api-desc">On-chain consensus deployment agendas enriched with indexed SSGen vote counts.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/charts">/api/v1/charts</a></td>
+          <td class="api-param">—</td>
+          <td class="api-desc">Daily UTC chain metrics (blocks, txs, fees, tickets, votes, issuance).</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/map/summary">/api/v1/map/summary</a></td>
+          <td class="api-param">—</td>
+          <td class="api-desc">Network map totals and ranked countries, ASNs, and user agents.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/map/nodes">/api/v1/map/nodes</a></td>
+          <td class="api-param">—</td>
+          <td class="api-desc">Full list of currently reachable IPv4, IPv6, and Tor .onion Decred nodes.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-blue">POST</span></td>
+          <td class="mono nowrap">/api/v1/tools/decode</td>
+          <td class="api-param mono">{"hex":"…"}</td>
+          <td class="api-desc">Decodes a raw hex Decred transaction into structured JSON.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-blue">POST</span></td>
+          <td class="mono nowrap">/api/v1/tools/broadcast</td>
+          <td class="api-param mono">{"hex":"…"}</td>
+          <td class="api-desc">Validates and announces a signed full Decred transaction over P2P.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-blue">POST</span></td>
+          <td class="mono nowrap">/api/v1/tools/verify-message</td>
+          <td class="api-param mono">{"address","signature","message"}</td>
+          <td class="api-desc">Verifies a compact secp256k1 Decred signed message.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-violet">WS</span></td>
+          <td class="mono nowrap">/ws</td>
+          <td class="api-param">—</td>
+          <td class="api-desc">Live WebSocket feed emitting <code>hello</code>, <code>new_block</code>, and <code>mempool_tx</code> JSON frames.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-cyan">CSV</span></td>
+          <td class="mono nowrap">/download/address/{addr}.csv</td>
+          <td class="api-param mono">Decred address</td>
+          <td class="api-desc">Exports up to 10,000 reverse-chronological address transactions as CSV.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

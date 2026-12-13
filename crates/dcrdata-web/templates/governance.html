@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>On-Chain Consensus Governance</h1>
+    <p class="page-sub">Consensus rule-change agendas from chain parameters enriched with indexed SSGen stakeholder votes</p>
+  </div>
+  <a class="btn" href="/api/v1/agendas">JSON</a>
+</div>
+
+<section class="kpi-grid">
+  <div class="kpi">
+    <div class="label">Consensus Agendas</div>
+    <div class="value">{{ agenda_count|commas }}</div>
+    <div class="sub">Across all stake deployment versions</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Current Stake Version</div>
+    <div class="value">v{{ current_stake_version }}</div>
+    <div class="sub">Active block header stake version</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Indexed SSGen Votes</div>
+    <div class="value">{{ total_votes_indexed }}</div>
+    <div class="sub">Tallied directly from chain blocks</div>
+  </div>
+</section>
+
+{% if agendas.is_empty() %}
+<section class="panel"><div class="empty">No consensus agendas defined for this network.</div></section>
+{% else %}
+  {% for a in agendas %}
+  <section class="panel">
+    <div class="panel-head">
+      <div class="flex">
+        <h2>{{ a.id }}</h2>
+        <span class="badge">Stake v{{ a.stake_version }}</span>
+        <span class="{{ a.status_badge }}">{{ a.status }}</span>
+        {% if let Some(act_h) = a.activation_height_fmt %}
+          <span class="badge badge-cyan">Activated #{{ act_h }}</span>
+        {% endif %}
+      </div>
+      <span class="mono text-muted" style="font-size:12px">{{ a.total_votes_fmt }} votes tallied</span>
+    </div>
+    <div class="panel-body">
+      <p class="text-muted" style="margin-bottom:14px">{{ a.description }}</p>
+      <ul class="rank-list" style="padding:0">
+        {% for c in a.choices %}
+        <li class="rank-row" style="padding:6px 0">
+          <span class="mono" style="width:76px;font-weight:600">{{ c.id }}</span>
+          <div class="rank-main">
+            <div class="rank-line">
+              <span class="rank-name text-muted">{{ c.description }}</span>
+              <span class="rank-count">{{ c.votes_fmt }} <span class="pct">({{ c.percent_fmt }}%)</span></span>
+            </div>
+            <div class="bar"><div class="bar-fill" style="width:{{ c.bar_width }}%"></div></div>
+          </div>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+  </section>
+  {% endfor %}
+{% endif %}
+{% endblock %}

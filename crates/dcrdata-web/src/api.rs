@@ -1,0 +1,769 @@
+//! REST JSON API (`/api/v1/*`) and live WebSocket (`/ws`) for `data.dcr.pw`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use base64::Engine as _;
+use dcrdata_db::{AddrKey, TxKind, classify_standalone_tx};
+use dcroxide_chainhash::{Hash, hash_b};
+use dcroxide_dcrec::secp256k1::ecdsa;
+use dcroxide_txscript::stdaddr::{
+    decode_address_v0, hash160, new_address_pub_key_hash_ecdsa_secp256k1_v0,
+};
+use dcroxide_wire::{MsgTx, TxSerializeType, write_var_int};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::state::{AppState, difficulty_from_bits, fmt_dcr, parse_exact_hash};
+
+/// Prefix written before every signed Decred message (`wallet/wallet.go`).
+const SIGNED_MESSAGE_MAGIC: &str = "Decred Signed Message:\n";
+
+/// Serializes a borrowed value directly to an `application/json` response without cloning.
+fn json_ref<T: Serialize>(val: &T) -> Response {
+    match serde_json::to_vec(val) {
+        Ok(bytes) => (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// `GET /api/v1` — machine-readable index of available API endpoints.
+pub async fn api_index(State(state): State<AppState>) -> Response {
+    Json(json!({
+        "service": "data.dcr.pw",
+        "network": state.network.id(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "docs": "/api",
+        "endpoints": [
+            { "method": "GET",  "path": "/api/v1",                      "description": "API endpoint index" },
+            { "method": "GET",  "path": "/api/v1/status",               "description": "Chain, staking, treasury, mempool, and network-map health summary" },
+            { "method": "GET",  "path": "/api/v1/blocks",               "query": "from=<height>&limit=<1..100>", "description": "Paginated block summaries" },
+            { "method": "GET",  "path": "/api/v1/block/{id}",           "description": "Block header metadata and regular/stake txids (height, hash, or 'best')" },
+            { "method": "GET",  "path": "/api/v1/tx/{txid}",            "description": "Confirmed or mempool transaction details" },
+            { "method": "GET",  "path": "/api/v1/address/{addr}",       "description": "Address totals and up to 200 UTXOs" },
+            { "method": "GET",  "path": "/api/v1/mempool",              "description": "Live mempool snapshot" },
+            { "method": "GET",  "path": "/api/v1/staking",              "description": "Live ticket price, pool size, and PoS staking totals" },
+            { "method": "GET",  "path": "/api/v1/treasury",             "description": "Decentralized treasury balance, totals, and recent TAdd/TSpend events" },
+            { "method": "GET",  "path": "/api/v1/agendas",              "description": "On-chain consensus deployment agendas and SSGen vote tallies" },
+            { "method": "GET",  "path": "/api/v1/charts",               "description": "Daily chain statistics time series" },
+            { "method": "GET",  "path": "/api/v1/map/summary",          "description": "Network map summary, top countries, ASNs, and user agents" },
+            { "method": "GET",  "path": "/api/v1/map/nodes",            "description": "Reachable public P2P nodes" },
+            { "method": "POST", "path": "/api/v1/tools/decode",         "description": "Decode a raw hex Decred transaction" },
+            { "method": "POST", "path": "/api/v1/tools/broadcast",      "description": "Validate and relay a signed raw Decred transaction over P2P" },
+            { "method": "POST", "path": "/api/v1/tools/verify-message", "description": "Verify a signed Decred message" },
+            { "method": "GET",  "path": "/ws",                          "description": "WebSocket live event stream" },
+            { "method": "GET",  "path": "/download/address/{addr}.csv", "description": "Address transaction history CSV export" }
+        ]
+    }))
+    .into_response()
+}
+
+/// `GET /api/v1/status` — returns chain, staking, treasury, mempool, and network-map health summary.
+pub async fn api_status(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let sync = state.sync_status.load();
+    let mp = state.mempool.snapshot();
+    let net = state.crawler_snap.load();
+
+    let code = if summary.indexed_height.is_some() || net.summary.total_reachable > 0 {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        code,
+        Json(json!({
+            "network": state.network.id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "syncing": sync.syncing,
+            "header_height": summary.header_height,
+            "indexed_height": summary.indexed_height,
+            "indexed_hash": Hash(summary.indexed_hash).to_string(),
+            "total_txs": summary.total_txs,
+            "total_issued_atoms": summary.total_issued_atoms,
+            "total_issued_dcr": fmt_dcr(summary.total_issued_atoms),
+            "ticket_price_atoms": summary.current_sbits,
+            "ticket_price_dcr": fmt_dcr(summary.current_sbits),
+            "ticket_pool_size": summary.current_pool_size,
+            "stake_version": summary.current_stake_version,
+            "total_tickets": summary.total_tickets,
+            "total_votes": summary.total_votes,
+            "total_revocations": summary.total_revocations,
+            "treasury_balance_atoms": summary.treasury_balance_atoms,
+            "treasury_balance_dcr": fmt_dcr(summary.treasury_balance_atoms),
+            "mempool_txs": mp.tx_count,
+            "mempool_bytes": mp.total_bytes,
+            "reachable_nodes": net.summary.total_reachable,
+            "discovered_nodes": net.summary.total_discovered,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ApiBlocksQuery {
+    from: Option<u32>,
+    limit: Option<u32>,
+}
+
+/// `GET /api/v1/blocks`
+pub async fn api_blocks(
+    State(state): State<AppState>,
+    Query(q): Query<ApiBlocksQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    let Some(tip) = state
+        .store
+        .chain_summary()
+        .ok()
+        .and_then(|s| s.indexed_height)
+    else {
+        return Json(json!([])).into_response();
+    };
+    let start = q.from.map_or(tip, |f| f.min(tip));
+    let end = start.saturating_sub(limit - 1);
+    let metas = state
+        .store
+        .list_block_metas_desc(end, start)
+        .unwrap_or_default();
+    let rows: Vec<_> = metas
+        .into_iter()
+        .map(|m| {
+            json!({
+                "height": m.height,
+                "hash": Hash(m.hash).to_string(),
+                "prev_hash": Hash(m.prev_hash).to_string(),
+                "time": m.time,
+                "bits": format!("{:08x}", m.bits),
+                "difficulty": difficulty_from_bits(m.bits),
+                "sbits": m.sbits,
+                "pool_size": m.pool_size,
+                "voters": m.voters,
+                "fresh_stake": m.fresh_stake,
+                "revocations": m.revocations,
+                "vote_bits": m.vote_bits,
+                "stake_version": m.stake_version,
+                "pow_era": m.pow_era.label(),
+                "size": m.size,
+                "regular_tx_count": m.regular_tx_count,
+                "stake_tx_count": m.stake_tx_count,
+                "tx_count": m.total_tx_count(),
+                "fees_atoms": m.total_fees_atoms,
+                "subsidy_atoms": m.total_subsidy_atoms(),
+                "approves_parent": m.approves_parent,
+                "regular_disapproved": m.regular_disapproved,
+            })
+        })
+        .collect();
+    Json(rows).into_response()
+}
+
+/// `GET /api/v1/block/{id}` (height, 64-char hex hash, or `"best"`)
+pub async fn api_block(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let meta = if id == "best" {
+        state
+            .store
+            .chain_summary()
+            .ok()
+            .and_then(|s| s.indexed_height)
+            .and_then(|h| state.store.get_block_meta(h).ok().flatten())
+    } else if let Ok(h) = id.parse::<u32>() {
+        state.store.get_block_meta(h).ok().flatten()
+    } else if let Some(hash) = parse_exact_hash(&id) {
+        state.store.get_block_by_hash(&hash).ok().flatten()
+    } else {
+        None
+    };
+
+    let Some(m) = meta else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "block not found" })),
+        )
+            .into_response();
+    };
+    let (regular_txids, stake_txids): (Vec<String>, Vec<String>) = state
+        .store
+        .read_block(m.height)
+        .ok()
+        .flatten()
+        .map_or_else(Default::default, |b| {
+            (
+                b.transactions
+                    .iter()
+                    .map(|t| t.tx_hash().to_string())
+                    .collect(),
+                b.stransactions
+                    .iter()
+                    .map(|t| t.tx_hash().to_string())
+                    .collect(),
+            )
+        });
+
+    Json(json!({
+        "height": m.height,
+        "hash": Hash(m.hash).to_string(),
+        "prev_hash": Hash(m.prev_hash).to_string(),
+        "merkle_root": Hash(m.merkle_root).to_string(),
+        "stake_root": Hash(m.stake_root).to_string(),
+        "version": m.version,
+        "time": m.time,
+        "bits": format!("{:08x}", m.bits),
+        "difficulty": difficulty_from_bits(m.bits),
+        "sbits": m.sbits,
+        "ticket_price_dcr": fmt_dcr(m.sbits.max(0) as u64),
+        "pool_size": m.pool_size,
+        "voters": m.voters,
+        "fresh_stake": m.fresh_stake,
+        "revocations": m.revocations,
+        "vote_bits": m.vote_bits,
+        "stake_version": m.stake_version,
+        "pow_era": m.pow_era.label(),
+        "nonce": m.nonce,
+        "size": m.size,
+        "regular_tx_count": m.regular_tx_count,
+        "stake_tx_count": m.stake_tx_count,
+        "tx_count": m.total_tx_count(),
+        "fees_atoms": m.total_fees_atoms,
+        "pow_subsidy_atoms": m.pow_subsidy_atoms,
+        "pos_subsidy_atoms": m.pos_subsidy_atoms,
+        "treasury_subsidy_atoms": m.treasury_subsidy_atoms,
+        "approves_parent": m.approves_parent,
+        "regular_disapproved": m.regular_disapproved,
+        "regular_txids": regular_txids,
+        "stake_txids": stake_txids,
+    }))
+    .into_response()
+}
+
+/// `GET /api/v1/tx/{txid}`
+pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>) -> Response {
+    let Some(txid) = parse_exact_hash(&txid_str) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid txid" })),
+        )
+            .into_response();
+    };
+
+    if let Ok(Some((loc, tx))) = state.store.read_tx(&txid) {
+        let vote_meta = (loc.tx_kind == TxKind::Vote).then(|| {
+            json!({
+                "vote_version": dcroxide_stake::ssgen_version(&tx),
+                "vote_bits": dcroxide_stake::ssgen_vote_bits(&tx),
+            })
+        });
+        return Json(json!({
+            "txid": txid.to_string(),
+            "confirmed": true,
+            "block_height": loc.height,
+            "tree": if loc.tree == 0 { "regular" } else { "stake" },
+            "tx_index": loc.tx_index,
+            "tx_kind": loc.tx_kind.api_name(),
+            "tx_kind_label": loc.tx_kind.label(),
+            "disapproved": loc.disapproved,
+            "version": tx.version,
+            "lock_time": tx.lock_time,
+            "expiry": tx.expiry,
+            "size": tx.serialize_size(),
+            "total_in_atoms": loc.total_in_atoms,
+            "total_out_atoms": loc.total_out_atoms,
+            "fee_atoms": loc.fee_atoms,
+            "vin_count": tx.tx_in.len(),
+            "vout_count": tx.tx_out.len(),
+            "vote": vote_meta,
+        }))
+        .into_response();
+    }
+
+    if let Some(entry) = state.mempool.get(&txid) {
+        return Json(json!({
+            "txid": txid.to_string(),
+            "confirmed": false,
+            "tx_kind": entry.tx_kind.api_name(),
+            "tx_kind_label": entry.tx_kind.label(),
+            "version": entry.tx.version,
+            "lock_time": entry.tx.lock_time,
+            "expiry": entry.tx.expiry,
+            "size": entry.size,
+            "total_in_atoms": entry.total_in_atoms,
+            "total_out_atoms": entry.total_out_atoms,
+            "fee_atoms": entry.fee_atoms,
+            "first_seen": entry.first_seen,
+            "vin_count": entry.tx.tx_in.len(),
+            "vout_count": entry.tx.tx_out.len(),
+        }))
+        .into_response();
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "transaction not found" })),
+    )
+        .into_response()
+}
+
+/// `GET /api/v1/address/{addr}`
+pub async fn api_address(State(state): State<AppState>, Path(addr_str): Path<String>) -> Response {
+    let Ok(addr) = decode_address_v0(&addr_str, state.network.params()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid Decred address" })),
+        )
+            .into_response();
+    };
+    let key = AddrKey::from_address(&addr);
+    let totals = state
+        .store
+        .get_addr_summary(&key)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let utxos: Vec<_> = state
+        .store
+        .list_addr_utxos(&key, 200)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(txid, vout, val)| {
+            json!({
+                "txid": txid.to_string(),
+                "vout": vout,
+                "value_atoms": val,
+                "value_dcr": fmt_dcr(val),
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "address": addr.encode(),
+        "kind": key.kind_label(),
+        "balance_atoms": totals.balance_atoms,
+        "balance_dcr": fmt_dcr(totals.balance_atoms),
+        "received_atoms": totals.received_atoms,
+        "spent_atoms": totals.spent_atoms,
+        "tx_count": totals.tx_count,
+        "utxo_count": totals.utxo_count,
+        "utxos": utxos,
+    }))
+    .into_response()
+}
+
+/// `GET /api/v1/mempool`
+pub async fn api_mempool(State(state): State<AppState>) -> Response {
+    let snap = state.mempool.snapshot();
+    json_ref(&snap)
+}
+
+/// `GET /api/v1/staking`
+pub async fn api_staking(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let params = state.network.params();
+    let target_pool = u32::from(params.ticket_pool_size) * u32::from(params.tickets_per_block);
+    Json(json!({
+        "indexed_height": summary.indexed_height,
+        "ticket_price_atoms": summary.current_sbits,
+        "ticket_price_dcr": fmt_dcr(summary.current_sbits),
+        "pool_size": summary.current_pool_size,
+        "target_pool_size": target_pool,
+        "stake_version": summary.current_stake_version,
+        "total_tickets": summary.total_tickets,
+        "total_votes": summary.total_votes,
+        "total_revocations": summary.total_revocations,
+        "stake_diff_window_size": params.stake_diff_window_size,
+        "ticket_maturity": params.ticket_maturity,
+        "ticket_expiry": params.ticket_expiry,
+    }))
+    .into_response()
+}
+
+/// `GET /api/v1/treasury`
+pub async fn api_treasury(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let events: Vec<_> = state
+        .store
+        .list_treasury_events(100)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ev| {
+            json!({
+                "height": ev.height,
+                "tx_index": ev.tx_index,
+                "txid": Hash(ev.txid).to_string(),
+                "kind": ev.kind.label(),
+                "amount_atoms": ev.amount_atoms,
+                "amount_dcr": fmt_dcr(ev.amount_atoms),
+                "fee_atoms": ev.fee_atoms,
+            })
+        })
+        .collect();
+    Json(json!({
+        "indexed_height": summary.indexed_height,
+        "balance_atoms": summary.treasury_balance_atoms,
+        "balance_dcr": fmt_dcr(summary.treasury_balance_atoms),
+        "tbase_inflow_atoms": summary.treasury_tbase_atoms,
+        "tadd_inflow_atoms": summary.treasury_tadd_atoms,
+        "tspend_payout_atoms": summary.treasury_tspend_atoms,
+        "tbase_count": summary.treasury_tbase_count,
+        "tadd_count": summary.treasury_tadd_count,
+        "tspend_count": summary.treasury_tspend_count,
+        "recent_events": events,
+    }))
+    .into_response()
+}
+
+/// `GET /api/v1/agendas`
+pub async fn api_agendas(State(state): State<AppState>) -> Response {
+    let list = state.store.agenda_summaries().unwrap_or_default();
+    json_ref(&list)
+}
+
+/// `GET /api/v1/map/summary`
+pub async fn api_map_summary(State(state): State<AppState>) -> Response {
+    let snap = state.crawler_snap.load();
+    json_ref(&snap.summary)
+}
+
+/// `GET /api/v1/map/nodes`
+pub async fn api_map_nodes(State(state): State<AppState>) -> Response {
+    let snap = state.crawler_snap.load();
+    json_ref(&snap.nodes)
+}
+
+/// `GET /api/v1/charts`
+pub async fn api_charts(State(state): State<AppState>) -> Response {
+    let daily = state.store.list_daily_stats().unwrap_or_default();
+    Json(daily).into_response()
+}
+
+// ── Protocol Tools APIs ──────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct HexPayload {
+    hex: String,
+}
+
+/// `POST /api/v1/tools/decode` — decodes a raw hex Decred transaction.
+pub async fn api_tool_decode(
+    State(state): State<AppState>,
+    Json(body): Json<HexPayload>,
+) -> Response {
+    let Ok(bytes) = hex::decode(body.hex.trim()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid hex string" })),
+        )
+            .into_response();
+    };
+    if bytes.len() > 4 * 1024 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "transaction exceeds 4 MiB safety limit" })),
+        )
+            .into_response();
+    }
+    let (tx, consumed) = match MsgTx::from_bytes(&bytes) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("failed decoding Decred transaction: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    if consumed != bytes.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("trailing bytes after transaction ({consumed} of {} bytes consumed)", bytes.len())
+            })),
+        )
+            .into_response();
+    }
+
+    let kind = classify_standalone_tx(&tx);
+    let outputs: Vec<_> = tx
+        .tx_out
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let (script_kind, addr_key) =
+                AddrKey::from_script(o.version, &o.pk_script, state.network);
+            let address = addr_key.and_then(|k| k.to_address_string(state.network));
+            let atoms = o.value.max(0) as u64;
+            json!({
+                "vout": i,
+                "value_atoms": atoms,
+                "value_dcr": fmt_dcr(atoms),
+                "script_version": o.version,
+                "script_kind": script_kind.label(),
+                "address": address,
+                "script_hex": hex::encode(&o.pk_script),
+            })
+        })
+        .collect();
+
+    let vote_meta = (kind == TxKind::Vote).then(|| {
+        json!({
+            "vote_version": dcroxide_stake::ssgen_version(&tx),
+            "vote_bits": dcroxide_stake::ssgen_vote_bits(&tx),
+        })
+    });
+
+    Json(json!({
+        "txid": tx.tx_hash().to_string(),
+        "version": tx.version,
+        "ser_type": format!("{:?}", tx.ser_type),
+        "tx_kind": kind.api_name(),
+        "tx_kind_label": kind.label(),
+        "lock_time": tx.lock_time,
+        "expiry": tx.expiry,
+        "size": bytes.len(),
+        "vin_count": tx.tx_in.len(),
+        "outputs": outputs,
+        "vote": vote_meta,
+    }))
+    .into_response()
+}
+
+/// `POST /api/v1/tools/broadcast` — decodes and queues a signed raw Decred tx for P2P relay.
+pub async fn api_tool_broadcast(
+    State(state): State<AppState>,
+    Json(body): Json<HexPayload>,
+) -> Response {
+    let Ok(bytes) = hex::decode(body.hex.trim()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid hex string" })),
+        )
+            .into_response();
+    };
+    if bytes.len() > 4 * 1024 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "transaction exceeds 4 MiB safety limit" })),
+        )
+            .into_response();
+    }
+    let (tx, consumed) = match MsgTx::from_bytes(&bytes) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid transaction: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    if consumed != bytes.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "trailing bytes after transaction" })),
+        )
+            .into_response();
+    }
+    if tx.ser_type != TxSerializeType::Full {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "transaction must use full serialization (prefix + witness)" })),
+        )
+            .into_response();
+    }
+    let txid = state.broadcaster.queue_broadcast(tx);
+    Json(json!({
+        "status": "announced",
+        "txid": txid.to_string(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct VerifyMessagePayload {
+    address: String,
+    signature: String,
+    message: String,
+}
+
+/// `POST /api/v1/tools/verify-message` — verifies a `"Decred Signed Message:\n"` signature.
+pub async fn api_tool_verify_message(
+    State(state): State<AppState>,
+    Json(body): Json<VerifyMessagePayload>,
+) -> Response {
+    let Ok(addr) = decode_address_v0(body.address.trim(), state.network.params()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid Decred address" })),
+        )
+            .into_response();
+    };
+    let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(body.signature.trim())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid base64 signature" })),
+        )
+            .into_response();
+    };
+    if sig_bytes.len() != 65 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "signature must decode to 65 bytes" })),
+        )
+            .into_response();
+    }
+
+    let mut preimage = Vec::with_capacity(SIGNED_MESSAGE_MAGIC.len() + body.message.len() + 16);
+    write_var_int(&mut preimage, SIGNED_MESSAGE_MAGIC.len() as u64);
+    preimage.extend_from_slice(SIGNED_MESSAGE_MAGIC.as_bytes());
+    write_var_int(&mut preimage, body.message.len() as u64);
+    preimage.extend_from_slice(body.message.as_bytes());
+    let digest = hash_b(&preimage);
+
+    let (pub_key, was_compressed) = match ecdsa::recover_compact(&sig_bytes, &digest) {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({ "valid": false, "error": format!("signature recovery failed: {e:?}") }),
+                ),
+            )
+                .into_response();
+        }
+    };
+
+    let pk_hash = if was_compressed {
+        hash160(&pub_key.serialize_compressed())
+    } else {
+        hash160(&pub_key.serialize_uncompressed())
+    };
+    let Ok(recovered) =
+        new_address_pub_key_hash_ecdsa_secp256k1_v0(&pk_hash, state.network.params())
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "valid": false, "error": "failed encoding recovered address" })),
+        )
+            .into_response();
+    };
+
+    let expected = addr.encode();
+    let recovered_str = recovered.encode();
+    Json(json!({
+        "valid": recovered_str == expected,
+        "address": expected,
+        "recovered_address": recovered_str,
+    }))
+    .into_response()
+}
+
+// ── WebSocket (/ws) ──────────────────────────────────────────────────────────
+
+/// Bounds concurrent active `/ws` WebSocket connections and per-frame write timeouts.
+#[derive(Clone)]
+pub struct WsLimiter {
+    permits: Arc<Semaphore>,
+    send_timeout: Duration,
+}
+
+impl WsLimiter {
+    /// Creates a new [`WsLimiter`] allowing up to `max_connections` simultaneous sockets.
+    pub fn new(max_connections: usize, send_timeout: Duration) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_connections.max(1))),
+            send_timeout,
+        }
+    }
+}
+
+/// `GET /ws` — live JSON event stream for dashboard and mempool updates.
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Extension(ws_limiter): Extension<WsLimiter>,
+) -> Response {
+    let Ok(permit) = Arc::clone(&ws_limiter.permits).try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many active WebSocket connections",
+        )
+            .into_response();
+    };
+    let send_timeout = ws_limiter.send_timeout;
+    ws.on_upgrade(move |socket| handle_ws(socket, state, permit, send_timeout))
+}
+
+async fn send_ws_timed(socket: &mut WebSocket, msg: Message, timeout: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn handle_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    _permit: OwnedSemaphorePermit,
+    send_timeout: Duration,
+) {
+    let mut rx = state.events_tx.subscribe();
+    let sync = state.sync_status.load();
+    let hello = json!({
+        "type": "hello",
+        "network": state.network.id(),
+        "indexed_height": sync.indexed_height,
+        "header_height": sync.header_height,
+    });
+    if !send_ws_timed(
+        &mut socket,
+        Message::Text(hello.to_string().into()),
+        send_timeout,
+    )
+    .await
+    {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                match ev {
+                    Ok(event) => {
+                        if let Ok(text) = serde_json::to_string(&event)
+                            && !send_ws_timed(&mut socket, Message::Text(text.into()), send_timeout).await
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Ping(p))) => {
+                        if !send_ws_timed(&mut socket, Message::Pong(p), send_timeout).await {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}

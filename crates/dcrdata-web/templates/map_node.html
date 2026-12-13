@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Node {{ node.key }}</h1>
+    <p class="page-sub mono">{{ node.user_agent }}</p>
+  </div>
+  <div class="flex">
+    {% if node.is_full_node %}<span class="badge badge-teal">Full Node (SFNodeNetwork)</span>{% endif %}
+    <span class="badge">{{ node.net_type }}</span>
+    <a class="btn" href="/map/nodes">← All Nodes</a>
+  </div>
+</div>
+
+{% if node.lat != 0.0 || node.lon != 0.0 %}
+<section class="map-card">
+  <div id="world-map" style="height:300px"></div>
+  <script id="world-map-data" type="application/json">{{ node_json|safe }}</script>
+</section>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head"><h2>Peer Metadata</h2></div>
+  <div class="panel-body kv-grid">
+    <div class="kv"><div class="k">Host / Port</div><div class="v mono">{{ node.host }} : {{ node.port }}</div></div>
+    <div class="kv"><div class="k">Protocol Version</div><div class="v mono">{{ node.protocol_version }}</div></div>
+    <div class="kv"><div class="k">Services</div><div class="v mono">0x{{ services_hex }}</div></div>
+    <div class="kv"><div class="k">Reported Height</div><div class="v mono">{{ node.start_height|commas }}</div></div>
+    <div class="kv"><div class="k">Handshake RTT</div><div class="v mono">{{ node.latency_ms|commas }} ms</div></div>
+    <div class="kv"><div class="k">Location</div><div class="v">{{ node.city }}{% if !node.city.is_empty() && !node.country_name.is_empty() %}, {% endif %}{{ node.country_name }}</div></div>
+    <div class="kv"><div class="k">ASN / Network</div><div class="v">{{ node.asn }}</div></div>
+    <div class="kv"><div class="k">First Seen</div><div class="v mono">{{ first_seen_utc }}</div></div>
+    <div class="kv"><div class="k">Last Verified</div><div class="v mono">{{ last_success_utc }}</div></div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ chrome.map_js_url }}"></script>
+{% endblock %}
