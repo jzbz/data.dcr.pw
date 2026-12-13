@@ -39,7 +39,7 @@ const KIND_BADGE_CLASS = {
   ticket: 'badge badge-blue',
   vote: 'badge badge-teal',
   revocation: 'badge badge-rose',
-  treasury_base: 'badge badge-violet',
+  treasurybase: 'badge badge-violet',
   tadd: 'badge badge-cyan',
   tspend: 'badge badge-violet',
 };

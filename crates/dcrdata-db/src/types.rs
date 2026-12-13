@@ -95,6 +95,22 @@ impl TxKind {
             Self::TreasurySpend => "tspend",
         }
     }
+
+    /// Parses a [`TxKind`] from its [`Self::api_name`] identifier string.
+    #[inline]
+    pub fn from_api_name(name: &str) -> Option<Self> {
+        match name {
+            "regular" => Some(Self::Regular),
+            "coinbase" => Some(Self::Coinbase),
+            "ticket" => Some(Self::Ticket),
+            "vote" => Some(Self::Vote),
+            "revocation" => Some(Self::Revocation),
+            "treasurybase" => Some(Self::TreasuryBase),
+            "tadd" => Some(Self::TreasuryAdd),
+            "tspend" => Some(Self::TreasurySpend),
+            _ => None,
+        }
+    }
 }
 
 /// Classifies a Decred [`MsgTx`] given its tree (`0` = regular, `1` = stake), index,

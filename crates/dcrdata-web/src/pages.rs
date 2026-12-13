@@ -171,15 +171,7 @@ struct MempoolRow {
 }
 
 fn kind_badge_from_api_name(name: &str) -> &'static str {
-    match name {
-        "coinbase" => "badge badge-amber",
-        "ticket" => "badge badge-blue",
-        "vote" => "badge badge-teal",
-        "revocation" => "badge badge-rose",
-        "treasury_base" | "tspend" => "badge badge-violet",
-        "tadd" => "badge badge-cyan",
-        _ => "badge",
-    }
+    TxKind::from_api_name(name).map_or("badge", tx_kind_badge_class)
 }
 
 // ── Dashboard (/) ────────────────────────────────────────────────────────────
@@ -1516,4 +1508,52 @@ struct NotFoundTemplate {
     chrome: Chrome,
     heading: String,
     message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::PublicAssets;
+
+    #[test]
+    fn tx_kind_badge_tables_round_trip_all_variants() {
+        let all_kinds = [
+            TxKind::Regular,
+            TxKind::Coinbase,
+            TxKind::Ticket,
+            TxKind::Vote,
+            TxKind::Revocation,
+            TxKind::TreasuryBase,
+            TxKind::TreasuryAdd,
+            TxKind::TreasurySpend,
+        ];
+        let app_js = PublicAssets::get("js/app.js").expect("embedded public/js/app.js");
+        let app_js_text = std::str::from_utf8(app_js.data.as_ref()).expect("utf8 app.js");
+
+        for kind in all_kinds {
+            // Exhaustive guard so adding a TxKind variant requires updating `all_kinds`.
+            match kind {
+                TxKind::Regular
+                | TxKind::Coinbase
+                | TxKind::Ticket
+                | TxKind::Vote
+                | TxKind::Revocation
+                | TxKind::TreasuryBase
+                | TxKind::TreasuryAdd
+                | TxKind::TreasurySpend => {}
+            }
+            let api = kind.api_name();
+            assert_eq!(TxKind::from_api_name(api), Some(kind));
+            let expected_badge = tx_kind_badge_class(kind);
+            assert_eq!(kind_badge_from_api_name(api), expected_badge);
+            let js_entry = format!("  {api}: '{expected_badge}',");
+            assert!(
+                app_js_text.contains(&js_entry),
+                "public/js/app.js KIND_BADGE_CLASS missing `{js_entry}`"
+            );
+        }
+
+        assert_eq!(TxKind::from_api_name("treasury_base"), None);
+        assert_eq!(kind_badge_from_api_name("treasury_base"), "badge");
+    }
 }
