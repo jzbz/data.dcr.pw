@@ -96,11 +96,11 @@ sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 # Follow live logs
 sudo journalctl -u dcrdata -f
 
-# Check sync status directly from chain.redb
-sudo -u dcrdata /usr/local/bin/dcrdata --data-dir /var/lib/dcrdata status
-
-# Check HTTP health endpoint
+# Check live sync & HTTP health while dcrdata.service is running
 curl -sS http://127.0.0.1:8888/api/v1/status
+
+# Inspect chain.redb offline (only when dcrdata.service is stopped; redb holds an exclusive lock while running)
+sudo -u dcrdata /usr/local/bin/dcrdata --data-dir /var/lib/dcrdata status
 
 # Restart service cleanly (flushes redb & closes P2P sockets gracefully on SIGINT)
 sudo systemctl restart dcrdata
