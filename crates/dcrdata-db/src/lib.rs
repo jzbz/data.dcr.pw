@@ -19,6 +19,68 @@ pub use types::{
     classify_tx,
 };
 
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use redb::Database;
+
+/// Opens or creates a `redb` database with `cache_bytes` and logs allocator-repair progress
+/// whenever the file was not shut down cleanly (or `check_integrity` is enabled).
+pub(crate) fn open_redb_with_repair_log(
+    db_path: &Path,
+    label: &'static str,
+    cache_bytes: usize,
+    check_integrity: bool,
+) -> std::result::Result<(Database, bool), redb::DatabaseError> {
+    let started = Instant::now();
+    let repaired = Arc::new(AtomicBool::new(false));
+    let repaired_cb = Arc::clone(&repaired);
+    let state = Mutex::new((None::<u8>, Instant::now()));
+
+    let mut builder = Database::builder();
+    builder
+        .set_cache_size(cache_bytes)
+        .set_check_integrity_on_open(check_integrity)
+        .set_repair_callback(move |session| {
+            let progress_pct = session.progress().clamp(0.0, 1.0) * 100.0;
+            let pct = progress_pct.floor() as u8;
+            let step = (pct / 5) * 5;
+            if !repaired_cb.swap(true, Ordering::Relaxed) {
+                if let Ok(mut guard) = state.lock() {
+                    *guard = (Some(step), Instant::now());
+                }
+                tracing::warn!(
+                    "{label} was not shut down cleanly; repairing redb allocator metadata ({pct}%)"
+                );
+                return;
+            }
+            if let Ok(mut guard) = state.lock() {
+                let (last_step, last_log) = *guard;
+                let advanced_step = last_step.is_none_or(|prev| step >= prev.saturating_add(5));
+                let elapsed_tick = last_log.elapsed() >= Duration::from_secs(10);
+                if advanced_step || elapsed_tick {
+                    *guard = (Some(step), Instant::now());
+                    tracing::info!(
+                        "{label} repair progress: {progress_pct:.1}% ({:.1}s elapsed)",
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+            }
+        });
+
+    let db = builder.create(db_path)?;
+    let did_repair = repaired.load(Ordering::Relaxed);
+    if did_repair {
+        tracing::info!(
+            "{label} repair complete in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
+    Ok((db, did_repair))
+}
+
 #[cfg(test)]
 mod tests {
     use dcroxide_chainhash::Hash;
@@ -996,5 +1058,32 @@ mod tests {
                 store.get_spent_by(&cb1_id, vout).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn open_redb_with_repair_log_fires_callback_on_repair_and_stays_quiet_when_clean() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("chain.redb");
+        {
+            let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+            let genesis = &DcrNetwork::Simnet.params().genesis_block;
+            store.connect_blocks_batch(&[(0, genesis)]).unwrap();
+        }
+
+        // Clean re-open does not trigger repair.
+        let (db, did_repair) =
+            open_redb_with_repair_log(&db_path, "chain.redb", 8 * 1024 * 1024, false).unwrap();
+        assert!(!did_repair);
+        drop(db);
+
+        // Integrity-check re-open runs redb's repair path and invokes the callback.
+        let (db, did_repair) =
+            open_redb_with_repair_log(&db_path, "chain.redb", 8 * 1024 * 1024, true).unwrap();
+        assert!(did_repair);
+        drop(db);
+
+        // Stored chain state remains intact after repair.
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        assert_eq!(store.chain_summary().unwrap().indexed_height, Some(0));
     }
 }

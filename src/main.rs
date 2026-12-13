@@ -211,6 +211,14 @@ async fn main() {
         std::process::exit(1);
     }
 
+    if !matches!(cli.command, Command::Status) {
+        info!(
+            "opening blockchain database at {} (cache={} MiB)",
+            cli.data_dir.display(),
+            cli.cache_mb
+        );
+    }
+
     let store = match ChainStore::open(&cli.data_dir, cli.network, cache_bytes) {
         Ok(s) => Arc::new(s),
         Err(e) => {

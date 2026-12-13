@@ -88,9 +88,7 @@ impl ChainStore {
         fs::create_dir_all(dir)?;
 
         let db_path = dir.join("chain.redb");
-        let db = Database::builder()
-            .set_cache_size(cache_bytes)
-            .create(&db_path)?;
+        let (db, _) = crate::open_redb_with_repair_log(&db_path, "chain.redb", cache_bytes, false)?;
         let blobs = BlockBlobStore::open(dir.join("blocks"))?;
 
         let store = Self { db, blobs, network };

@@ -27,9 +27,9 @@ impl CrawlerStore {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
         let dir = data_dir.as_ref();
         fs::create_dir_all(dir)?;
-        let db = Database::builder()
-            .set_cache_size(CRAWLER_CACHE_BYTES)
-            .create(dir.join("crawler.redb"))?;
+        let db_path = dir.join("crawler.redb");
+        let (db, _) =
+            crate::open_redb_with_repair_log(&db_path, "crawler.redb", CRAWLER_CACHE_BYTES, false)?;
 
         let txn = db.begin_write()?;
         {
