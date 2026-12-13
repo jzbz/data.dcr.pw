@@ -96,6 +96,15 @@ impl TxBroadcaster {
             .and_then(|g| g.txs.get(txid).cloned())
     }
 
+    /// Removes a queued broadcast transaction (for example after a peer `reject`).
+    pub fn remove(&self, txid: &Hash) {
+        if let Ok(mut guard) = self.pending.write()
+            && guard.txs.remove(txid).is_some()
+        {
+            guard.order.retain(|h| h != txid);
+        }
+    }
+
     /// Subscribes a live peer task to broadcast announcements.
     pub fn subscribe(&self) -> broadcast::Receiver<Hash> {
         self.announce_tx.subscribe()
@@ -288,6 +297,26 @@ pub async fn run_live_peer(
     .await;
 }
 
+fn record_mempool_tx(
+    mempool: &Mempool,
+    store: &ChainStore,
+    events_tx: &broadcast::Sender<LiveEvent>,
+    tx: MsgTx,
+) {
+    if let Some(entry) = mempool.insert(tx, store) {
+        let summary = MempoolSummary {
+            txid: entry.txid.to_string(),
+            tx_kind: entry.tx_kind.api_name(),
+            tx_kind_label: entry.tx_kind.label(),
+            size: entry.size,
+            total_out_atoms: entry.total_out_atoms,
+            fee_atoms: entry.fee_atoms,
+            first_seen: entry.first_seen,
+        };
+        let _ = events_tx.send(LiveEvent::MempoolTx(summary));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_live_peer_worker(
     worker_id: usize,
@@ -468,18 +497,7 @@ async fn run_live_peer_worker(
                                     tip_notify.send_modify(|v| *v = v.wrapping_add(1));
                                 }
                                 Message::Tx(tx) => {
-                                    if let Some(entry) = mempool.insert(tx, &store) {
-                                        let summary = MempoolSummary {
-                                            txid: entry.txid.to_string(),
-                                            tx_kind: entry.tx_kind.api_name(),
-                                            tx_kind_label: entry.tx_kind.label(),
-                                            size: entry.size,
-                                            total_out_atoms: entry.total_out_atoms,
-                                            fee_atoms: entry.fee_atoms,
-                                            first_seen: entry.first_seen,
-                                        };
-                                        let _ = events_tx.send(LiveEvent::MempoolTx(summary));
-                                    }
+                                    record_mempool_tx(&mempool, &store, &events_tx, tx);
                                 }
                                 Message::GetData(gd) => {
                                     let mut send_err = false;
@@ -488,7 +506,17 @@ async fn run_live_peer_worker(
                                         if item.inv_type == InvType::TX
                                             && let Some(tx) = broadcaster.get_queued(&item.hash)
                                         {
+                                            // Record before sending so local API callers immediately see the
+                                            // relayed tx even in single-peer deployments where the peer will
+                                            // not echo an `inv` back to its sender.
+                                            record_mempool_tx(
+                                                &mempool,
+                                                &store,
+                                                &events_tx,
+                                                tx.clone(),
+                                            );
                                             if peer.send(&Message::Tx(tx)).await.is_err() {
+                                                mempool.evict_confirmed(&[item.hash]);
                                                 send_err = true;
                                                 break;
                                             }
@@ -513,6 +541,10 @@ async fn run_live_peer_worker(
                                         "live peer {addr} sent reject for {} ({:?}): {}",
                                         r.cmd, r.code, r.reason
                                     );
+                                    if r.cmd.eq_ignore_ascii_case("tx") && r.hash != Hash::ZERO {
+                                        broadcaster.remove(&r.hash);
+                                        mempool.evict_confirmed(&[r.hash]);
+                                    }
                                 }
                                 other => {
                                     if peer.answer_peer_query(&other).await.is_err() {

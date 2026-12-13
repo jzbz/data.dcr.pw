@@ -106,6 +106,22 @@ enum Command {
         /// Disable background network map crawling (serve existing `crawler.redb` only).
         #[arg(long, alias = "no-crawler")]
         no_crawl: bool,
+
+        /// Sustained per-IP requests/sec allowed on `/api/*` and `/insight/api/*` endpoints.
+        #[arg(long, env = "DCRDATA_API_RPS", default_value_t = 10.0)]
+        api_rps: f64,
+
+        /// Burst capacity per IP for `/api/*` and `/insight/api/*` endpoints.
+        #[arg(long, env = "DCRDATA_API_BURST", default_value_t = 30.0)]
+        api_burst: f64,
+
+        /// Sustained per-IP requests/sec allowed on transaction broadcast endpoints.
+        #[arg(long, env = "DCRDATA_BROADCAST_RPS", default_value_t = 0.5)]
+        broadcast_rps: f64,
+
+        /// Burst capacity per IP for transaction broadcast endpoints.
+        #[arg(long, env = "DCRDATA_BROADCAST_BURST", default_value_t = 3.0)]
+        broadcast_burst: f64,
     },
     /// Sync headers and blocks directly from the Decred P2P network into `chain.redb`.
     Sync {
@@ -217,6 +233,10 @@ async fn main() {
             trust_proxy,
             no_sync,
             no_crawl,
+            api_rps,
+            api_burst,
+            broadcast_rps,
+            broadcast_burst,
         } => {
             let crawler_store = match CrawlerStore::open(&cli.data_dir) {
                 Ok(s) => Arc::new(s),
@@ -300,6 +320,10 @@ async fn main() {
             };
             let rl_cfg = RateLimitConfig {
                 trust_proxy,
+                api_rps,
+                api_burst,
+                broadcast_rps,
+                broadcast_burst,
                 ..RateLimitConfig::default()
             };
             let app = build_router_with_config(state, rl_cfg);

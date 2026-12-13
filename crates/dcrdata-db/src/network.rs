@@ -99,7 +99,8 @@ impl DcrNetwork {
         match self {
             Self::Mainnet => height >= 431_488,
             Self::Testnet3 => height >= 323_328,
-            Self::Simnet | Self::Regnet => height >= 1,
+            Self::Simnet => height >= 1,
+            Self::Regnet => false,
         }
     }
 
@@ -109,7 +110,8 @@ impl DcrNetwork {
         match self {
             Self::Mainnet => height >= 552_448,
             Self::Testnet3 => height >= 560_208,
-            Self::Simnet | Self::Regnet => height >= 1,
+            Self::Simnet => height >= 1,
+            Self::Regnet => false,
         }
     }
 
@@ -119,7 +121,8 @@ impl DcrNetwork {
         match self {
             Self::Mainnet => height >= 794_368,
             Self::Testnet3 => height >= 1_170_048,
-            Self::Simnet | Self::Regnet => height >= 1,
+            Self::Simnet => height >= 1,
+            Self::Regnet => false,
         }
     }
 
@@ -145,13 +148,14 @@ impl DcrNetwork {
                     SubsidySplitVariant::Original
                 }
             }
-            Self::Simnet | Self::Regnet => {
+            Self::Simnet => {
                 if height >= 1 {
                     SubsidySplitVariant::Dcp0012
                 } else {
                     SubsidySplitVariant::Original
                 }
             }
+            Self::Regnet => SubsidySplitVariant::Original,
         }
     }
 
@@ -208,5 +212,29 @@ impl FromStr for DcrNetwork {
                 "unknown Decred network '{other}' (expected main, test, sim, or reg)"
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regnet_uses_pre_activation_consensus_defaults() {
+        assert!(!DcrNetwork::Regnet.is_dcp0005_active(1));
+        assert!(!DcrNetwork::Regnet.is_treasury_active(1));
+        assert!(!DcrNetwork::Regnet.is_blake3_pow_active(1));
+        assert_eq!(
+            DcrNetwork::Regnet.subsidy_split_variant(1),
+            SubsidySplitVariant::Original
+        );
+
+        assert!(DcrNetwork::Simnet.is_dcp0005_active(1));
+        assert!(DcrNetwork::Simnet.is_treasury_active(1));
+        assert!(DcrNetwork::Simnet.is_blake3_pow_active(1));
+        assert_eq!(
+            DcrNetwork::Simnet.subsidy_split_variant(1),
+            SubsidySplitVariant::Dcp0012
+        );
     }
 }

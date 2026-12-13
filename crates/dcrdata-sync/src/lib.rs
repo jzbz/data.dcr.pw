@@ -1170,7 +1170,9 @@ mod tests {
         let peer_addr = listener.local_addr().unwrap();
         let broadcaster = Arc::new(TxBroadcaster::new());
         let bcast_for_peer = Arc::clone(&broadcaster);
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(Vec<Hash>, Duration, u64)>();
+        let mempool_for_peer = Arc::clone(&mempool);
+        let (done_tx, done_rx) =
+            tokio::sync::oneshot::channel::<(Vec<Hash>, Duration, u64, bool, bool)>();
 
         tokio::spawn(async move {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -1278,7 +1280,36 @@ mod tests {
                 return;
             };
 
-            let _ = done_tx.send((requested, relay_latency, pong.nonce));
+            // Pull the queued broadcast tx via `GetData` and verify it is tracked in local mempool.
+            write_wire_msg(
+                &mut sock,
+                &Message::GetData(dcroxide_wire::MsgGetData {
+                    inv_list: vec![InvVect {
+                        inv_type: InvType::TX,
+                        hash: expected_user_txid,
+                    }],
+                }),
+                net,
+            )
+            .await;
+            let Some(Message::Tx(relayed_tx)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            assert_eq!(relayed_tx.tx_hash(), expected_user_txid);
+            let in_mempool_after_getdata = mempool_for_peer.contains(&expected_user_txid);
+
+            bcast_for_peer.remove(&expected_user_txid);
+            mempool_for_peer.evict_confirmed(&[expected_user_txid]);
+            let evicted_after_remove = !mempool_for_peer.contains(&expected_user_txid)
+                && bcast_for_peer.get_queued(&expected_user_txid).is_none();
+
+            let _ = done_tx.send((
+                requested,
+                relay_latency,
+                pong.nonce,
+                in_mempool_after_getdata,
+                evicted_after_remove,
+            ));
         });
 
         let (events_tx, _) = broadcast::channel(32);
@@ -1300,7 +1331,7 @@ mod tests {
             stop_rx,
         ));
 
-        let (requested, relay_latency, pong_nonce) =
+        let (requested, relay_latency, pong_nonce, in_mempool_after_getdata, evicted_after_reject) =
             tokio::time::timeout(Duration::from_secs(5), done_rx)
                 .await
                 .expect("mock peer interaction timed out")
@@ -1315,6 +1346,14 @@ mod tests {
             "broadcast announcement should relay immediately without waiting 3s, took {relay_latency:?}"
         );
         assert_eq!(pong_nonce, 0xdead_beef_cafe_1234);
+        assert!(
+            in_mempool_after_getdata,
+            "locally broadcast tx served on GetData should be tracked in mempool"
+        );
+        assert!(
+            evicted_after_reject,
+            "peer Reject for tx should evict it from mempool and broadcast queue"
+        );
     }
 
     #[tokio::test]
