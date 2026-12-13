@@ -19,11 +19,11 @@
       <button type="submit" class="btn btn-primary">Filter</button>
     </form>
     <div class="flex">
-      <a class="btn {% if filter_net == "" %}active{% endif %}" href="/map/nodes?q={{ filter_q }}">All</a>
-      <a class="btn {% if filter_net == "full" %}active{% endif %}" href="/map/nodes?net=full&q={{ filter_q }}">Full Nodes</a>
-      <a class="btn {% if filter_net == "ipv4" %}active{% endif %}" href="/map/nodes?net=ipv4&q={{ filter_q }}">IPv4</a>
-      <a class="btn {% if filter_net == "ipv6" %}active{% endif %}" href="/map/nodes?net=ipv6&q={{ filter_q }}">IPv6</a>
-      <a class="btn {% if filter_net == "onion" %}active{% endif %}" href="/map/nodes?net=onion&q={{ filter_q }}">Tor</a>
+      <a class="btn {% if filter_net == "" %}active{% endif %}" href="/map/nodes?q={{ filter_q|urlencode }}">All</a>
+      <a class="btn {% if filter_net == "full" %}active{% endif %}" href="/map/nodes?net=full&q={{ filter_q|urlencode }}">Full Nodes</a>
+      <a class="btn {% if filter_net == "ipv4" %}active{% endif %}" href="/map/nodes?net=ipv4&q={{ filter_q|urlencode }}">IPv4</a>
+      <a class="btn {% if filter_net == "ipv6" %}active{% endif %}" href="/map/nodes?net=ipv6&q={{ filter_q|urlencode }}">IPv6</a>
+      <a class="btn {% if filter_net == "onion" %}active{% endif %}" href="/map/nodes?net=onion&q={{ filter_q|urlencode }}">Tor</a>
     </div>
   </div>
   {% if nodes.is_empty() %}
@@ -46,7 +46,7 @@
       {% for n in nodes %}
         <tr>
           <td class="mono">
-            <a class="link" href="/map/node/{{ n.key }}">{{ n.key }}</a>
+            <a class="link" href="/map/node/{{ n.key|urlencode }}">{{ n.key }}</a>
             {% if n.is_full_node %}<span class="badge badge-teal">Full</span>{% endif %}
           </td>
           <td><span class="badge">{{ n.net_type }}</span></td>
@@ -66,13 +66,13 @@
   <div class="pager">
     <div>
       {% if page > 1 %}
-        <a class="btn" href="/map/nodes?page={{ page - 1 }}&net={{ filter_net }}&q={{ filter_q }}">← Prev</a>
+        <a class="btn" href="/map/nodes?page={{ page - 1 }}&net={{ filter_net|urlencode }}&q={{ filter_q|urlencode }}">← Prev</a>
       {% endif %}
     </div>
     <span class="mono text-muted">Page {{ page|commas }} of {{ total_pages|commas }}</span>
     <div>
       {% if page < total_pages %}
-        <a class="btn" href="/map/nodes?page={{ page + 1 }}&net={{ filter_net }}&q={{ filter_q }}">Next →</a>
+        <a class="btn" href="/map/nodes?page={{ page + 1 }}&net={{ filter_net|urlencode }}&q={{ filter_q|urlencode }}">Next →</a>
       {% endif %}
     </div>
   </div>

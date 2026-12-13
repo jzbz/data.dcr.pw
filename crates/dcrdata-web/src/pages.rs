@@ -70,6 +70,20 @@ mod filters {
     }
 }
 
+/// Percent-encodes a URI path segment or query parameter value per RFC 3986 unreserved characters
+/// (matching JavaScript `encodeURIComponent`).
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 fn render_html<T: Template>(tmpl: &T) -> Response {
     match tmpl.render() {
         Ok(body) => Html(body).into_response(),
@@ -1485,7 +1499,8 @@ pub async fn search(State(state): State<AppState>, Query(query): Query<SearchQue
     // 4. Network node IP or endpoint.
     let snap = state.crawler_snap.load();
     if let Some(node) = snap.nodes.iter().find(|n| n.key == q || n.host == q) {
-        return Redirect::to(&format!("/map/node/{}", node.key)).into_response();
+        return Redirect::to(&format!("/map/node/{}", encode_uri_component(&node.key)))
+            .into_response();
     }
 
     not_found(

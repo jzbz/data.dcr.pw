@@ -1072,4 +1072,103 @@ mod tests {
             "disapproved regular tx must not display positive confirmation count"
         );
     }
+
+    #[tokio::test]
+    async fn ipv6_node_search_and_list_links_percent_encode_uri_components() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let v6_node = NetworkNode {
+            key: "[2606:4700::1]:9108".to_string(),
+            host: "2606:4700::1".to_string(),
+            port: 9108,
+            net_type: "ipv6".to_string(),
+            user_agent: "/dcrd:2.1.7/".to_string(),
+            protocol_version: 12,
+            services: 1,
+            is_full_node: true,
+            start_height: 950_000,
+            latency_ms: 18,
+            country_code: "US".to_string(),
+            country_name: "United States".to_string(),
+            city: "San Francisco".to_string(),
+            lat: 37.77,
+            lon: -122.41,
+            asn: "AS13335".to_string(),
+            first_seen: 1_750_000_000,
+            last_seen: 1_750_000_000,
+            last_success: 1_750_000_000,
+        };
+        let snapshot = NetworkSnapshot {
+            summary: NetworkSummary {
+                total_reachable: 1,
+                total_discovered: 1,
+                full_node_count: 1,
+                ipv6_count: 1,
+                ..Default::default()
+            },
+            nodes: vec![v6_node],
+        };
+        let app = build_router(test_state(store, DcrNetwork::Mainnet, snapshot));
+
+        // 1. `/search?q=2606:4700::1` Location header must parse as a valid RFC 3986 http::Uri
+        //    and resolve to HTTP 200 on `/map/node/{key}`.
+        let search_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/search?q=2606%3A4700%3A%3A1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(search_resp.status().is_redirection());
+        let loc = search_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(loc, "/map/node/%5B2606%3A4700%3A%3A1%5D%3A9108");
+        let parsed_uri: axum::http::Uri = loc
+            .parse()
+            .expect("search Location header for IPv6 node must be a valid RFC 3986 URI");
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(parsed_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+
+        // 2. `/map/nodes` HTML links must percent-encode `[` and `]` in node hrefs and `&` in filter_q.
+        let list_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/map/nodes?q=%5B2606")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !html.contains(r#"href="/map/node/[2606:4700::1]:9108""#),
+            "map_nodes.html emitted unencoded IPv6 brackets in href"
+        );
+        assert!(html.contains(r#"href="/map/node/%5B2606%3A4700%3A%3A1%5D%3A9108""#));
+    }
 }
