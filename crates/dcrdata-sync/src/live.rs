@@ -367,127 +367,158 @@ async fn run_live_peer_worker(
 
         peer.set_timeout(Duration::from_secs(10));
         let mut ping_nonce: u64 = 1;
-        let mut ticks_since_ping = 0u32;
+        let ping_period = Duration::from_secs(60);
+        let mut ping_interval =
+            tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         while !*shutdown.borrow() {
-            // Drain any pending user tx broadcast announcements first.
-            let mut bcast_failed = false;
-            while let Ok(txid) = bcast_rx.try_recv() {
-                let inv = Message::Inv(MsgInv {
-                    inv_list: vec![InvVect {
-                        inv_type: InvType::TX,
-                        hash: txid,
-                    }],
-                });
-                if let Err(e) = peer.send(&inv).await {
-                    warn!("live peer {addr} failed announcing broadcast tx {txid}: {e}");
-                    bcast_failed = true;
-                    break;
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                bcast = bcast_rx.recv() => {
+                    match bcast {
+                        Ok(first_txid) => {
+                            let mut inv_list = vec![InvVect {
+                                inv_type: InvType::TX,
+                                hash: first_txid,
+                            }];
+                            while let Ok(more_txid) = bcast_rx.try_recv() {
+                                inv_list.push(InvVect {
+                                    inv_type: InvType::TX,
+                                    hash: more_txid,
+                                });
+                            }
+                            let inv = Message::Inv(MsgInv { inv_list });
+                            if let Err(e) = peer.send(&inv).await {
+                                warn!("live peer {addr} failed announcing broadcast tx {first_txid}: {e}");
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            debug!("live peer {addr} broadcast receiver lagged by {skipped} txs");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
-            }
-            if bcast_failed {
-                break;
-            }
-
-            match tokio::time::timeout(Duration::from_secs(3), peer.recv_raw()).await {
-                Ok(Ok(Message::Ping(p))) => {
+                _ = ping_interval.tick() => {
+                    ping_nonce = ping_nonce.wrapping_add(1);
                     if peer
-                        .send(&Message::Pong(MsgPong { nonce: p.nonce }))
+                        .send(&Message::Ping(MsgPing { nonce: ping_nonce }))
                         .await
                         .is_err()
                     {
                         break;
                     }
                 }
-                Ok(Ok(Message::Inv(inv))) => {
-                    let mut to_fetch = Vec::new();
-                    let mut saw_block = false;
-                    for item in inv.inv_list {
-                        match item.inv_type {
-                            InvType::TX => {
-                                if !mempool.contains(&item.hash)
-                                    && store.get_tx_loc(&item.hash).ok().flatten().is_none()
-                                {
-                                    to_fetch.push(item);
+                msg_res = peer.recv_raw() => {
+                    match msg_res {
+                        Ok(msg) => {
+                            ping_interval.reset();
+                            match msg {
+                                Message::Ping(p) => {
+                                    if peer
+                                        .send(&Message::Pong(MsgPong { nonce: p.nonce }))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
+                                Message::Inv(inv) => {
+                                    let mut tx_candidates = Vec::new();
+                                    let mut tx_hashes = Vec::new();
+                                    let mut saw_block = false;
+                                    for item in inv.inv_list {
+                                        match item.inv_type {
+                                            InvType::TX => {
+                                                if !mempool.contains(&item.hash) {
+                                                    tx_hashes.push(item.hash);
+                                                    tx_candidates.push(item);
+                                                }
+                                            }
+                                            InvType::BLOCK => {
+                                                saw_block = true;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    if saw_block {
+                                        tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                                    }
+                                    if !tx_candidates.is_empty() {
+                                        let indexed_flags = store.has_txs(&tx_hashes).ok();
+                                        let to_fetch: Vec<InvVect> = tx_candidates
+                                            .into_iter()
+                                            .enumerate()
+                                            .filter_map(|(i, item)| {
+                                                let already_indexed = indexed_flags
+                                                    .as_ref()
+                                                    .and_then(|flags| flags.get(i).copied())
+                                                    .unwrap_or(false);
+                                                (!already_indexed).then_some(item)
+                                            })
+                                            .collect();
+                                        if !to_fetch.is_empty()
+                                            && peer
+                                                .send(&Message::GetData(MsgGetData {
+                                                    inv_list: to_fetch,
+                                                }))
+                                                .await
+                                                .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Message::Headers(h) if !h.headers.is_empty() => {
+                                    tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                                }
+                                Message::MiningState(_) => {
+                                    tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                                }
+                                Message::Tx(tx) => {
+                                    if let Some(entry) = mempool.insert(tx, &store) {
+                                        let summary = MempoolSummary {
+                                            txid: entry.txid.to_string(),
+                                            tx_kind: entry.tx_kind.api_name(),
+                                            tx_kind_label: entry.tx_kind.label(),
+                                            size: entry.size,
+                                            total_out_atoms: entry.total_out_atoms,
+                                            fee_atoms: entry.fee_atoms,
+                                            first_seen: entry.first_seen,
+                                        };
+                                        let _ = events_tx.send(LiveEvent::MempoolTx(summary));
+                                    }
+                                }
+                                Message::GetData(gd) => {
+                                    let mut send_err = false;
+                                    for item in gd.inv_list {
+                                        if item.inv_type == InvType::TX
+                                            && let Some(tx) = broadcaster.get_queued(&item.hash)
+                                            && peer.send(&Message::Tx(tx)).await.is_err()
+                                        {
+                                            send_err = true;
+                                            break;
+                                        }
+                                    }
+                                    if send_err {
+                                        break;
+                                    }
+                                }
+                                Message::Reject(r) => {
+                                    warn!(
+                                        "live peer {addr} sent reject for {} ({:?}): {}",
+                                        r.cmd, r.code, r.reason
+                                    );
+                                }
+                                _ => {}
                             }
-                            InvType::BLOCK => {
-                                saw_block = true;
-                            }
-                            _ => {}
                         }
-                    }
-                    if saw_block {
-                        tip_notify.send_modify(|v| *v = v.wrapping_add(1));
-                    }
-                    if !to_fetch.is_empty()
-                        && peer
-                            .send(&Message::GetData(MsgGetData { inv_list: to_fetch }))
-                            .await
-                            .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(Ok(Message::Headers(h))) if !h.headers.is_empty() => {
-                    tip_notify.send_modify(|v| *v = v.wrapping_add(1));
-                }
-                Ok(Ok(Message::MiningState(_))) => {
-                    tip_notify.send_modify(|v| *v = v.wrapping_add(1));
-                }
-                Ok(Ok(Message::Tx(tx))) => {
-                    if let Some(entry) = mempool.insert(tx, &store) {
-                        let summary = MempoolSummary {
-                            txid: entry.txid.to_string(),
-                            tx_kind: entry.tx_kind.api_name(),
-                            tx_kind_label: entry.tx_kind.label(),
-                            size: entry.size,
-                            total_out_atoms: entry.total_out_atoms,
-                            fee_atoms: entry.fee_atoms,
-                            first_seen: entry.first_seen,
-                        };
-                        let _ = events_tx.send(LiveEvent::MempoolTx(summary));
-                    }
-                }
-                Ok(Ok(Message::GetData(gd))) => {
-                    let mut send_err = false;
-                    for item in gd.inv_list {
-                        if item.inv_type == InvType::TX
-                            && let Some(tx) = broadcaster.get_queued(&item.hash)
-                            && peer.send(&Message::Tx(tx)).await.is_err()
-                        {
-                            send_err = true;
+                        Err(e) => {
+                            debug!("live peer {addr} disconnected: {e}");
                             break;
                         }
                     }
-                    if send_err {
-                        break;
-                    }
-                }
-                Ok(Ok(Message::Reject(r))) => {
-                    warn!(
-                        "live peer {addr} sent reject for {} ({:?}): {}",
-                        r.cmd, r.code, r.reason
-                    );
-                }
-                Ok(Ok(_)) => {}
-                Err(_timeout) => {
-                    ticks_since_ping += 1;
-                    if ticks_since_ping >= 20 {
-                        ticks_since_ping = 0;
-                        ping_nonce = ping_nonce.wrapping_add(1);
-                        if peer
-                            .send(&Message::Ping(MsgPing { nonce: ping_nonce }))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-                Ok(Err(e)) => {
-                    debug!("live peer {addr} disconnected: {e}");
-                    break;
                 }
             }
         }

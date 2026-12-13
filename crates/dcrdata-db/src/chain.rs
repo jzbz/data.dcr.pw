@@ -960,6 +960,21 @@ impl ChainStore {
         Ok(out)
     }
 
+    /// Checks which `txids` exist in `tx_loc` within a single `redb` read transaction,
+    /// returning booleans aligned to `txids` without deserializing `TxLoc` values.
+    pub fn has_txs(&self, txids: &[Hash]) -> Result<Vec<bool>> {
+        if txids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(TX_LOC)?;
+        let mut out = Vec::with_capacity(txids.len());
+        for txid in txids {
+            out.push(table.get(txid.as_bytes().as_slice())?.is_some());
+        }
+        Ok(out)
+    }
+
     /// Reads a full confirmed [`MsgTx`] and its [`TxLoc`] by txid from a single `redb`
     /// MVCC read snapshot.
     pub fn read_tx(&self, txid: &Hash) -> Result<Option<(TxLoc, MsgTx)>> {

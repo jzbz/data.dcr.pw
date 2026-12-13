@@ -99,6 +99,10 @@ pub struct PeerConnection {
     negotiated_pver: u32,
     timeout: Duration,
     peer_version: MsgVersion,
+    rx_buf: Vec<u8>,
+    rx_pos: usize,
+    rx_target: usize,
+    rx_header_parsed: bool,
 }
 
 impl PeerConnection {
@@ -152,6 +156,10 @@ impl PeerConnection {
             negotiated_pver: PROTOCOL_VERSION,
             timeout: cfg.timeout,
             peer_version: MsgVersion::default(),
+            rx_buf: vec![0u8; MESSAGE_HEADER_SIZE],
+            rx_pos: 0,
+            rx_target: MESSAGE_HEADER_SIZE,
+            rx_header_parsed: false,
         };
 
         conn.send(&Message::Version(local_version)).await?;
@@ -251,25 +259,65 @@ impl PeerConnection {
     }
 
     /// Reads and decodes one message without applying an extra wrapper timeout.
+    ///
+    /// Cancel-safe: partial header or payload bytes already read from `self.stream` remain
+    /// buffered in `self.rx_buf` across `tokio::select!` or `tokio::time::timeout` cancellations.
     pub async fn recv_raw(&mut self) -> Result<Message> {
-        let mut hdr_buf = [0u8; MESSAGE_HEADER_SIZE];
-        self.stream.read_exact(&mut hdr_buf).await?;
+        loop {
+            while self.rx_pos < self.rx_target {
+                let n = self
+                    .stream
+                    .read(&mut self.rx_buf[self.rx_pos..self.rx_target])
+                    .await?;
+                if n == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+                self.rx_pos += n;
+            }
 
-        // Validate network magic, ASCII command, and per-command max payload length
-        // BEFORE allocating the payload buffer.
-        let hdr = read_message_header(&hdr_buf, self.negotiated_pver, self.net)?;
-        let payload_len = hdr.payload_len as usize;
+            if !self.rx_header_parsed {
+                // Validate network magic, ASCII command, and per-command max payload length
+                // BEFORE allocating the payload buffer.
+                let hdr = match read_message_header(
+                    &self.rx_buf[..MESSAGE_HEADER_SIZE],
+                    self.negotiated_pver,
+                    self.net,
+                ) {
+                    Ok(hdr) => hdr,
+                    Err(e) => {
+                        self.reset_rx_frame();
+                        return Err(e.into());
+                    }
+                };
+                let payload_len = hdr.payload_len as usize;
+                self.rx_header_parsed = true;
+                self.rx_target = MESSAGE_HEADER_SIZE + payload_len;
+                if payload_len > 0 {
+                    self.rx_buf.resize(self.rx_target, 0);
+                    continue;
+                }
+            }
 
-        let mut frame = vec![0u8; MESSAGE_HEADER_SIZE + payload_len];
-        frame[..MESSAGE_HEADER_SIZE].copy_from_slice(&hdr_buf);
-        if payload_len > 0 {
-            self.stream
-                .read_exact(&mut frame[MESSAGE_HEADER_SIZE..])
-                .await?;
+            let res = read_message(
+                &self.rx_buf[..self.rx_target],
+                self.negotiated_pver,
+                self.net,
+            );
+            self.reset_rx_frame();
+            let (msg, _) = res?;
+            return Ok(msg);
         }
+    }
 
-        let (msg, _) = read_message(&frame, self.negotiated_pver, self.net)?;
-        Ok(msg)
+    fn reset_rx_frame(&mut self) {
+        self.rx_pos = 0;
+        self.rx_target = MESSAGE_HEADER_SIZE;
+        self.rx_header_parsed = false;
+        if self.rx_buf.capacity() > 64 * 1024 {
+            self.rx_buf = vec![0u8; MESSAGE_HEADER_SIZE];
+        } else {
+            self.rx_buf.resize(MESSAGE_HEADER_SIZE, 0);
+        }
     }
 }
 

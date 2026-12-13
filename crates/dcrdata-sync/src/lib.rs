@@ -1093,4 +1093,202 @@ mod tests {
         assert_eq!(store.get_header(1).unwrap().unwrap().hash, orig_hdr_1);
         assert!(crate::reconcile_reorg(&store).unwrap().is_none());
     }
+
+    #[tokio::test]
+    async fn live_peer_pool_batches_inv_reads_and_relays_broadcast_immediately_mid_frame() {
+        use std::time::Instant;
+
+        use dcroxide_wire::{InvType, InvVect, MsgInv, MsgPing, write_message};
+        use tokio::sync::broadcast;
+
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let net = network.currency_net();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 16 * 1024 * 1024).unwrap());
+        crate::ensure_genesis_header(&store).unwrap();
+        crate::ensure_genesis_block(&store).unwrap();
+
+        let genesis = &network.params().genesis_block;
+        let indexed_txid = genesis.transactions[0].tx_hash();
+
+        let mempool = Arc::new(Mempool::new());
+        let mp_tx = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x31; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 90_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 1,
+            expiry: 0,
+        };
+        let mempool_txid = mp_tx.tx_hash();
+        assert!(mempool.insert(mp_tx, &store).is_some());
+
+        let unknown_txid = Hash([0x44; 32]);
+        let user_tx = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x52; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 200_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 190_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 2,
+            expiry: 0,
+        };
+        let expected_user_txid = user_tx.tx_hash();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let broadcaster = Arc::new(TxBroadcaster::new());
+        let bcast_for_peer = Arc::clone(&broadcaster);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(Vec<Hash>, Duration, u64)>();
+
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            let reply_ver = Message::Version(MsgVersion {
+                protocol_version: PROTOCOL_VERSION as i32,
+                services: ServiceFlag::NODE_NETWORK,
+                timestamp: v.timestamp,
+                addr_you: NetAddress::default(),
+                addr_me: NetAddress::default(),
+                nonce: v.nonce.wrapping_add(1),
+                user_agent: "/mock-dcrd:2.0.0/".into(),
+                last_block: 0,
+                disable_relay_tx: false,
+            });
+            write_wire_msg(&mut sock, &reply_ver, net).await;
+            write_wire_msg(&mut sock, &Message::VerAck, net).await;
+
+            // Wait until the live worker completes handshake and sends `Message::MemPool`.
+            while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                if matches!(msg, Message::MemPool) {
+                    break;
+                }
+            }
+
+            // Send an `Inv` mixing an indexed tx, an in-mempool tx, and a genuinely unknown tx.
+            let inv = Message::Inv(MsgInv {
+                inv_list: vec![
+                    InvVect {
+                        inv_type: InvType::TX,
+                        hash: indexed_txid,
+                    },
+                    InvVect {
+                        inv_type: InvType::TX,
+                        hash: unknown_txid,
+                    },
+                    InvVect {
+                        inv_type: InvType::TX,
+                        hash: mempool_txid,
+                    },
+                ],
+            });
+            write_wire_msg(&mut sock, &inv, net).await;
+
+            let Some(Message::GetData(gd)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            let requested: Vec<Hash> = gd.inv_list.into_iter().map(|i| i.hash).collect();
+
+            // Write ONLY the first 10 bytes of a 32-byte `Ping` frame so `peer.recv_raw()` is
+            // suspended mid-header when `queue_broadcast` fires!
+            let ping_bytes = write_message(
+                &Message::Ping(MsgPing {
+                    nonce: 0xdead_beef_cafe_1234,
+                }),
+                PROTOCOL_VERSION,
+                net,
+            )
+            .unwrap();
+            sock.write_all(&ping_bytes[..10]).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            let t0 = Instant::now();
+            bcast_for_peer.queue_broadcast(user_tx);
+            let Some(Message::Inv(bcast_inv)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            let relay_latency = t0.elapsed();
+            assert_eq!(bcast_inv.inv_list.len(), 1);
+            assert_eq!(bcast_inv.inv_list[0].hash, expected_user_txid);
+
+            // Finish sending the remaining 22 bytes of `Ping` and confirm `recv_raw()` did not lose
+            // the earlier 10 header bytes when cancelled by `bcast_rx.recv()`.
+            sock.write_all(&ping_bytes[10..]).await.unwrap();
+            sock.flush().await.unwrap();
+            let Some(Message::Pong(pong)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+
+            let _ = done_tx.send((requested, relay_latency, pong.nonce));
+        });
+
+        let (events_tx, _) = broadcast::channel(32);
+        let (tip_tx, _) = watch::channel(0u64);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let pool_cfg = crate::LivePeerPoolConfig {
+            peer_count: 1,
+            explicit_peers: vec![peer_addr],
+            discover_seeds: false,
+            connect_timeout: Duration::from_secs(3),
+        };
+        let pool_task = tokio::spawn(crate::run_live_peer_pool(
+            pool_cfg,
+            Arc::clone(&store),
+            Arc::clone(&mempool),
+            Arc::clone(&broadcaster),
+            events_tx,
+            tip_tx,
+            stop_rx,
+        ));
+
+        let (requested, relay_latency, pong_nonce) =
+            tokio::time::timeout(Duration::from_secs(5), done_rx)
+                .await
+                .expect("mock peer interaction timed out")
+                .unwrap();
+
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pool_task).await;
+
+        assert_eq!(requested, vec![unknown_txid]);
+        assert!(
+            relay_latency < Duration::from_millis(500),
+            "broadcast announcement should relay immediately without waiting 3s, took {relay_latency:?}"
+        );
+        assert_eq!(pong_nonce, 0xdead_beef_cafe_1234);
+    }
 }
