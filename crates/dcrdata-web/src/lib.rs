@@ -622,4 +622,75 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn websocket_endpoint_rejects_oversized_client_frames() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let app = build_router(test_state(
+            store,
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        // Read 101 Switching Protocols response + initial hello WS frame.
+        let mut buf = vec![0u8; 4096];
+        let mut read_str = String::new();
+        while !read_str.contains("\"hello\"") {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF before hello frame");
+            read_str.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+
+        // Send an 8 KiB masked binary WebSocket frame (> 4 KiB cap) followed by a masked Ping.
+        let payload_len: u16 = 8192;
+        let mut frames = Vec::with_capacity(10 + usize::from(payload_len) + 10);
+        frames.push(0x82); // FIN + Binary
+        frames.push(0x80 | 0x7e); // MASK + 16-bit extended length (126)
+        frames.extend_from_slice(&payload_len.to_be_bytes());
+        frames.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]); // masking key
+        frames.resize(frames.len() + usize::from(payload_len), 0x55);
+
+        // Append a masked Ping frame (`0x89`) with 4-byte payload.
+        frames.extend_from_slice(&[0x89, 0x84, 0x01, 0x02, 0x03, 0x04, 0x71, 0x6b, 0x6d, 0x63]);
+        let _ = stream.write_all(&frames).await;
+
+        // Read remaining server frames until EOF or timeout: server must close without replying Pong (0x8a).
+        let mut reply = Vec::new();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(300), stream.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0) | Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => reply.extend_from_slice(&buf[..n]),
+            }
+        }
+        server.abort();
+
+        let first_opcode = reply.first().map(|b| b & 0x0f);
+        assert_ne!(
+            first_opcode,
+            Some(0x0a),
+            "server buffered oversized 8 KiB frame and answered subsequent Ping with Pong"
+        );
+    }
 }

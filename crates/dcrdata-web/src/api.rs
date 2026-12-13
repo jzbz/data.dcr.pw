@@ -690,6 +690,9 @@ impl WsLimiter {
     }
 }
 
+/// Maximum incoming client WebSocket frame/message size on the server-push `/ws` feed.
+const MAX_WS_CLIENT_PAYLOAD_BYTES: usize = 4 * 1024;
+
 /// `GET /ws` — live JSON event stream for dashboard and mempool updates.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
@@ -704,7 +707,9 @@ pub async fn ws_handler(
             .into_response();
     };
     let send_timeout = ws_limiter.send_timeout;
-    ws.on_upgrade(move |socket| handle_ws(socket, state, permit, send_timeout))
+    ws.max_frame_size(MAX_WS_CLIENT_PAYLOAD_BYTES)
+        .max_message_size(MAX_WS_CLIENT_PAYLOAD_BYTES)
+        .on_upgrade(move |socket| handle_ws(socket, state, permit, send_timeout))
 }
 
 async fn send_ws_timed(socket: &mut WebSocket, msg: Message, timeout: Duration) -> bool {
@@ -760,7 +765,7 @@ async fn handle_ws(
                             break;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     _ => {}
                 }
             }
