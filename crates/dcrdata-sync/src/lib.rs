@@ -989,4 +989,108 @@ mod tests {
         assert!(broadcaster.get_queued(&txids[0]).is_none());
         assert!(broadcaster.get_queued(&txids[1]).is_none());
     }
+
+    #[tokio::test]
+    async fn sync_headers_rejects_fork_deeper_than_max_undo_depth_without_mutating_headers() {
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let net = network.currency_net();
+        let store = ChainStore::open(dir.path(), network, 16 * 1024 * 1024).unwrap();
+        crate::ensure_genesis_header(&store).unwrap();
+        crate::ensure_genesis_block(&store).unwrap();
+
+        let genesis = &network.params().genesis_block;
+        let depth = dcrdata_db::MAX_UNDO_DEPTH + 5; // 205 blocks (> 200 MAX_UNDO_DEPTH)
+
+        // Build and connect canonical branch A (heights 1..=205).
+        let mut branch_a = Vec::with_capacity(depth as usize);
+        let mut prev_hash = genesis.block_hash();
+        let mut work = store.get_header(0).unwrap().unwrap().chain_work;
+        let mut hdr_batch = Vec::with_capacity(depth as usize);
+        for h in 1..=depth {
+            let blk = mine_simnet_block(
+                prev_hash,
+                h,
+                genesis.header.timestamp + h * 60,
+                Vec::new(),
+                Vec::new(),
+            );
+            prev_hash = blk.block_hash();
+            work = crate::add_u256_be(work, crate::block_work_from_bits(blk.header.bits));
+            hdr_batch.push((h, crate::header_meta_from_wire(&blk.header, network, work)));
+            branch_a.push(blk);
+        }
+        store.put_headers_batch(&hdr_batch).unwrap();
+        let blk_refs: Vec<(u32, &MsgBlock)> = (1..=depth).zip(branch_a.iter()).collect();
+        store.connect_blocks_batch(&blk_refs).unwrap();
+        let orig_hdr_1 = store.get_header(1).unwrap().unwrap().hash;
+
+        // Build higher-work fork branch B (heights 1..=206) branching from genesis (height 0).
+        let fork_len = depth + 1;
+        let mut fork_headers = Vec::with_capacity(fork_len as usize);
+        let mut fork_prev = genesis.block_hash();
+        for h in 1..=fork_len {
+            let blk = mine_simnet_block(
+                fork_prev,
+                h,
+                genesis.header.timestamp + 10_000 + h * 60,
+                Vec::new(),
+                Vec::new(),
+            );
+            fork_prev = blk.block_hash();
+            fork_headers.push(blk.header);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            let reply_ver = Message::Version(MsgVersion {
+                protocol_version: PROTOCOL_VERSION as i32,
+                services: ServiceFlag::NODE_NETWORK,
+                timestamp: v.timestamp,
+                addr_you: NetAddress::default(),
+                addr_me: NetAddress::default(),
+                nonce: v.nonce.wrapping_add(1),
+                user_agent: "/mock-dcrd:2.0.0/".into(),
+                last_block: fork_len as i32,
+                disable_relay_tx: false,
+            });
+            write_wire_msg(&mut sock, &reply_ver, net).await;
+            write_wire_msg(&mut sock, &Message::VerAck, net).await;
+
+            let mut sent = false;
+            while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                if matches!(msg, Message::GetHeaders(_)) {
+                    let headers = if sent {
+                        Vec::new()
+                    } else {
+                        sent = true;
+                        fork_headers.clone()
+                    };
+                    write_wire_msg(&mut sock, &Message::Headers(MsgHeaders { headers }), net).await;
+                    if sent {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (mut peer, _) = crate::connect_peer(peer_addr, network, depth, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let res = crate::sync_headers_from_peer(&store, &mut peer, None, &stop_rx).await;
+        assert!(
+            res.is_err(),
+            "header fork deeper than MAX_UNDO_DEPTH must be rejected before truncating headers"
+        );
+        assert_eq!(store.get_header(1).unwrap().unwrap().hash, orig_hdr_1);
+        assert!(crate::reconcile_reorg(&store).unwrap().is_none());
+    }
 }

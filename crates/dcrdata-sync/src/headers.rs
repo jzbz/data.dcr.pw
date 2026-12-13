@@ -234,7 +234,8 @@ pub async fn sync_headers_from_peer(
             SyncError::Protocol(format!("missing anchor header at height {anchor_height}"))
         })?;
 
-        let current_tip_height = store.chain_summary()?.header_height.unwrap_or(0);
+        let summary = store.chain_summary()?;
+        let current_tip_height = summary.header_height.unwrap_or(0);
         if anchor_height < current_tip_height
             && let Some(cp_h) = highest_checkpoint_at_or_below(network, current_tip_height)
             && anchor_height < cp_h
@@ -285,6 +286,14 @@ pub async fn sync_headers_from_peer(
                     "ignoring shorter/equal header fork ending at height {new_tip_height} (current tip {current_tip_height})"
                 );
                 break;
+            }
+            if let Some(indexed_h) = summary.indexed_height
+                && indexed_h.saturating_sub(anchor_height) > dcrdata_db::MAX_UNDO_DEPTH
+            {
+                return Err(SyncError::Protocol(format!(
+                    "rejecting header fork at height {anchor_height}: rollback from indexed height {indexed_h} exceeds MAX_UNDO_DEPTH ({})",
+                    dcrdata_db::MAX_UNDO_DEPTH
+                )));
             }
             let removed = store.truncate_headers_above(anchor_height)?;
             warn!(
