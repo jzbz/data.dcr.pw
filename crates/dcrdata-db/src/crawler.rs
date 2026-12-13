@@ -14,6 +14,9 @@ use crate::types::{CrawledNode, GeoRecord};
 const NODES: TableDefinition<&str, &[u8]> = TableDefinition::new("nodes");
 const GEO_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("geo_cache");
 
+/// Maximum `redb` page-cache budget for `crawler.redb` (8 MiB; file is typically < 1 MiB).
+const CRAWLER_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Embedded `redb` store for the P2P network crawler and geolocation cache.
 pub struct CrawlerStore {
     db: Database,
@@ -24,7 +27,9 @@ impl CrawlerStore {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
         let dir = data_dir.as_ref();
         fs::create_dir_all(dir)?;
-        let db = Database::create(dir.join("crawler.redb"))?;
+        let db = Database::builder()
+            .set_cache_size(CRAWLER_CACHE_BYTES)
+            .create(dir.join("crawler.redb"))?;
 
         let txn = db.begin_write()?;
         {

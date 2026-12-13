@@ -114,3 +114,40 @@ grep -q '^DCRDATA_CACHE_MB=2048$' "{}"
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn deploy_sh_auto_sizes_default_cache_mb_from_ram() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("deploy.sh");
+
+    let harness = format!(
+        r#"set -euo pipefail
+source "{}"
+assert_eq() {{
+  local got="$1" expected="$2"
+  if [[ "$got" != "$expected" ]]; then
+    printf 'expected %s, got %s\n' "$expected" "$got" >&2
+    exit 1
+  fi
+}}
+assert_eq "$(default_cache_mb_for_mem_kb "")" "512"
+assert_eq "$(default_cache_mb_for_mem_kb 0)" "512"
+assert_eq "$(default_cache_mb_for_mem_kb 262144)" "128"
+assert_eq "$(default_cache_mb_for_mem_kb 1048576)" "256"
+assert_eq "$(default_cache_mb_for_mem_kb 2097152)" "512"
+assert_eq "$(default_cache_mb_for_mem_kb 4194304)" "1024"
+assert_eq "$(default_cache_mb_for_mem_kb 16777216)" "1024"
+"#,
+        script.display()
+    );
+    let out = Command::new("bash")
+        .args(["-c", &harness])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "auto-size cache_mb harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

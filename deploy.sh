@@ -32,7 +32,7 @@
 #   --network <net>       Decred network: main|test|sim|reg (default: main).
 #   --listen <ip:port>    Internal bind address    (default: 127.0.0.1:8888).
 #   --data-dir <path>     Persistent state dir     (default: /var/lib/dcrdata).
-#   --cache-mb <n>        redb cache size in MiB   (default: 1024).
+#   --cache-mb <n>        redb cache size in MiB   (default: ~25% RAM, clamped 128..1024).
 #   --extra-args "<args>" Extra flags passed to `dcrdata serve`.
 #   -h, --help            Show this help.
 #
@@ -101,6 +101,22 @@ Usage: sudo bash deploy.sh --domain <host> [options]
 EOF
   fi
   exit "${1:-0}"
+}
+
+default_cache_mb_for_mem_kb() {
+  local mem_kb="${1:-0}"
+  if [[ ! "$mem_kb" =~ ^[0-9]+$ ]] || [[ "$mem_kb" -le 0 ]]; then
+    printf '512\n'
+    return 0
+  fi
+  local quarter_mb
+  quarter_mb=$(( mem_kb / 1024 / 4 ))
+  if (( quarter_mb < 128 )); then
+    quarter_mb=128
+  elif (( quarter_mb > 1024 )); then
+    quarter_mb=1024
+  fi
+  printf '%d\n' "$quarter_mb"
 }
 
 validate_option_syntax() {
@@ -173,10 +189,11 @@ validate_option_syntax
 
 # ---- Load & reconcile recorded state --------------------------------------
 
+CACHE_MB_EXPLICIT=$CACHE_MB_SET
 if [[ -f "$STATE_FILE" ]]; then
   SAVED_DOMAIN=""; SAVED_HTTP_ONLY=0; SAVED_REPO_URL=""; SAVED_BRANCH=""
   SAVED_NETWORK=""; SAVED_LISTEN=""; SAVED_DATA_DIR=""; SAVED_CACHE_MB=""
-  SAVED_EXTRA_ARGS=""
+  SAVED_CACHE_MB_SET=0; SAVED_EXTRA_ARGS=""
   # shellcheck disable=SC1090
   source "$STATE_FILE"
 
@@ -191,8 +208,18 @@ if [[ -f "$STATE_FILE" ]]; then
   [[ $NETWORK_SET -eq 0 && -n "${SAVED_NETWORK}" ]] && NETWORK="$SAVED_NETWORK"
   [[ $LISTEN_SET -eq 0 && -n "${SAVED_LISTEN}" ]] && LISTEN="$SAVED_LISTEN"
   [[ $DATA_DIR_SET -eq 0 && -n "${SAVED_DATA_DIR}" ]] && DATA_DIR="$SAVED_DATA_DIR"
-  [[ $CACHE_MB_SET -eq 0 && -n "${SAVED_CACHE_MB}" ]] && CACHE_MB="$SAVED_CACHE_MB"
+  if [[ $CACHE_MB_SET -eq 0 && -n "${SAVED_CACHE_MB}" ]]; then
+    if [[ "${SAVED_CACHE_MB_SET:-0}" == "1" || "${SAVED_CACHE_MB}" != "1024" ]]; then
+      CACHE_MB="$SAVED_CACHE_MB"
+      CACHE_MB_EXPLICIT=1
+    fi
+  fi
   [[ $EXTRA_ARGS_SET -eq 0 && -n "${SAVED_EXTRA_ARGS}" ]] && EXTRA_ARGS="$SAVED_EXTRA_ARGS"
+fi
+
+MEM_KB="$(awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+if [[ $CACHE_MB_EXPLICIT -eq 0 ]]; then
+  CACHE_MB="$(default_cache_mb_for_mem_kb "${MEM_KB:-0}")"
 fi
 
 if [[ $HTTP_ONLY -eq 1 && $DOMAIN_SET -eq 1 ]]; then
@@ -280,7 +307,6 @@ fi
 REV="$(git -C "$SRC_DIR" rev-parse --short HEAD)"
 ok "source at ${REV}"
 
-MEM_KB="$(awk '/MemTotal/{print $2}' /proc/meminfo)"
 if [[ "${MEM_KB:-0}" -lt 2097152 ]]; then
   export CARGO_BUILD_JOBS=1
   warn "Under 2 GB RAM: building single-threaded to avoid OOM"
@@ -321,6 +347,7 @@ write_dcrdata_env_file "/etc/default/dcrdata" "1"
   printf 'SAVED_LISTEN=%q\n' "$LISTEN"
   printf 'SAVED_DATA_DIR=%q\n' "$DATA_DIR"
   printf 'SAVED_CACHE_MB=%q\n' "$CACHE_MB"
+  printf 'SAVED_CACHE_MB_SET=%q\n' "$CACHE_MB_EXPLICIT"
   printf 'SAVED_EXTRA_ARGS=%q\n' "$EXTRA_ARGS"
 } >"$STATE_FILE"
 chmod 0600 "$STATE_FILE"
