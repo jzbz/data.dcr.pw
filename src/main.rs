@@ -43,7 +43,7 @@ struct Cli {
         long,
         alias = "db-cache-mb",
         env = "DCRDATA_CACHE_MB",
-        default_value_t = 512
+        default_value_t = 1024
     )]
     cache_mb: usize,
 

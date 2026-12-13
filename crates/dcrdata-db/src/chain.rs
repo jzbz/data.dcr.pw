@@ -2,7 +2,7 @@
 //! staking/treasury/governance indexing, rolling undo log for reorgs & parent regular-tree
 //! disapprovals, and lock-free read queries.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -372,7 +372,72 @@ impl ChainStore {
                 .transpose()?
                 .unwrap_or_default();
 
-            for ((height, block), blob_ptr) in blocks.iter().zip(blob_ptrs) {
+            let mut overlay = BatchOverlay::default();
+
+            let mut batch_txids: HashSet<[u8; 32]> = HashSet::new();
+            let mut block_txids = Vec::with_capacity(blocks.len());
+            for (_, block) in blocks {
+                let reg: Vec<[u8; 32]> = block
+                    .transactions
+                    .iter()
+                    .map(|tx| {
+                        let id = *tx.tx_hash().as_bytes();
+                        batch_txids.insert(id);
+                        id
+                    })
+                    .collect();
+                let stk: Vec<[u8; 32]> = block
+                    .stransactions
+                    .iter()
+                    .map(|tx| {
+                        let id = *tx.tx_hash().as_bytes();
+                        batch_txids.insert(id);
+                        id
+                    })
+                    .collect();
+                block_txids.push((reg, stk));
+            }
+
+            let mut external_outpoints: Vec<([u8; 32], u32)> = Vec::new();
+            for &(height, block) in blocks {
+                let treasury_active = self.network.is_treasury_active(height);
+                for (tx_idx_usize, tx) in block.transactions.iter().enumerate() {
+                    let tx_index = tx_idx_usize as u32;
+                    let tx_kind = classify_tx(tx, 0, tx_index, treasury_active);
+                    let is_coinbase = tx_kind == TxKind::Coinbase || (height == 0 && tx_index == 0);
+                    if !is_coinbase {
+                        for inp in &tx.tx_in {
+                            let prev_txid = *inp.previous_out_point.hash.as_bytes();
+                            if !batch_txids.contains(&prev_txid) {
+                                external_outpoints.push((prev_txid, inp.previous_out_point.index));
+                            }
+                        }
+                    }
+                }
+                for (tx_idx_usize, tx) in block.stransactions.iter().enumerate() {
+                    let tx_index = tx_idx_usize as u32;
+                    let tx_kind = classify_tx(tx, 1, tx_index, treasury_active);
+                    if matches!(tx_kind, TxKind::TreasuryBase | TxKind::TreasurySpend) {
+                        continue;
+                    }
+                    for (vin_usize, inp) in tx.tx_in.iter().enumerate() {
+                        if tx_kind == TxKind::Vote && vin_usize == 0 {
+                            continue;
+                        }
+                        let prev_txid = *inp.previous_out_point.hash.as_bytes();
+                        if !batch_txids.contains(&prev_txid) {
+                            external_outpoints.push((prev_txid, inp.previous_out_point.index));
+                        }
+                    }
+                }
+            }
+            external_outpoints.sort_unstable();
+            external_outpoints.dedup();
+            overlay.prefetch_utxos(&utxos_tbl, &external_outpoints)?;
+
+            for (((height, block), blob_ptr), (reg_txids, stake_txids)) in
+                blocks.iter().zip(blob_ptrs).zip(&block_txids)
+            {
                 let expected = summary.indexed_height.map_or(0, |h| h + 1);
                 if *height != expected {
                     return Err(DbError::Invariant(format!(
@@ -397,29 +462,26 @@ impl ChainStore {
                 //    while leaving `height - 1`'s stake tree intact.
                 if disapproved_parent {
                     let parent_h = *height - 1;
-                    let parent_undo_opt = undo_tbl
-                        .get(parent_h)?
-                        .map(|v| decode::<BlockUndo>(v.value()))
-                        .transpose()?;
+                    let parent_undo_opt = overlay
+                        .undo_log
+                        .get(parent_h, |h| {
+                            undo_tbl.get(h)?.map(|v| decode(v.value())).transpose()
+                        })?
+                        .cloned();
                     if let Some(mut parent_undo) = parent_undo_opt {
                         let reg_undo = std::mem::take(&mut parent_undo.regular_undo);
-                        undo_tree_changes(
-                            parent_h,
-                            &reg_undo,
-                            true,
-                            &mut tx_loc_tbl,
-                            &mut utxos_tbl,
-                            &mut spent_by_tbl,
-                            &mut addr_summary_tbl,
-                            &mut addr_txs_tbl,
-                            &mut addr_utxos_tbl,
-                        )?;
+                        undo_tree_changes(parent_h, &reg_undo, true, &tx_loc_tbl, &mut overlay)?;
 
                         // Reverse parent's regular-tree contribution to daily charts & summary.
-                        let parent_daily_opt = chart_daily_tbl
-                            .get(parent_undo.day)?
-                            .map(|v| decode::<DailyStats>(v.value()))
-                            .transpose()?;
+                        let parent_daily_opt = overlay
+                            .chart_daily
+                            .get(parent_undo.day, |d| {
+                                chart_daily_tbl
+                                    .get(d)?
+                                    .map(|v| decode(v.value()))
+                                    .transpose()
+                            })?
+                            .copied();
                         if let Some(mut parent_daily) = parent_daily_opt {
                             parent_daily.tx_count = parent_daily
                                 .tx_count
@@ -430,8 +492,9 @@ impl ChainStore {
                             parent_daily.issued_atoms = parent_daily
                                 .issued_atoms
                                 .saturating_sub(reg_undo.issued_atoms);
-                            chart_daily_tbl
-                                .insert(parent_undo.day, encode(&parent_daily)?.as_slice())?;
+                            overlay
+                                .chart_daily
+                                .insert_any(parent_undo.day, parent_daily);
                         }
                         summary.total_txs = summary
                             .total_txs
@@ -440,16 +503,18 @@ impl ChainStore {
                             .total_issued_atoms
                             .saturating_sub(reg_undo.issued_atoms);
 
-                        undo_tbl.insert(parent_h, encode(&parent_undo)?.as_slice())?;
+                        overlay.undo_log.insert_any(parent_h, parent_undo);
                     }
 
-                    let parent_meta_opt = blocks_tbl
-                        .get(parent_h)?
-                        .map(|v| decode::<BlockMeta>(v.value()))
-                        .transpose()?;
+                    let parent_meta_opt = overlay
+                        .blocks
+                        .get(parent_h, |h| {
+                            blocks_tbl.get(h)?.map(|v| decode(v.value())).transpose()
+                        })?
+                        .cloned();
                     if let Some(mut parent_meta) = parent_meta_opt {
                         parent_meta.regular_disapproved = true;
-                        blocks_tbl.insert(parent_h, encode(&parent_meta)?.as_slice())?;
+                        overlay.blocks.insert_any(parent_h, parent_meta);
                     }
                 }
 
@@ -461,29 +526,21 @@ impl ChainStore {
                     connect_regular_tree(
                         *height,
                         block,
+                        reg_txids,
                         treasury_active,
                         self.network,
-                        &mut tx_loc_tbl,
-                        &mut utxos_tbl,
-                        &mut spent_by_tbl,
-                        &mut addr_summary_tbl,
-                        &mut addr_txs_tbl,
-                        &mut addr_utxos_tbl,
+                        &utxos_tbl,
+                        &mut overlay,
                     )?;
 
                 let stake_res = connect_stake_tree(
                     *height,
                     block,
+                    stake_txids,
                     treasury_active,
                     self.network,
-                    &mut tx_loc_tbl,
-                    &mut utxos_tbl,
-                    &mut spent_by_tbl,
-                    &mut addr_summary_tbl,
-                    &mut addr_txs_tbl,
-                    &mut addr_utxos_tbl,
-                    &mut treasury_events_tbl,
-                    &mut vote_tallies_tbl,
+                    &utxos_tbl,
+                    &mut overlay,
                 )?;
 
                 let total_out_atoms = regular_out_atoms.saturating_add(stake_res.total_out_atoms);
@@ -492,7 +549,7 @@ impl ChainStore {
                 let total_block_issued =
                     pow_subsidy_atoms.saturating_add(stake_res.undo.issued_atoms);
 
-                // 3. Write `BlockMeta` and `height_by_hash`.
+                // 3. Stage `BlockMeta` and `height_by_hash`.
                 let block_meta = BlockMeta {
                     height: *height,
                     hash: block_hash_bytes,
@@ -523,17 +580,25 @@ impl ChainStore {
                     regular_disapproved: false,
                     blob: blob_ptr,
                 };
-                blocks_tbl.insert(*height, encode(&block_meta)?.as_slice())?;
-                hash_tbl.insert(block_hash_bytes.as_slice(), *height)?;
+                let block_tx_total = u64::from(block_meta.total_tx_count());
+                let block_size = block_meta.size;
+                overlay.blocks.insert_fresh(*height, block_meta);
+                overlay
+                    .height_by_hash
+                    .insert_fresh(block_hash_bytes, *height);
 
                 // 4. Update UTC daily chart aggregates.
                 let day = block.header.timestamp / 86_400;
-                let mut daily: DailyStats = chart_daily_tbl
-                    .get(day)?
-                    .map(|v| decode(v.value()))
-                    .transpose()?
+                let mut daily: DailyStats = overlay
+                    .chart_daily
+                    .get(day, |d| {
+                        chart_daily_tbl
+                            .get(d)?
+                            .map(|v| decode(v.value()))
+                            .transpose()
+                    })?
+                    .copied()
                     .unwrap_or_default();
-                let block_tx_total = u64::from(block_meta.total_tx_count());
                 daily.block_count = daily.block_count.saturating_add(1);
                 daily.tx_count = daily.tx_count.saturating_add(block_tx_total);
                 daily.ticket_count = daily
@@ -543,21 +608,20 @@ impl ChainStore {
                 daily.revoke_count = daily
                     .revoke_count
                     .saturating_add(u64::from(stake_res.revocations));
-                daily.total_size_bytes = daily
-                    .total_size_bytes
-                    .saturating_add(u64::from(block_meta.size));
+                daily.total_size_bytes =
+                    daily.total_size_bytes.saturating_add(u64::from(block_size));
                 daily.total_fees_atoms = daily.total_fees_atoms.saturating_add(total_fees_atoms);
                 daily.issued_atoms = daily.issued_atoms.saturating_add(total_block_issued);
                 daily.last_bits = block.header.bits;
                 daily.last_sbits = block.header.sbits.max(0) as u64;
                 daily.last_pool_size = block.header.pool_size;
-                chart_daily_tbl.insert(day, encode(&daily)?.as_slice())?;
+                overlay.chart_daily.insert_any(day, daily);
 
-                // 5. Persist rolling undo record and prune entries beyond MAX_UNDO_DEPTH.
+                // 5. Stage rolling undo record and prune entries beyond MAX_UNDO_DEPTH.
                 let undo = BlockUndo {
                     block_hash: block_hash_bytes,
                     day,
-                    size: block_meta.size,
+                    size: block_size,
                     disapproved_parent,
                     regular_undo,
                     stake_undo: stake_res.undo,
@@ -574,9 +638,9 @@ impl ChainStore {
                     ),
                     stake_counts: (stake_res.tickets, stake_res.votes, stake_res.revocations),
                 };
-                undo_tbl.insert(*height, encode(&undo)?.as_slice())?;
+                overlay.undo_log.insert_fresh(*height, undo);
                 if let Some(prune_h) = height.checked_sub(MAX_UNDO_DEPTH) {
-                    undo_tbl.remove(prune_h)?;
+                    overlay.undo_log.remove_blind(prune_h);
                 }
 
                 // 6. Advance ChainSummary.
@@ -623,6 +687,20 @@ impl ChainStore {
                     .saturating_add(stake_res.tspend_count);
             }
 
+            overlay.flush(
+                &mut blocks_tbl,
+                &mut hash_tbl,
+                &mut tx_loc_tbl,
+                &mut utxos_tbl,
+                &mut spent_by_tbl,
+                &mut addr_summary_tbl,
+                &mut addr_txs_tbl,
+                &mut addr_utxos_tbl,
+                &mut treasury_events_tbl,
+                &mut vote_tallies_tbl,
+                &mut chart_daily_tbl,
+                &mut undo_tbl,
+            )?;
             meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
             summary
         };
@@ -661,59 +739,33 @@ impl ChainStore {
                 return Ok(summary);
             }
 
+            let mut overlay = BatchOverlay::default();
+
             for h in ((target_height + 1)..=current_tip).rev() {
-                let undo: BlockUndo = {
-                    let Some(raw_undo) = undo_tbl.remove(h)? else {
-                        return Err(DbError::Invariant(format!(
-                            "missing undo_log entry at height {h} (rollback exceeds MAX_UNDO_DEPTH={MAX_UNDO_DEPTH})"
-                        )));
-                    };
-                    decode(raw_undo.value())?
+                let Some(undo) = overlay.undo_log.remove_returning(h, |k| {
+                    undo_tbl.get(k)?.map(|v| decode(v.value())).transpose()
+                })?
+                else {
+                    return Err(DbError::Invariant(format!(
+                        "missing undo_log entry at height {h} (rollback exceeds MAX_UNDO_DEPTH={MAX_UNDO_DEPTH})"
+                    )));
                 };
 
-                blocks_tbl.remove(h)?;
-                hash_tbl.remove(undo.block_hash.as_slice())?;
+                overlay.blocks.remove_blind(h);
+                overlay.height_by_hash.remove_blind(undo.block_hash);
 
                 // Reverse stake tree first, then regular tree second (inverse of connect order).
-                undo_tree_changes(
-                    h,
-                    &undo.stake_undo,
-                    false,
-                    &mut tx_loc_tbl,
-                    &mut utxos_tbl,
-                    &mut spent_by_tbl,
-                    &mut addr_summary_tbl,
-                    &mut addr_txs_tbl,
-                    &mut addr_utxos_tbl,
-                )?;
-                undo_tree_changes(
-                    h,
-                    &undo.regular_undo,
-                    false,
-                    &mut tx_loc_tbl,
-                    &mut utxos_tbl,
-                    &mut spent_by_tbl,
-                    &mut addr_summary_tbl,
-                    &mut addr_txs_tbl,
-                    &mut addr_utxos_tbl,
-                )?;
+                undo_tree_changes(h, &undo.stake_undo, false, &tx_loc_tbl, &mut overlay)?;
+                undo_tree_changes(h, &undo.regular_undo, false, &tx_loc_tbl, &mut overlay)?;
 
                 // Reverse vote tallies.
                 for &(ver, bits) in &undo.votes_cast {
-                    let existing = vote_tallies_tbl.get((ver, bits))?.map(|v| v.value());
-                    if let Some(cnt) = existing {
-                        let next = cnt.saturating_sub(1);
-                        if next == 0 {
-                            vote_tallies_tbl.remove((ver, bits))?;
-                        } else {
-                            vote_tallies_tbl.insert((ver, bits), next)?;
-                        }
-                    }
+                    *overlay.vote_tallies_deltas.entry((ver, bits)).or_insert(0) -= 1;
                 }
 
                 // Reverse treasury events (`TAdd` / `TSpend`).
                 for &stx_idx in &undo.treasury_event_indices {
-                    treasury_events_tbl.remove((h, stx_idx))?;
+                    overlay.treasury_events.remove_blind((h, stx_idx));
                 }
 
                 // Reverse daily chart aggregates.
@@ -731,10 +783,15 @@ impl ChainStore {
                     .issued_atoms
                     .saturating_add(undo.stake_undo.issued_atoms);
 
-                let existing_day = chart_daily_tbl
-                    .get(undo.day)?
-                    .map(|v| decode::<DailyStats>(v.value()))
-                    .transpose()?;
+                let existing_day = overlay
+                    .chart_daily
+                    .get(undo.day, |d| {
+                        chart_daily_tbl
+                            .get(d)?
+                            .map(|v| decode(v.value()))
+                            .transpose()
+                    })?
+                    .copied();
                 if let Some(mut daily) = existing_day {
                     daily.block_count = daily.block_count.saturating_sub(1);
                     daily.tx_count = daily.tx_count.saturating_sub(block_tx_count);
@@ -752,9 +809,9 @@ impl ChainStore {
                     daily.total_fees_atoms = daily.total_fees_atoms.saturating_sub(block_fees);
                     daily.issued_atoms = daily.issued_atoms.saturating_sub(block_issued);
                     if daily.block_count == 0 {
-                        chart_daily_tbl.remove(undo.day)?;
+                        overlay.chart_daily.remove_blind(undo.day);
                     } else {
-                        chart_daily_tbl.insert(undo.day, encode(&daily)?.as_slice())?;
+                        overlay.chart_daily.insert_any(undo.day, daily);
                     }
                 }
 
@@ -801,34 +858,43 @@ impl ChainStore {
                 // matches the exact pre-`h` state!
                 if undo.disapproved_parent && h > 1 {
                     let parent_h = h - 1;
-                    let parent_meta_opt = blocks_tbl
-                        .get(parent_h)?
-                        .map(|v| decode::<BlockMeta>(v.value()))
-                        .transpose()?;
+                    let parent_meta_opt = overlay
+                        .blocks
+                        .get(parent_h, |k| {
+                            blocks_tbl.get(k)?.map(|v| decode(v.value())).transpose()
+                        })?
+                        .cloned();
                     if let Some(mut parent_meta) = parent_meta_opt {
                         let parent_block = self.blobs.read_block(parent_meta.blob)?;
                         let parent_treasury = self.network.is_treasury_active(parent_h);
+                        let reg_txids: Vec<[u8; 32]> = parent_block
+                            .transactions
+                            .iter()
+                            .map(|tx| *tx.tx_hash().as_bytes())
+                            .collect();
                         let (restored_reg_undo, _, restored_fees, restored_pow) =
                             connect_regular_tree(
                                 parent_h,
                                 &parent_block,
+                                &reg_txids,
                                 parent_treasury,
                                 self.network,
-                                &mut tx_loc_tbl,
-                                &mut utxos_tbl,
-                                &mut spent_by_tbl,
-                                &mut addr_summary_tbl,
-                                &mut addr_txs_tbl,
-                                &mut addr_utxos_tbl,
+                                &utxos_tbl,
+                                &mut overlay,
                             )?;
                         parent_meta.regular_disapproved = false;
-                        blocks_tbl.insert(parent_h, encode(&parent_meta)?.as_slice())?;
-
                         let parent_day = parent_meta.time / 86_400;
-                        let mut parent_daily: DailyStats = chart_daily_tbl
-                            .get(parent_day)?
-                            .map(|v| decode(v.value()))
-                            .transpose()?
+                        overlay.blocks.insert_any(parent_h, parent_meta);
+
+                        let mut parent_daily: DailyStats = overlay
+                            .chart_daily
+                            .get(parent_day, |d| {
+                                chart_daily_tbl
+                                    .get(d)?
+                                    .map(|v| decode(v.value()))
+                                    .transpose()
+                            })?
+                            .copied()
                             .unwrap_or_default();
                         parent_daily.tx_count = parent_daily
                             .tx_count
@@ -837,7 +903,7 @@ impl ChainStore {
                             parent_daily.total_fees_atoms.saturating_add(restored_fees);
                         parent_daily.issued_atoms =
                             parent_daily.issued_atoms.saturating_add(restored_pow);
-                        chart_daily_tbl.insert(parent_day, encode(&parent_daily)?.as_slice())?;
+                        overlay.chart_daily.insert_any(parent_day, parent_daily);
 
                         summary.total_txs = summary
                             .total_txs
@@ -845,27 +911,45 @@ impl ChainStore {
                         summary.total_issued_atoms =
                             summary.total_issued_atoms.saturating_add(restored_pow);
 
-                        let parent_undo_opt = undo_tbl
-                            .get(parent_h)?
-                            .map(|v| decode::<BlockUndo>(v.value()))
-                            .transpose()?;
+                        let parent_undo_opt = overlay
+                            .undo_log
+                            .get(parent_h, |k| {
+                                undo_tbl.get(k)?.map(|v| decode(v.value())).transpose()
+                            })?
+                            .cloned();
                         if let Some(mut parent_undo) = parent_undo_opt {
                             parent_undo.regular_undo = restored_reg_undo;
-                            undo_tbl.insert(parent_h, encode(&parent_undo)?.as_slice())?;
+                            overlay.undo_log.insert_any(parent_h, parent_undo);
                         }
                     }
                 }
             }
 
-            let new_tip_meta: BlockMeta = blocks_tbl
-                .get(target_height)?
-                .map(|v| decode(v.value()))
-                .transpose()?
+            let new_tip_meta: BlockMeta = overlay
+                .blocks
+                .get(target_height, |k| {
+                    blocks_tbl.get(k)?.map(|v| decode(v.value())).transpose()
+                })?
+                .cloned()
                 .ok_or_else(|| {
                     DbError::Invariant(format!(
                         "missing block at rollback target height {target_height}"
                     ))
                 })?;
+            overlay.flush(
+                &mut blocks_tbl,
+                &mut hash_tbl,
+                &mut tx_loc_tbl,
+                &mut utxos_tbl,
+                &mut spent_by_tbl,
+                &mut addr_summary_tbl,
+                &mut addr_txs_tbl,
+                &mut addr_utxos_tbl,
+                &mut treasury_events_tbl,
+                &mut vote_tallies_tbl,
+                &mut chart_daily_tbl,
+                &mut undo_tbl,
+            )?;
             summary.indexed_height = Some(target_height);
             summary.indexed_hash = new_tip_meta.hash;
             summary.current_sbits = new_tip_meta.sbits.max(0) as u64;
@@ -1280,6 +1364,597 @@ impl ChainStore {
         }
         Ok(out)
     }
+
+    #[cfg(test)]
+    pub(crate) fn debug_dump_all_tables(&self) -> Result<TableDumpMap> {
+        let txn = self.db.begin_read()?;
+        let mut out = TableDumpMap::new();
+
+        {
+            let tbl = txn.open_table(META)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().as_bytes().to_vec(), v.value().to_vec()));
+            }
+            out.insert("meta", rows);
+        }
+        {
+            let tbl = txn.open_table(HEADERS_BY_HEIGHT)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_be_bytes().to_vec(), v.value().to_vec()));
+            }
+            out.insert("headers_by_height", rows);
+        }
+        {
+            let tbl = txn.open_table(HEADER_HEIGHT_BY_HASH)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_vec(), v.value().to_be_bytes().to_vec()));
+            }
+            out.insert("header_height_by_hash", rows);
+        }
+        {
+            let tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_be_bytes().to_vec(), v.value().to_vec()));
+            }
+            out.insert("blocks_by_height", rows);
+        }
+        {
+            let tbl = txn.open_table(HEIGHT_BY_HASH)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_vec(), v.value().to_be_bytes().to_vec()));
+            }
+            out.insert("height_by_hash", rows);
+        }
+        {
+            let tbl = txn.open_table(TX_LOC)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_vec(), v.value().to_vec()));
+            }
+            out.insert("tx_loc", rows);
+        }
+        {
+            let tbl = txn.open_table(UTXOS)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                let (txid, vout) = k.value();
+                let mut kb = Vec::with_capacity(txid.len() + 4);
+                kb.extend_from_slice(txid);
+                kb.extend_from_slice(&vout.to_be_bytes());
+                rows.push((kb, v.value().to_vec()));
+            }
+            out.insert("utxos", rows);
+        }
+        {
+            let tbl = txn.open_table(SPENT_BY)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                let (prev_tx, prev_vout) = k.value();
+                let (sp_tx, sp_vin) = v.value();
+                let mut kb = Vec::with_capacity(prev_tx.len() + 4);
+                kb.extend_from_slice(prev_tx);
+                kb.extend_from_slice(&prev_vout.to_be_bytes());
+                let mut vb = Vec::with_capacity(sp_tx.len() + 4);
+                vb.extend_from_slice(sp_tx);
+                vb.extend_from_slice(&sp_vin.to_be_bytes());
+                rows.push((kb, vb));
+            }
+            out.insert("spent_by", rows);
+        }
+        {
+            let tbl = txn.open_table(ADDR_SUMMARY)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_vec(), v.value().to_vec()));
+            }
+            out.insert("addr_summary", rows);
+        }
+        {
+            let tbl = txn.open_table(ADDR_TXS)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                let (ak, h, tree, idx) = k.value();
+                let mut kb = Vec::with_capacity(ak.len() + 9);
+                kb.extend_from_slice(ak);
+                kb.extend_from_slice(&h.to_be_bytes());
+                kb.push(tree);
+                kb.extend_from_slice(&idx.to_be_bytes());
+                rows.push((kb, v.value().to_be_bytes().to_vec()));
+            }
+            out.insert("addr_txs", rows);
+        }
+        {
+            let tbl = txn.open_table(ADDR_UTXOS)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                let (ak, txid, vout) = k.value();
+                let mut kb = Vec::with_capacity(ak.len() + txid.len() + 4);
+                kb.extend_from_slice(ak);
+                kb.extend_from_slice(txid);
+                kb.extend_from_slice(&vout.to_be_bytes());
+                rows.push((kb, v.value().to_be_bytes().to_vec()));
+            }
+            out.insert("addr_utxos", rows);
+        }
+        {
+            let tbl = txn.open_table(TREASURY_EVENTS)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                let (h, idx) = k.value();
+                let mut kb = Vec::with_capacity(8);
+                kb.extend_from_slice(&h.to_be_bytes());
+                kb.extend_from_slice(&idx.to_be_bytes());
+                rows.push((kb, v.value().to_vec()));
+            }
+            out.insert("treasury_events", rows);
+        }
+        {
+            let tbl = txn.open_table(VOTE_TALLIES)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                let (ver, bits) = k.value();
+                let mut kb = Vec::with_capacity(6);
+                kb.extend_from_slice(&ver.to_be_bytes());
+                kb.extend_from_slice(&bits.to_be_bytes());
+                rows.push((kb, v.value().to_be_bytes().to_vec()));
+            }
+            out.insert("vote_tallies", rows);
+        }
+        {
+            let tbl = txn.open_table(CHART_DAILY)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_be_bytes().to_vec(), v.value().to_vec()));
+            }
+            out.insert("chart_daily", rows);
+        }
+        {
+            let tbl = txn.open_table(UNDO_LOG)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_be_bytes().to_vec(), v.value().to_vec()));
+            }
+            out.insert("undo_log", rows);
+        }
+
+        Ok(out)
+    }
+}
+
+// ── In-memory batch write-coalescing overlay ─────────────────────────────────
+
+#[cfg(test)]
+type TableRows = Vec<(Vec<u8>, Vec<u8>)>;
+#[cfg(test)]
+type TableDumpMap = BTreeMap<&'static str, TableRows>;
+
+enum EntryState<V> {
+    Absent,
+    Clean(V),
+    FreshInsert(V),
+    DirtyUpdate(V),
+    DirtyDelete,
+}
+
+struct StagedTable<K, V> {
+    entries: BTreeMap<K, EntryState<V>>,
+}
+
+impl<K, V> Default for StagedTable<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl<K: Ord + Copy, V> StagedTable<K, V> {
+    fn get<F>(&mut self, key: K, load: F) -> Result<Option<&V>>
+    where
+        F: FnOnce(K) -> Result<Option<V>>,
+    {
+        if let std::collections::btree_map::Entry::Vacant(e) = self.entries.entry(key) {
+            let state = match load(key)? {
+                Some(v) => EntryState::Clean(v),
+                None => EntryState::Absent,
+            };
+            e.insert(state);
+        }
+        Ok(match self.entries.get(&key) {
+            Some(
+                EntryState::Clean(v) | EntryState::FreshInsert(v) | EntryState::DirtyUpdate(v),
+            ) => Some(v),
+            Some(EntryState::Absent | EntryState::DirtyDelete) | None => None,
+        })
+    }
+
+    fn insert_fresh(&mut self, key: K, val: V) {
+        let next = match self.entries.remove(&key) {
+            None | Some(EntryState::Absent | EntryState::FreshInsert(_)) => {
+                EntryState::FreshInsert(val)
+            }
+            Some(EntryState::Clean(_) | EntryState::DirtyUpdate(_) | EntryState::DirtyDelete) => {
+                EntryState::DirtyUpdate(val)
+            }
+        };
+        self.entries.insert(key, next);
+    }
+
+    fn insert_any(&mut self, key: K, val: V) {
+        let next = match self.entries.remove(&key) {
+            Some(EntryState::Absent | EntryState::FreshInsert(_)) => EntryState::FreshInsert(val),
+            None
+            | Some(EntryState::Clean(_) | EntryState::DirtyUpdate(_) | EntryState::DirtyDelete) => {
+                EntryState::DirtyUpdate(val)
+            }
+        };
+        self.entries.insert(key, next);
+    }
+
+    fn remove_returning<F>(&mut self, key: K, load: F) -> Result<Option<V>>
+    where
+        F: FnOnce(K) -> Result<Option<V>>,
+    {
+        match self.entries.remove(&key) {
+            Some(EntryState::Absent) => {
+                self.entries.insert(key, EntryState::Absent);
+                Ok(None)
+            }
+            Some(EntryState::DirtyDelete) => {
+                self.entries.insert(key, EntryState::DirtyDelete);
+                Ok(None)
+            }
+            Some(EntryState::FreshInsert(v)) => {
+                self.entries.insert(key, EntryState::Absent);
+                Ok(Some(v))
+            }
+            Some(EntryState::Clean(v) | EntryState::DirtyUpdate(v)) => {
+                self.entries.insert(key, EntryState::DirtyDelete);
+                Ok(Some(v))
+            }
+            None => {
+                if let Some(v) = load(key)? {
+                    self.entries.insert(key, EntryState::DirtyDelete);
+                    Ok(Some(v))
+                } else {
+                    self.entries.insert(key, EntryState::Absent);
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn remove_blind(&mut self, key: K) {
+        let next = match self.entries.remove(&key) {
+            Some(EntryState::Absent | EntryState::FreshInsert(_)) => EntryState::Absent,
+            None
+            | Some(EntryState::Clean(_) | EntryState::DirtyUpdate(_) | EntryState::DirtyDelete) => {
+                EntryState::DirtyDelete
+            }
+        };
+        self.entries.insert(key, next);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AddrStep {
+    Connect {
+        rec_atoms: u64,
+        sp_atoms: u64,
+        tx_count: u64,
+        created_utxos: u64,
+        spent_utxos: u64,
+    },
+    Undo {
+        rec_atoms: u64,
+        sp_atoms: u64,
+        tx_count: u64,
+        created_utxos: u64,
+        spent_utxos: u64,
+    },
+}
+
+struct AddrMutations {
+    first: AddrStep,
+    rest: Vec<AddrStep>,
+}
+
+impl AddrMutations {
+    const fn new(first: AddrStep) -> Self {
+        Self {
+            first,
+            rest: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, step: AddrStep) {
+        self.rest.push(step);
+    }
+
+    fn apply(&self, initial: Option<AddrTotals>) -> Option<AddrTotals> {
+        let mut current = initial;
+        for step in std::iter::once(&self.first).chain(self.rest.iter()) {
+            match *step {
+                AddrStep::Connect {
+                    rec_atoms,
+                    sp_atoms,
+                    tx_count,
+                    created_utxos,
+                    spent_utxos,
+                } => {
+                    let mut totals = current.unwrap_or_default();
+                    totals.received_atoms = totals.received_atoms.saturating_add(rec_atoms);
+                    totals.spent_atoms = totals.spent_atoms.saturating_add(sp_atoms);
+                    totals.balance_atoms = totals
+                        .balance_atoms
+                        .saturating_add(rec_atoms)
+                        .saturating_sub(sp_atoms);
+                    totals.tx_count = totals.tx_count.saturating_add(tx_count);
+                    totals.utxo_count = totals
+                        .utxo_count
+                        .saturating_add(created_utxos)
+                        .saturating_sub(spent_utxos);
+                    current = Some(totals);
+                }
+                AddrStep::Undo {
+                    rec_atoms,
+                    sp_atoms,
+                    tx_count,
+                    created_utxos,
+                    spent_utxos,
+                } => {
+                    if let Some(mut totals) = current {
+                        totals.received_atoms = totals.received_atoms.saturating_sub(rec_atoms);
+                        totals.spent_atoms = totals.spent_atoms.saturating_sub(sp_atoms);
+                        totals.balance_atoms = totals
+                            .balance_atoms
+                            .saturating_add(sp_atoms)
+                            .saturating_sub(rec_atoms);
+                        totals.tx_count = totals.tx_count.saturating_sub(tx_count);
+                        totals.utxo_count = totals
+                            .utxo_count
+                            .saturating_add(spent_utxos)
+                            .saturating_sub(created_utxos);
+                        if totals.tx_count == 0 && totals.utxo_count == 0 {
+                            current = None;
+                        } else {
+                            current = Some(totals);
+                        }
+                    }
+                }
+            }
+        }
+        current
+    }
+}
+
+#[derive(Default)]
+struct BatchOverlay {
+    blocks: StagedTable<u32, BlockMeta>,
+    height_by_hash: StagedTable<[u8; 32], u32>,
+    tx_loc: StagedTable<[u8; 32], TxLoc>,
+    utxos: StagedTable<([u8; 32], u32), UtxoEntry>,
+    spent_by: StagedTable<([u8; 32], u32), ([u8; 32], u32)>,
+    addr_mutations: BTreeMap<AddrKey, AddrMutations>,
+    addr_txs: StagedTable<(AddrKey, u32, u8, u32), i64>,
+    addr_utxos: StagedTable<(AddrKey, [u8; 32], u32), u64>,
+    treasury_events: StagedTable<(u32, u32), TreasuryEvent>,
+    vote_tallies_deltas: BTreeMap<(u32, u16), i64>,
+    chart_daily: StagedTable<u32, DailyStats>,
+    undo_log: StagedTable<u32, BlockUndo>,
+}
+
+impl BatchOverlay {
+    fn prefetch_utxos(
+        &mut self,
+        utxos_tbl: &Table<OutPointKey<'_>, &[u8]>,
+        sorted_keys: &[([u8; 32], u32)],
+    ) -> Result<()> {
+        for &key in sorted_keys {
+            let state = match utxos_tbl.get((key.0.as_slice(), key.1))? {
+                Some(raw) => EntryState::Clean(decode(raw.value())?),
+                None => EntryState::Absent,
+            };
+            self.utxos.entries.insert(key, state);
+        }
+        Ok(())
+    }
+
+    fn push_addr_step(&mut self, ak: AddrKey, step: AddrStep) {
+        self.addr_mutations
+            .entry(ak)
+            .and_modify(|m| m.push(step))
+            .or_insert_with(|| AddrMutations::new(step));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush(
+        self,
+        blocks_tbl: &mut Table<u32, &[u8]>,
+        hash_tbl: &mut Table<&[u8], u32>,
+        tx_loc_tbl: &mut Table<&[u8], &[u8]>,
+        utxos_tbl: &mut Table<OutPointKey<'_>, &[u8]>,
+        spent_by_tbl: &mut Table<OutPointKey<'_>, OutPointKey<'_>>,
+        addr_summary_tbl: &mut Table<&[u8], &[u8]>,
+        addr_txs_tbl: &mut Table<(&[u8], u32, u8, u32), i64>,
+        addr_utxos_tbl: &mut Table<(&[u8], &[u8], u32), u64>,
+        treasury_events_tbl: &mut Table<(u32, u32), &[u8]>,
+        vote_tallies_tbl: &mut Table<(u32, u16), u64>,
+        chart_daily_tbl: &mut Table<u32, &[u8]>,
+        undo_tbl: &mut Table<u32, &[u8]>,
+    ) -> Result<()> {
+        for (h, state) in self.blocks.entries {
+            match state {
+                EntryState::FreshInsert(v) | EntryState::DirtyUpdate(v) => {
+                    blocks_tbl.insert(h, encode(&v)?.as_slice())?;
+                }
+                EntryState::DirtyDelete => {
+                    blocks_tbl.remove(h)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (hash, state) in self.height_by_hash.entries {
+            match state {
+                EntryState::FreshInsert(h) | EntryState::DirtyUpdate(h) => {
+                    hash_tbl.insert(hash.as_slice(), h)?;
+                }
+                EntryState::DirtyDelete => {
+                    hash_tbl.remove(hash.as_slice())?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (txid, state) in self.tx_loc.entries {
+            match state {
+                EntryState::FreshInsert(v) | EntryState::DirtyUpdate(v) => {
+                    tx_loc_tbl.insert(txid.as_slice(), encode(&v)?.as_slice())?;
+                }
+                EntryState::DirtyDelete => {
+                    tx_loc_tbl.remove(txid.as_slice())?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for ((txid, vout), state) in self.utxos.entries {
+            match state {
+                EntryState::FreshInsert(v) | EntryState::DirtyUpdate(v) => {
+                    utxos_tbl.insert((txid.as_slice(), vout), encode(&v)?.as_slice())?;
+                }
+                EntryState::DirtyDelete => {
+                    utxos_tbl.remove((txid.as_slice(), vout))?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for ((prev_txid, prev_vout), state) in self.spent_by.entries {
+            match state {
+                EntryState::FreshInsert((sp_txid, sp_vin))
+                | EntryState::DirtyUpdate((sp_txid, sp_vin)) => {
+                    spent_by_tbl.insert(
+                        (prev_txid.as_slice(), prev_vout),
+                        (sp_txid.as_slice(), sp_vin),
+                    )?;
+                }
+                EntryState::DirtyDelete => {
+                    spent_by_tbl.remove((prev_txid.as_slice(), prev_vout))?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (ak, muts) in self.addr_mutations {
+            let initial = addr_summary_tbl
+                .get(ak.as_bytes().as_slice())?
+                .map(|v| decode::<AddrTotals>(v.value()))
+                .transpose()?;
+            let had_initial = initial.is_some();
+            match muts.apply(initial) {
+                Some(totals) => {
+                    addr_summary_tbl
+                        .insert(ak.as_bytes().as_slice(), encode(&totals)?.as_slice())?;
+                }
+                None => {
+                    if had_initial {
+                        addr_summary_tbl.remove(ak.as_bytes().as_slice())?;
+                    }
+                }
+            }
+        }
+        for ((ak, h, tree, idx), state) in self.addr_txs.entries {
+            match state {
+                EntryState::FreshInsert(delta) | EntryState::DirtyUpdate(delta) => {
+                    addr_txs_tbl.insert((ak.as_bytes().as_slice(), h, tree, idx), delta)?;
+                }
+                EntryState::DirtyDelete => {
+                    addr_txs_tbl.remove((ak.as_bytes().as_slice(), h, tree, idx))?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for ((ak, txid, vout), state) in self.addr_utxos.entries {
+            match state {
+                EntryState::FreshInsert(val) | EntryState::DirtyUpdate(val) => {
+                    addr_utxos_tbl
+                        .insert((ak.as_bytes().as_slice(), txid.as_slice(), vout), val)?;
+                }
+                EntryState::DirtyDelete => {
+                    addr_utxos_tbl.remove((ak.as_bytes().as_slice(), txid.as_slice(), vout))?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (key, state) in self.treasury_events.entries {
+            match state {
+                EntryState::FreshInsert(ev) | EntryState::DirtyUpdate(ev) => {
+                    treasury_events_tbl.insert(key, encode(&ev)?.as_slice())?;
+                }
+                EntryState::DirtyDelete => {
+                    treasury_events_tbl.remove(key)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (key, delta) in self.vote_tallies_deltas {
+            if delta == 0 {
+                continue;
+            }
+            let existing = vote_tallies_tbl.get(key)?.map(|v| v.value());
+            if delta > 0 {
+                let next = existing.unwrap_or(0).saturating_add(delta as u64);
+                vote_tallies_tbl.insert(key, next)?;
+            } else if let Some(cnt) = existing {
+                let next = cnt.saturating_sub(delta.unsigned_abs());
+                if next == 0 {
+                    vote_tallies_tbl.remove(key)?;
+                } else {
+                    vote_tallies_tbl.insert(key, next)?;
+                }
+            }
+        }
+        for (day, state) in self.chart_daily.entries {
+            match state {
+                EntryState::FreshInsert(daily) | EntryState::DirtyUpdate(daily) => {
+                    chart_daily_tbl.insert(day, encode(&daily)?.as_slice())?;
+                }
+                EntryState::DirtyDelete => {
+                    chart_daily_tbl.remove(day)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (h, state) in self.undo_log.entries {
+            match state {
+                EntryState::FreshInsert(undo) | EntryState::DirtyUpdate(undo) => {
+                    undo_tbl.insert(h, encode(&undo)?.as_slice())?;
+                }
+                EntryState::DirtyDelete => {
+                    undo_tbl.remove(h)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 // ── Per-tree connect / disconnect helpers ────────────────────────────────────
@@ -1306,14 +1981,11 @@ struct StakeConnectResult {
 fn connect_regular_tree(
     height: u32,
     block: &MsgBlock,
+    txids: &[[u8; 32]],
     treasury_active: bool,
     network: DcrNetwork,
-    tx_loc_tbl: &mut Table<&[u8], &[u8]>,
-    utxos_tbl: &mut Table<OutPointKey<'_>, &[u8]>,
-    spent_by_tbl: &mut Table<OutPointKey<'_>, OutPointKey<'_>>,
-    addr_summary_tbl: &mut Table<&[u8], &[u8]>,
-    addr_txs_tbl: &mut Table<(&[u8], u32, u8, u32), i64>,
-    addr_utxos_tbl: &mut Table<(&[u8], &[u8], u32), u64>,
+    utxos_tbl: &Table<OutPointKey<'_>, &[u8]>,
+    overlay: &mut BatchOverlay,
 ) -> Result<(TreeUndo, u64, u64, u64)> {
     const TREE: u8 = 0;
 
@@ -1326,10 +1998,8 @@ fn connect_regular_tree(
     let mut regular_fees_atoms = 0u64;
     let mut coinbase_out_atoms = 0u64;
 
-    for (tx_idx_usize, tx) in block.transactions.iter().enumerate() {
+    for ((tx_idx_usize, tx), &txid_bytes) in block.transactions.iter().enumerate().zip(txids) {
         let tx_index = tx_idx_usize as u32;
-        let txid = tx.tx_hash();
-        let txid_bytes = *txid.as_bytes();
         created_txids.push(txid_bytes);
 
         let tx_kind = classify_tx(tx, TREE, tx_index, treasury_active);
@@ -1343,21 +2013,23 @@ fn connect_regular_tree(
             for (vin_usize, inp) in tx.tx_in.iter().enumerate() {
                 let prev_txid = *inp.previous_out_point.hash.as_bytes();
                 let prev_vout = inp.previous_out_point.index;
-                if let Some(raw_utxo) = utxos_tbl.remove((prev_txid.as_slice(), prev_vout))? {
-                    let utxo: UtxoEntry = decode(raw_utxo.value())?;
+                if let Some(utxo) = overlay
+                    .utxos
+                    .remove_returning((prev_txid, prev_vout), |k| {
+                        utxos_tbl
+                            .get((k.0.as_slice(), k.1))?
+                            .map(|v| decode(v.value()))
+                            .transpose()
+                    })?
+                {
                     tx_in_atoms = tx_in_atoms.saturating_add(utxo.value_atoms);
 
-                    spent_by_tbl.insert(
-                        (prev_txid.as_slice(), prev_vout),
-                        (txid_bytes.as_slice(), vin_usize as u32),
-                    )?;
+                    overlay
+                        .spent_by
+                        .insert_fresh((prev_txid, prev_vout), (txid_bytes, vin_usize as u32));
 
                     if let Some(ak) = utxo.addr_key {
-                        addr_utxos_tbl.remove((
-                            ak.as_bytes().as_slice(),
-                            prev_txid.as_slice(),
-                            prev_vout,
-                        ))?;
+                        overlay.addr_utxos.remove_blind((ak, prev_txid, prev_vout));
                         let entry = addr_deltas.entry(ak).or_default();
                         entry.sp_atoms = entry.sp_atoms.saturating_add(utxo.value_atoms);
                         entry.spent_utxos = entry.spent_utxos.saturating_add(1);
@@ -1393,14 +2065,13 @@ fn connect_regular_tree(
                     script_kind,
                     addr_key,
                 };
-                utxos_tbl.insert((txid_bytes.as_slice(), vout), encode(&utxo)?.as_slice())?;
+                overlay.utxos.insert_fresh((txid_bytes, vout), utxo);
                 created_utxos.push((txid_bytes, vout, addr_key));
 
                 if let Some(ak) = addr_key {
-                    addr_utxos_tbl.insert(
-                        (ak.as_bytes().as_slice(), txid_bytes.as_slice(), vout),
-                        val_atoms,
-                    )?;
+                    overlay
+                        .addr_utxos
+                        .insert_fresh((ak, txid_bytes, vout), val_atoms);
                 }
             }
 
@@ -1415,7 +2086,9 @@ fn connect_regular_tree(
         }
 
         for (ak, delta) in tx_addr_net {
-            addr_txs_tbl.insert((ak.as_bytes().as_slice(), height, TREE, tx_index), delta)?;
+            overlay
+                .addr_txs
+                .insert_fresh((ak, height, TREE, tx_index), delta);
             addr_deltas
                 .entry(ak)
                 .or_default()
@@ -1451,10 +2124,10 @@ fn connect_regular_tree(
             fee_atoms,
             disapproved: false,
         };
-        tx_loc_tbl.insert(txid_bytes.as_slice(), encode(&tx_loc)?.as_slice())?;
+        overlay.tx_loc.insert_fresh(txid_bytes, tx_loc);
     }
 
-    let undo_addr_deltas = flush_addr_deltas(addr_deltas, addr_summary_tbl)?;
+    let undo_addr_deltas = record_addr_deltas(addr_deltas, overlay);
     let pow_subsidy_atoms = if height == 0 {
         0
     } else {
@@ -1483,16 +2156,11 @@ fn connect_regular_tree(
 fn connect_stake_tree(
     height: u32,
     block: &MsgBlock,
+    txids: &[[u8; 32]],
     treasury_active: bool,
     network: DcrNetwork,
-    tx_loc_tbl: &mut Table<&[u8], &[u8]>,
-    utxos_tbl: &mut Table<OutPointKey<'_>, &[u8]>,
-    spent_by_tbl: &mut Table<OutPointKey<'_>, OutPointKey<'_>>,
-    addr_summary_tbl: &mut Table<&[u8], &[u8]>,
-    addr_txs_tbl: &mut Table<(&[u8], u32, u8, u32), i64>,
-    addr_utxos_tbl: &mut Table<(&[u8], &[u8], u32), u64>,
-    treasury_events_tbl: &mut Table<(u32, u32), &[u8]>,
-    vote_tallies_tbl: &mut Table<(u32, u16), u64>,
+    utxos_tbl: &Table<OutPointKey<'_>, &[u8]>,
+    overlay: &mut BatchOverlay,
 ) -> Result<StakeConnectResult> {
     const TREE: u8 = 1;
 
@@ -1517,10 +2185,8 @@ fn connect_stake_tree(
     let mut votes_cast = Vec::new();
     let mut treasury_event_indices = Vec::new();
 
-    for (tx_idx_usize, tx) in block.stransactions.iter().enumerate() {
+    for ((tx_idx_usize, tx), &txid_bytes) in block.stransactions.iter().enumerate().zip(txids) {
         let tx_index = tx_idx_usize as u32;
-        let txid = tx.tx_hash();
-        let txid_bytes = *txid.as_bytes();
         created_txids.push(txid_bytes);
 
         let tx_kind = classify_tx(tx, TREE, tx_index, treasury_active);
@@ -1542,7 +2208,7 @@ fn connect_stake_tree(
                     fee_atoms: 0,
                     disapproved: false,
                 };
-                tx_loc_tbl.insert(txid_bytes.as_slice(), encode(&tx_loc)?.as_slice())?;
+                overlay.tx_loc.insert_fresh(txid_bytes, tx_loc);
                 continue;
             }
             TxKind::Ticket => tickets = tickets.saturating_add(1),
@@ -1567,21 +2233,23 @@ fn connect_stake_tree(
                 }
                 let prev_txid = *inp.previous_out_point.hash.as_bytes();
                 let prev_vout = inp.previous_out_point.index;
-                if let Some(raw_utxo) = utxos_tbl.remove((prev_txid.as_slice(), prev_vout))? {
-                    let utxo: UtxoEntry = decode(raw_utxo.value())?;
+                if let Some(utxo) = overlay
+                    .utxos
+                    .remove_returning((prev_txid, prev_vout), |k| {
+                        utxos_tbl
+                            .get((k.0.as_slice(), k.1))?
+                            .map(|v| decode(v.value()))
+                            .transpose()
+                    })?
+                {
                     tx_in_atoms = tx_in_atoms.saturating_add(utxo.value_atoms);
 
-                    spent_by_tbl.insert(
-                        (prev_txid.as_slice(), prev_vout),
-                        (txid_bytes.as_slice(), vin_usize as u32),
-                    )?;
+                    overlay
+                        .spent_by
+                        .insert_fresh((prev_txid, prev_vout), (txid_bytes, vin_usize as u32));
 
                     if let Some(ak) = utxo.addr_key {
-                        addr_utxos_tbl.remove((
-                            ak.as_bytes().as_slice(),
-                            prev_txid.as_slice(),
-                            prev_vout,
-                        ))?;
+                        overlay.addr_utxos.remove_blind((ak, prev_txid, prev_vout));
                         let entry = addr_deltas.entry(ak).or_default();
                         entry.sp_atoms = entry.sp_atoms.saturating_add(utxo.value_atoms);
                         entry.spent_utxos = entry.spent_utxos.saturating_add(1);
@@ -1619,14 +2287,13 @@ fn connect_stake_tree(
                     script_kind,
                     addr_key,
                 };
-                utxos_tbl.insert((txid_bytes.as_slice(), vout), encode(&utxo)?.as_slice())?;
+                overlay.utxos.insert_fresh((txid_bytes, vout), utxo);
                 created_utxos.push((txid_bytes, vout, addr_key));
 
                 if let Some(ak) = addr_key {
-                    addr_utxos_tbl.insert(
-                        (ak.as_bytes().as_slice(), txid_bytes.as_slice(), vout),
-                        val_atoms,
-                    )?;
+                    overlay
+                        .addr_utxos
+                        .insert_fresh((ak, txid_bytes, vout), val_atoms);
                 }
             }
 
@@ -1641,7 +2308,9 @@ fn connect_stake_tree(
         }
 
         for (ak, delta) in tx_addr_net {
-            addr_txs_tbl.insert((ak.as_bytes().as_slice(), height, TREE, tx_index), delta)?;
+            overlay
+                .addr_txs
+                .insert_fresh((ak, height, TREE, tx_index), delta);
             addr_deltas
                 .entry(ak)
                 .or_default()
@@ -1656,10 +2325,10 @@ fn connect_stake_tree(
                 pos_subsidy_atoms = pos_subsidy_atoms.saturating_add(reward);
                 let vote_ver = dcroxide_stake::ssgen_version(tx);
                 let vote_bits = dcroxide_stake::ssgen_vote_bits(tx);
-                let prev_cnt = vote_tallies_tbl
-                    .get((vote_ver, vote_bits))?
-                    .map_or(0, |v| v.value());
-                vote_tallies_tbl.insert((vote_ver, vote_bits), prev_cnt.saturating_add(1))?;
+                *overlay
+                    .vote_tallies_deltas
+                    .entry((vote_ver, vote_bits))
+                    .or_insert(0) += 1;
                 votes_cast.push((vote_ver, vote_bits));
                 (tx_out_atoms, 0)
             }
@@ -1676,7 +2345,7 @@ fn connect_stake_tree(
                     amount_atoms: tx_tadd_amount,
                     fee_atoms: fee,
                 };
-                treasury_events_tbl.insert((height, tx_index), encode(&ev)?.as_slice())?;
+                overlay.treasury_events.insert_fresh((height, tx_index), ev);
                 treasury_event_indices.push(tx_index);
                 (tx_in_atoms, fee)
             }
@@ -1693,7 +2362,7 @@ fn connect_stake_tree(
                     amount_atoms: tx_out_atoms,
                     fee_atoms: fee,
                 };
-                treasury_events_tbl.insert((height, tx_index), encode(&ev)?.as_slice())?;
+                overlay.treasury_events.insert_fresh((height, tx_index), ev);
                 treasury_event_indices.push(tx_index);
                 (tx_in_atoms, fee)
             }
@@ -1716,10 +2385,10 @@ fn connect_stake_tree(
             fee_atoms,
             disapproved: false,
         };
-        tx_loc_tbl.insert(txid_bytes.as_slice(), encode(&tx_loc)?.as_slice())?;
+        overlay.tx_loc.insert_fresh(txid_bytes, tx_loc);
     }
 
-    let undo_addr_deltas = flush_addr_deltas(addr_deltas, addr_summary_tbl)?;
+    let undo_addr_deltas = record_addr_deltas(addr_deltas, overlay);
 
     let undo = TreeUndo {
         tx_count: block.stransactions.len() as u32,
@@ -1750,85 +2419,75 @@ fn connect_stake_tree(
     })
 }
 
-fn flush_addr_deltas(
+fn record_addr_deltas(
     deltas: BTreeMap<AddrKey, TreeAddrDelta>,
-    addr_summary_tbl: &mut Table<&[u8], &[u8]>,
-) -> Result<Vec<AddrUndoDelta>> {
+    overlay: &mut BatchOverlay,
+) -> Vec<AddrUndoDelta> {
     let mut undo_addr_deltas = Vec::with_capacity(deltas.len());
     for (ak, delta) in deltas {
-        let mut totals: AddrTotals = addr_summary_tbl
-            .get(ak.as_bytes().as_slice())?
-            .map(|v| decode(v.value()))
-            .transpose()?
-            .unwrap_or_default();
-
-        totals.received_atoms = totals.received_atoms.saturating_add(delta.rec_atoms);
-        totals.spent_atoms = totals.spent_atoms.saturating_add(delta.sp_atoms);
-        totals.balance_atoms = totals
-            .balance_atoms
-            .saturating_add(delta.rec_atoms)
-            .saturating_sub(delta.sp_atoms);
-        totals.tx_count = totals.tx_count.saturating_add(delta.tx_keys.len() as u64);
-        totals.utxo_count = totals
-            .utxo_count
-            .saturating_add(delta.created_utxos)
-            .saturating_sub(delta.spent_utxos);
-
-        addr_summary_tbl.insert(ak.as_bytes().as_slice(), encode(&totals)?.as_slice())?;
+        overlay.push_addr_step(
+            ak,
+            AddrStep::Connect {
+                rec_atoms: delta.rec_atoms,
+                sp_atoms: delta.sp_atoms,
+                tx_count: delta.tx_keys.len() as u64,
+                created_utxos: delta.created_utxos,
+                spent_utxos: delta.spent_utxos,
+            },
+        );
         undo_addr_deltas.push((ak, delta.rec_atoms, delta.sp_atoms, delta.tx_keys));
     }
-    Ok(undo_addr_deltas)
+    undo_addr_deltas
 }
 
-#[allow(clippy::too_many_arguments)]
 fn undo_tree_changes(
     height: u32,
     undo: &TreeUndo,
     mark_disapproved: bool,
-    tx_loc_tbl: &mut Table<&[u8], &[u8]>,
-    utxos_tbl: &mut Table<OutPointKey<'_>, &[u8]>,
-    spent_by_tbl: &mut Table<OutPointKey<'_>, OutPointKey<'_>>,
-    addr_summary_tbl: &mut Table<&[u8], &[u8]>,
-    addr_txs_tbl: &mut Table<(&[u8], u32, u8, u32), i64>,
-    addr_utxos_tbl: &mut Table<(&[u8], &[u8], u32), u64>,
+    tx_loc_tbl: &Table<&[u8], &[u8]>,
+    overlay: &mut BatchOverlay,
 ) -> Result<()> {
     // 1. Update or remove `tx_loc` rows.
-    for txid in &undo.created_txids {
+    for &txid in &undo.created_txids {
         if mark_disapproved {
-            let existing = tx_loc_tbl
-                .get(txid.as_slice())?
-                .map(|v| decode::<TxLoc>(v.value()))
-                .transpose()?;
+            let existing = overlay
+                .tx_loc
+                .get(txid, |id| {
+                    tx_loc_tbl
+                        .get(id.as_slice())?
+                        .map(|v| decode(v.value()))
+                        .transpose()
+                })?
+                .cloned();
             if let Some(mut loc) = existing {
                 loc.disapproved = true;
-                tx_loc_tbl.insert(txid.as_slice(), encode(&loc)?.as_slice())?;
+                overlay.tx_loc.insert_any(txid, loc);
             }
         } else {
-            tx_loc_tbl.remove(txid.as_slice())?;
+            overlay.tx_loc.remove_blind(txid);
         }
     }
 
     // 2. Restore UTXOs spent by this tree (skipping intra-block spends created at `height`
     //    so rolled-back outputs never reappear as phantom UTXOs).
     for (txid, vout, utxo) in &undo.spent_utxos {
-        spent_by_tbl.remove((txid.as_slice(), *vout))?;
+        overlay.spent_by.remove_blind((*txid, *vout));
         if utxo.height == height {
             continue;
         }
-        utxos_tbl.insert((txid.as_slice(), *vout), encode(utxo)?.as_slice())?;
+        overlay.utxos.insert_any((*txid, *vout), utxo.clone());
         if let Some(ak) = utxo.addr_key {
-            addr_utxos_tbl.insert(
-                (ak.as_bytes().as_slice(), txid.as_slice(), *vout),
-                utxo.value_atoms,
-            )?;
+            overlay
+                .addr_utxos
+                .insert_any((ak, *txid, *vout), utxo.value_atoms);
         }
     }
 
     // 3. Remove UTXOs created by this tree.
     for (txid, vout, addr_key) in &undo.created_utxos {
-        utxos_tbl.remove((txid.as_slice(), *vout))?;
+        overlay.utxos.remove_blind((*txid, *vout));
         if let Some(ak) = addr_key {
-            addr_utxos_tbl.remove((ak.as_bytes().as_slice(), txid.as_slice(), *vout))?;
+            overlay.addr_utxos.remove_blind((*ak, *txid, *vout));
         }
     }
 
@@ -1850,33 +2509,19 @@ fn undo_tree_changes(
 
     for (ak, rec_atoms, sp_atoms, tx_keys) in &undo.addr_deltas {
         for &(tree, tx_idx) in tx_keys {
-            addr_txs_tbl.remove((ak.as_bytes().as_slice(), height, tree, tx_idx))?;
+            overlay.addr_txs.remove_blind((*ak, height, tree, tx_idx));
         }
-        let existing_tot = addr_summary_tbl
-            .get(ak.as_bytes().as_slice())?
-            .map(|v| decode::<AddrTotals>(v.value()))
-            .transpose()?;
-        if let Some(mut totals) = existing_tot {
-            let (created_for_ak, spent_for_ak) = utxo_counts.get(ak).copied().unwrap_or((0, 0));
-
-            totals.received_atoms = totals.received_atoms.saturating_sub(*rec_atoms);
-            totals.spent_atoms = totals.spent_atoms.saturating_sub(*sp_atoms);
-            totals.balance_atoms = totals
-                .balance_atoms
-                .saturating_add(*sp_atoms)
-                .saturating_sub(*rec_atoms);
-            totals.tx_count = totals.tx_count.saturating_sub(tx_keys.len() as u64);
-            totals.utxo_count = totals
-                .utxo_count
-                .saturating_add(spent_for_ak)
-                .saturating_sub(created_for_ak);
-
-            if totals.tx_count == 0 && totals.utxo_count == 0 {
-                addr_summary_tbl.remove(ak.as_bytes().as_slice())?;
-            } else {
-                addr_summary_tbl.insert(ak.as_bytes().as_slice(), encode(&totals)?.as_slice())?;
-            }
-        }
+        let (created_for_ak, spent_for_ak) = utxo_counts.get(ak).copied().unwrap_or((0, 0));
+        overlay.push_addr_step(
+            *ak,
+            AddrStep::Undo {
+                rec_atoms: *rec_atoms,
+                sp_atoms: *sp_atoms,
+                tx_count: tx_keys.len() as u64,
+                created_utxos: created_for_ak,
+                spent_utxos: spent_for_ak,
+            },
+        );
     }
 
     Ok(())

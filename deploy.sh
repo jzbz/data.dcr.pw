@@ -32,7 +32,7 @@
 #   --network <net>       Decred network: main|test|sim|reg (default: main).
 #   --listen <ip:port>    Internal bind address    (default: 127.0.0.1:8888).
 #   --data-dir <path>     Persistent state dir     (default: /var/lib/dcrdata).
-#   --cache-mb <n>        redb cache size in MiB   (default: ~25% RAM, clamped 128..1024).
+#   --cache-mb <n>        redb cache size in MiB   (default: auto from RAM, 128..8192).
 #   --extra-args "<args>" Extra flags passed to `dcrdata serve`.
 #   -h, --help            Show this help.
 #
@@ -106,17 +106,22 @@ EOF
 default_cache_mb_for_mem_kb() {
   local mem_kb="${1:-0}"
   if [[ ! "$mem_kb" =~ ^[0-9]+$ ]] || [[ "$mem_kb" -le 0 ]]; then
-    printf '512\n'
+    printf '1024\n'
     return 0
   fi
-  local quarter_mb
-  quarter_mb=$(( mem_kb / 1024 / 4 ))
-  if (( quarter_mb < 128 )); then
-    quarter_mb=128
-  elif (( quarter_mb > 1024 )); then
-    quarter_mb=1024
+  local mem_mb target_mb
+  mem_mb=$(( mem_kb / 1024 ))
+  if (( mem_mb > 2048 )); then
+    target_mb=$(( (mem_mb - 1024) / 2 ))
+  else
+    target_mb=$(( mem_mb / 4 ))
   fi
-  printf '%d\n' "$quarter_mb"
+  if (( target_mb < 128 )); then
+    target_mb=128
+  elif (( target_mb > 8192 )); then
+    target_mb=8192
+  fi
+  printf '%d\n' "$target_mb"
 }
 
 validate_option_syntax() {
@@ -193,7 +198,7 @@ CACHE_MB_EXPLICIT=$CACHE_MB_SET
 if [[ -f "$STATE_FILE" ]]; then
   SAVED_DOMAIN=""; SAVED_HTTP_ONLY=0; SAVED_REPO_URL=""; SAVED_BRANCH=""
   SAVED_NETWORK=""; SAVED_LISTEN=""; SAVED_DATA_DIR=""; SAVED_CACHE_MB=""
-  SAVED_CACHE_MB_SET=0; SAVED_EXTRA_ARGS=""
+  SAVED_CACHE_MB_SET=""; SAVED_EXTRA_ARGS=""
   # shellcheck disable=SC1090
   source "$STATE_FILE"
 
@@ -209,7 +214,7 @@ if [[ -f "$STATE_FILE" ]]; then
   [[ $LISTEN_SET -eq 0 && -n "${SAVED_LISTEN}" ]] && LISTEN="$SAVED_LISTEN"
   [[ $DATA_DIR_SET -eq 0 && -n "${SAVED_DATA_DIR}" ]] && DATA_DIR="$SAVED_DATA_DIR"
   if [[ $CACHE_MB_SET -eq 0 && -n "${SAVED_CACHE_MB}" ]]; then
-    if [[ "${SAVED_CACHE_MB_SET:-0}" == "1" || "${SAVED_CACHE_MB}" != "1024" ]]; then
+    if [[ "${SAVED_CACHE_MB_SET}" == "1" ]] || [[ -z "${SAVED_CACHE_MB_SET}" && "${SAVED_CACHE_MB}" != "1024" ]]; then
       CACHE_MB="$SAVED_CACHE_MB"
       CACHE_MB_EXPLICIT=1
     fi
