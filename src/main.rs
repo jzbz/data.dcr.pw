@@ -187,6 +187,11 @@ async fn main() {
     let cli = Cli::parse();
     let cache_bytes = cli.cache_mb.saturating_mul(1024 * 1024);
 
+    if matches!(cli.command, Command::Status) && !cli.data_dir.join("chain.redb").is_file() {
+        error!("no chain.redb database found at {}", cli.data_dir.display());
+        std::process::exit(1);
+    }
+
     let store = match ChainStore::open(&cli.data_dir, cli.network, cache_bytes) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -322,10 +327,14 @@ async fn main() {
         }
         Command::Status => match store.chain_summary() {
             Ok(s) => {
-                let crawled_count = CrawlerStore::open(&cli.data_dir)
-                    .ok()
-                    .and_then(|c| c.load_nodes().ok())
-                    .map_or(0, |v| v.len());
+                let crawled_count = if cli.data_dir.join("crawler.redb").is_file() {
+                    CrawlerStore::open(&cli.data_dir)
+                        .ok()
+                        .and_then(|c| c.load_nodes().ok())
+                        .map_or(0, |v| v.len())
+                } else {
+                    0
+                };
                 println!("network:        {}", cli.network);
                 println!(
                     "headers:        {} ({})",
