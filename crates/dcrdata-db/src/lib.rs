@@ -895,4 +895,106 @@ mod tests {
         assert_eq!(stk_tx.tx_hash(), tbase1_id);
         assert!(store.read_tx(&Hash([0xee; 32])).unwrap().is_none());
     }
+
+    #[test]
+    fn batch_tx_locs_and_spent_by_outputs_match_single_queries() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+        let alice_h = [0x92; 20];
+        let bob_h = [0x93; 20];
+
+        // Block 1: coinbase with 4 outputs (vout 0 = OP_RETURN, vout 1..=3 = P2PKH) + treasurybase.
+        let mut cb1 = make_coinbase(1, p2pkh_script(alice_h), 10_0000_0000);
+        cb1.tx_out.push(TxOut {
+            value: 20_0000_0000,
+            version: 0,
+            pk_script: p2pkh_script(bob_h),
+        });
+        cb1.tx_out.push(TxOut {
+            value: 30_0000_0000,
+            version: 0,
+            pk_script: p2pkh_script(alice_h),
+        });
+        let cb1_id = cb1.tx_hash();
+        let tbase1 = make_treasury_base(1, 5_0000_0000);
+        let tbase1_id = tbase1.tx_hash();
+        let blk1 = make_block(&genesis, 1, 1_700_000_000, 0x0001, vec![cb1], vec![tbase1]);
+
+        // Block 2: spend vout 3 (vin 0) and vout 1 (vin 1) of cb1, leaving vout 0 (OP_RETURN) and vout 2 unspent.
+        let cb2 = make_coinbase(2, p2pkh_script(bob_h), 50_0000_0000);
+        let cb2_id = cb2.tx_hash();
+        let spend_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: cb1_id,
+                        index: 3,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 30_0000_0000,
+                    block_height: 1,
+                    block_index: 0,
+                    signature_script: vec![0x51],
+                },
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: cb1_id,
+                        index: 1,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 10_0000_0000,
+                    block_height: 1,
+                    block_index: 0,
+                    signature_script: vec![0x51],
+                },
+            ],
+            tx_out: vec![TxOut {
+                value: 39_9999_0000,
+                version: 0,
+                pk_script: p2pkh_script(bob_h),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let spend_id = spend_tx.tx_hash();
+        let blk2 = make_block(
+            &blk1,
+            2,
+            1_700_000_300,
+            0x0001,
+            vec![cb2, spend_tx],
+            vec![make_treasury_base(2, 5_0000_0000)],
+        );
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        assert_eq!(store.get_tx_locs(&[]).unwrap().len(), 0);
+        let missing = Hash([0xfe; 32]);
+        let query_ids = [cb1_id, missing, tbase1_id, cb2_id, spend_id];
+        let batch_locs = store.get_tx_locs(&query_ids).unwrap();
+        assert_eq!(batch_locs.len(), query_ids.len());
+        for (id, got) in query_ids.iter().zip(batch_locs.iter()) {
+            assert_eq!(got, &store.get_tx_loc(id).unwrap());
+        }
+
+        assert_eq!(store.get_spent_by_outputs(&cb1_id, 0).unwrap().len(), 0);
+        let spent_batch = store.get_spent_by_outputs(&cb1_id, 4).unwrap();
+        assert_eq!(
+            spent_batch,
+            vec![None, Some((spend_id, 1)), None, Some((spend_id, 0))]
+        );
+        for vout in 0..4u32 {
+            assert_eq!(
+                spent_batch[vout as usize],
+                store.get_spent_by(&cb1_id, vout).unwrap()
+            );
+        }
+    }
 }

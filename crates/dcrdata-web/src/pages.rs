@@ -413,12 +413,28 @@ pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>)
         .unwrap_or(meta.height);
     let treasury_active = state.network.is_treasury_active(meta.height);
 
-    let build_rows = |txs: &[MsgTx], tree: u8| -> Vec<BlockTxRow> {
+    let stake_len = block.stransactions.len();
+    let all_txids: Vec<Hash> = block
+        .stransactions
+        .iter()
+        .chain(block.transactions.iter())
+        .map(MsgTx::tx_hash)
+        .collect();
+    let all_locs = state
+        .store
+        .get_tx_locs(&all_txids)
+        .unwrap_or_else(|_| vec![None; all_txids.len()]);
+
+    let build_rows = |txs: &[MsgTx],
+                      txids: &[Hash],
+                      locs: &[Option<dcrdata_db::TxLoc>],
+                      tree: u8|
+     -> Vec<BlockTxRow> {
         txs.iter()
             .enumerate()
             .map(|(idx, tx)| {
-                let txid = tx.tx_hash();
-                let loc = state.store.get_tx_loc(&txid).ok().flatten();
+                let txid = txids[idx];
+                let loc = locs.get(idx).and_then(Clone::clone);
                 let kind = loc.as_ref().map_or_else(
                     || classify_tx(tx, tree, idx as u32, treasury_active),
                     |l| l.tx_kind,
@@ -444,8 +460,18 @@ pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>)
             .collect()
     };
 
-    let stake_txs = build_rows(&block.stransactions, 1);
-    let regular_txs = build_rows(&block.transactions, 0);
+    let stake_txs = build_rows(
+        &block.stransactions,
+        &all_txids[..stake_len],
+        &all_locs[..stake_len],
+        1,
+    );
+    let regular_txs = build_rows(
+        &block.transactions,
+        &all_txids[stake_len..],
+        &all_locs[stake_len..],
+        0,
+    );
 
     render_html(&BlockDetailTemplate {
         chrome: state.chrome(
@@ -690,6 +716,15 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
         })
         .collect();
 
+    let spent_outputs = if confirmed {
+        state
+            .store
+            .get_spent_by_outputs(&txid, tx.tx_out.len() as u32)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let outputs: Vec<TxOutputRow> = tx
         .tx_out
         .iter()
@@ -698,16 +733,9 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
             let (script_kind, addr_key) =
                 AddrKey::from_script(out.version, &out.pk_script, state.network);
             let address = addr_key.and_then(|k| k.to_address_string(state.network));
-            let spent = if confirmed {
-                state
-                    .store
-                    .get_spent_by(&txid, idx as u32)
-                    .ok()
-                    .flatten()
-                    .map(|(stx, _)| stx.to_string())
-            } else {
-                None
-            };
+            let spent = spent_outputs
+                .get(idx)
+                .and_then(|entry| entry.map(|(stx, _)| stx.to_string()));
             let spent_by_short = spent.as_deref().map(short_hash);
             TxOutputRow {
                 index: idx,

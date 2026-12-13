@@ -941,6 +941,25 @@ impl ChainStore {
             .transpose()
     }
 
+    /// Reads index locations (`TxLoc`) for a batch of `txids` in slice order within a
+    /// single `redb` read transaction.
+    pub fn get_tx_locs(&self, txids: &[Hash]) -> Result<Vec<Option<TxLoc>>> {
+        if txids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(TX_LOC)?;
+        let mut out = Vec::with_capacity(txids.len());
+        for txid in txids {
+            let loc = table
+                .get(txid.as_bytes().as_slice())?
+                .map(|v| decode(v.value()))
+                .transpose()?;
+            out.push(loc);
+        }
+        Ok(out)
+    }
+
     /// Reads a full confirmed [`MsgTx`] and its [`TxLoc`] by txid from a single `redb`
     /// MVCC read snapshot.
     pub fn read_tx(&self, txid: &Hash) -> Result<Option<(TxLoc, MsgTx)>> {
@@ -999,6 +1018,33 @@ impl ChainStore {
                     .ok()
                     .map(|arr| (Hash(arr), vin))
             }))
+    }
+
+    /// Returns spending `(spending_txid, vin_index)` entries for output indices `0..vout_count`
+    /// of `txid` using a single `redb` read transaction and contiguous B-tree range scan.
+    pub fn get_spent_by_outputs(
+        &self,
+        txid: &Hash,
+        vout_count: u32,
+    ) -> Result<Vec<Option<(Hash, u32)>>> {
+        if vout_count == 0 {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(SPENT_BY)?;
+        let txid_bytes = txid.as_bytes().as_slice();
+        let mut out = vec![None; vout_count as usize];
+        for item in table.range((txid_bytes, 0)..(txid_bytes, vout_count))? {
+            let (k, v) = item?;
+            let (_, vout) = k.value();
+            let (raw_txid, vin) = v.value();
+            if let Ok(arr) = <[u8; 32]>::try_from(raw_txid)
+                && let Some(slot) = out.get_mut(vout as usize)
+            {
+                *slot = Some((Hash(arr), vin));
+            }
+        }
+        Ok(out)
     }
 
     /// Returns O(1) balance/activity totals for `addr_key`.
