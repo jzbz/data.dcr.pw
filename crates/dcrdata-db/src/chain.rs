@@ -941,14 +941,30 @@ impl ChainStore {
             .transpose()
     }
 
-    /// Reads a full confirmed [`MsgTx`] and its [`TxLoc`] by txid.
+    /// Reads a full confirmed [`MsgTx`] and its [`TxLoc`] by txid from a single `redb`
+    /// MVCC read snapshot.
     pub fn read_tx(&self, txid: &Hash) -> Result<Option<(TxLoc, MsgTx)>> {
-        let Some(loc) = self.get_tx_loc(txid)? else {
-            return Ok(None);
+        let (loc, blob_ptr) = {
+            let txn = self.db.begin_read()?;
+            let tx_tbl = txn.open_table(TX_LOC)?;
+            let Some(loc) = tx_tbl
+                .get(txid.as_bytes().as_slice())?
+                .map(|v| decode::<TxLoc>(v.value()))
+                .transpose()?
+            else {
+                return Ok(None);
+            };
+            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let Some(meta) = blocks_tbl
+                .get(loc.height)?
+                .map(|v| decode::<BlockMeta>(v.value()))
+                .transpose()?
+            else {
+                return Ok(None);
+            };
+            (loc, meta.blob)
         };
-        let Some(block) = self.read_block(loc.height)? else {
-            return Ok(None);
-        };
+        let block = self.blobs.read_block(blob_ptr)?;
         let slice = if loc.tree == 0 {
             &block.transactions
         } else {
@@ -1100,10 +1116,16 @@ impl ChainStore {
                 .push((bits, v.value()));
         }
 
-        let indexed_h = summary.indexed_height.unwrap_or(0);
-        let tip_time = self
-            .get_block_meta(indexed_h)?
-            .map_or(0u64, |m| u64::from(m.time));
+        let tip_time = if let Some(indexed_h) = summary.indexed_height {
+            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            blocks_tbl
+                .get(indexed_h)?
+                .map(|v| decode::<BlockMeta>(v.value()))
+                .transpose()?
+                .map_or(0u64, |m| u64::from(m.time))
+        } else {
+            0
+        };
 
         let params = self.network.params();
         let mut out = Vec::new();

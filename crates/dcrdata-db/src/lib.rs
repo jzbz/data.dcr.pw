@@ -867,4 +867,32 @@ mod tests {
             "future historical agenda must not report Active at height 0"
         );
     }
+
+    #[test]
+    fn read_tx_resolves_regular_and_stake_txs_within_single_snapshot() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+        let alice_h = [0x91; 20];
+        let cb1 = make_coinbase(1, p2pkh_script(alice_h), 50_0000_0000);
+        let tbase1 = make_treasury_base(1, 5_0000_0000);
+        let cb1_id = cb1.tx_hash();
+        let tbase1_id = tbase1.tx_hash();
+        let blk1 = make_block(&genesis, 1, 1_700_000_000, 0x0001, vec![cb1], vec![tbase1]);
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let (reg_loc, reg_tx) = store.read_tx(&cb1_id).unwrap().unwrap();
+        assert_eq!(reg_loc.height, 1);
+        assert_eq!(reg_loc.tree, 0);
+        assert_eq!(reg_tx.tx_hash(), cb1_id);
+
+        let (stk_loc, stk_tx) = store.read_tx(&tbase1_id).unwrap().unwrap();
+        assert_eq!(stk_loc.height, 1);
+        assert_eq!(stk_loc.tree, 1);
+        assert_eq!(stk_tx.tx_hash(), tbase1_id);
+        assert!(store.read_tx(&Hash([0xee; 32])).unwrap().is_none());
+    }
 }
