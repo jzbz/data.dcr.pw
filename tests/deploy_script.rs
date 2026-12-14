@@ -71,6 +71,7 @@ LISTEN="127.0.0.1:8888"
 NETWORK_SET=0; DATA_DIR_SET=0; CACHE_MB_SET=0; LISTEN_SET=0
 write_dcrdata_env_file "{}" "0"
 grep -q '^# Managed by data.dcr.pw deploy.sh$' "{}"
+grep -q '^MIMALLOC_ALLOW_THP=0$' "{}"
 
 # Managed file updates cleanly on upgrade
 CACHE_MB="2048"
@@ -94,6 +95,7 @@ grep -q '^DCRDATA_NO_TOR=true$' "{}"
 grep -q '^DCRDATA_CACHE_MB=2048$' "{}"
 "#,
         script.display(),
+        env_file.display(),
         env_file.display(),
         env_file.display(),
         env_file.display(),
@@ -144,13 +146,13 @@ assert_eq() {{
 assert_eq "$(default_cache_mb_for_mem_kb "")" "1024"
 assert_eq "$(default_cache_mb_for_mem_kb 0)" "1024"
 assert_eq "$(default_cache_mb_for_mem_kb 262144)" "128"
-assert_eq "$(default_cache_mb_for_mem_kb 1048576)" "204"
-assert_eq "$(default_cache_mb_for_mem_kb 2097152)" "409"
-assert_eq "$(default_cache_mb_for_mem_kb 4194304)" "819"
-assert_eq "$(default_cache_mb_for_mem_kb 8118272)" "1585"
-assert_eq "$(default_cache_mb_for_mem_kb 8388608)" "1638"
-assert_eq "$(default_cache_mb_for_mem_kb 16777216)" "3276"
-assert_eq "$(default_cache_mb_for_mem_kb 33554432)" "6553"
+assert_eq "$(default_cache_mb_for_mem_kb 1048576)" "128"
+assert_eq "$(default_cache_mb_for_mem_kb 2097152)" "256"
+assert_eq "$(default_cache_mb_for_mem_kb 4194304)" "512"
+assert_eq "$(default_cache_mb_for_mem_kb 8118272)" "991"
+assert_eq "$(default_cache_mb_for_mem_kb 8388608)" "1024"
+assert_eq "$(default_cache_mb_for_mem_kb 16777216)" "2048"
+assert_eq "$(default_cache_mb_for_mem_kb 33554432)" "4096"
 assert_eq "$(default_cache_mb_for_mem_kb 67108864)" "8192"
 
 # Reconciling an auto-sized state file (SAVED_CACHE_MB_SET=0) re-computes from RAM
@@ -168,7 +170,7 @@ fi
 if [[ $CACHE_MB_EXPLICIT -eq 0 ]]; then
   CACHE_MB="$(default_cache_mb_for_mem_kb 8388608)"
 fi
-assert_eq "$CACHE_MB" "1638"
+assert_eq "$CACHE_MB" "1024"
 "#,
         script.display()
     );

@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use dcrdata_db::{ChainStore, DcrNetwork};
+use dcrdata_db::{ChainStore, ChainSummary, DcrNetwork};
 use dcroxide_chainhash::Hash;
 use dcroxide_wire::{InvType, InvVect, Message, MsgBlock, MsgGetData, MsgNotFound};
-use tokio::sync::{Mutex, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::SyncStatus;
@@ -159,6 +159,170 @@ pub fn reconcile_reorg(store: &ChainStore) -> Result<Option<u32>> {
     Ok(Some(ancestor))
 }
 
+struct BatchCommitOutcome {
+    summary: ChainSummary,
+    confirmed_txids: Vec<Hash>,
+    live_events: Vec<LiveEvent>,
+}
+
+enum IndexerCmd {
+    PrepareSync {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ConnectBatch {
+        blocks: Vec<(u32, MsgBlock)>,
+        collect_txids: bool,
+        collect_events: bool,
+        reply: oneshot::Sender<Result<BatchCommitOutcome>>,
+    },
+}
+
+struct IndexerHandle {
+    tx: Option<std::sync::mpsc::SyncSender<IndexerCmd>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for IndexerHandle {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Persistent dedicated OS thread executing synchronous [`ChainStore`] block commits.
+///
+/// Pinning all `redb` batch writes and page-cache evictions to one long-lived OS thread
+/// prevents Tokio work-stealing migrations from multiplying `4 KiB` `Arc<[u8]>` page
+/// allocations across per-thread allocator heaps and keeps async worker threads unblocked.
+pub(crate) struct BlockIndexer {
+    store: Arc<ChainStore>,
+    worker: std::sync::Mutex<Option<IndexerHandle>>,
+}
+
+impl BlockIndexer {
+    pub(crate) fn new(store: Arc<ChainStore>) -> Self {
+        Self {
+            store,
+            worker: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn send(&self, cmd: IndexerCmd) -> Result<()> {
+        let mut guard = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let needs_spawn = match guard.as_ref() {
+            None => true,
+            Some(h) => h
+                .join
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished),
+        };
+        if needs_spawn {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<IndexerCmd>(1);
+            let store = Arc::clone(&self.store);
+            let join = std::thread::Builder::new()
+                .name("dcrdata-indexer".into())
+                .spawn(move || run_indexer_thread(&store, rx))
+                .map_err(SyncError::Io)?;
+            *guard = Some(IndexerHandle {
+                tx: Some(tx),
+                join: Some(join),
+            });
+        }
+        let sender = guard
+            .as_ref()
+            .and_then(|h| h.tx.as_ref())
+            .cloned()
+            .ok_or_else(|| SyncError::Protocol("block indexer channel unavailable".into()))?;
+        drop(guard);
+        sender
+            .send(cmd)
+            .map_err(|_| SyncError::Protocol("block indexer worker thread exited".into()))
+    }
+
+    async fn prepare_sync(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send(IndexerCmd::PrepareSync { reply: reply_tx })?;
+        reply_rx
+            .await
+            .map_err(|_| SyncError::Protocol("block indexer worker dropped prepare reply".into()))?
+    }
+
+    async fn connect_batch(
+        &self,
+        blocks: Vec<(u32, MsgBlock)>,
+        collect_txids: bool,
+        collect_events: bool,
+    ) -> Result<BatchCommitOutcome> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send(IndexerCmd::ConnectBatch {
+            blocks,
+            collect_txids,
+            collect_events,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .await
+            .map_err(|_| SyncError::Protocol("block indexer worker dropped batch reply".into()))?
+    }
+}
+
+fn run_indexer_thread(store: &ChainStore, rx: std::sync::mpsc::Receiver<IndexerCmd>) {
+    for cmd in rx {
+        match cmd {
+            IndexerCmd::PrepareSync { reply } => {
+                let res = ensure_genesis_block(store).and_then(|()| {
+                    let _ = reconcile_reorg(store)?;
+                    Ok(())
+                });
+                let _ = reply.send(res);
+            }
+            IndexerCmd::ConnectBatch {
+                blocks,
+                collect_txids,
+                collect_events,
+                reply,
+            } => {
+                let res = {
+                    let refs: Vec<(u32, &MsgBlock)> = blocks.iter().map(|(h, b)| (*h, b)).collect();
+                    store.connect_blocks_batch(&refs).map_err(SyncError::from)
+                }
+                .map(|summary| {
+                    let confirmed_txids = if collect_txids {
+                        blocks
+                            .iter()
+                            .flat_map(|(_, b)| {
+                                b.transactions
+                                    .iter()
+                                    .chain(&b.stransactions)
+                                    .map(dcroxide_wire::MsgTx::tx_hash)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let live_events = if collect_events {
+                        build_live_events(&blocks)
+                    } else {
+                        Vec::new()
+                    };
+                    BatchCommitOutcome {
+                        summary,
+                        confirmed_txids,
+                        live_events,
+                    }
+                });
+                drop(blocks);
+                let _ = reply.send(res);
+            }
+        }
+    }
+}
+
 /// Downloads and sequentially indexes blocks up to `target_height` using parallel
 /// P2P workers, updating `status` on every committed batch.
 pub async fn sync_blocks_to_height(
@@ -169,8 +333,10 @@ pub async fn sync_blocks_to_height(
     status: Arc<ArcSwap<SyncStatus>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<u32> {
+    let indexer = BlockIndexer::new(Arc::clone(&store));
     sync_blocks_to_height_with_hooks(
         store,
+        &indexer,
         candidates,
         target_height,
         cfg,
@@ -185,6 +351,7 @@ pub async fn sync_blocks_to_height(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_blocks_to_height_with_hooks(
     store: Arc<ChainStore>,
+    indexer: &BlockIndexer,
     candidates: Vec<SocketAddr>,
     target_height: u32,
     cfg: &BlockSyncConfig,
@@ -193,8 +360,7 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
     mempool: Option<Arc<Mempool>>,
     events_tx: Option<broadcast::Sender<LiveEvent>>,
 ) -> Result<u32> {
-    ensure_genesis_block(&store)?;
-    let _ = reconcile_reorg(&store)?;
+    indexer.prepare_sync().await?;
 
     let summary = store.chain_summary()?;
     let start_height = summary.indexed_height.map_or(0, |h| h + 1);
@@ -326,22 +492,17 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
                 next_height += 1;
             }
             let batch_len = ready.len();
-            let refs: Vec<(u32, &MsgBlock)> = ready.iter().map(|(h, b)| (*h, b)).collect();
-            let new_summary = store.connect_blocks_batch(&refs)?;
+            let outcome = indexer
+                .connect_batch(ready, mempool.is_some(), events_tx.is_some())
+                .await?;
+            let new_summary = outcome.summary;
             if let Some(mp) = &mempool {
-                let confirmed_txids: Vec<Hash> = ready
-                    .iter()
-                    .flat_map(|(_, b)| {
-                        b.transactions
-                            .iter()
-                            .chain(&b.stransactions)
-                            .map(dcroxide_wire::MsgTx::tx_hash)
-                    })
-                    .collect();
-                mp.evict_confirmed(&confirmed_txids);
+                mp.evict_confirmed(&outcome.confirmed_txids);
             }
             if let Some(ev_tx) = &events_tx {
-                emit_committed_blocks(ev_tx, &ready);
+                for ev in outcome.live_events {
+                    let _ = ev_tx.send(ev);
+                }
             }
             buffered_count.fetch_sub(batch_len, Ordering::Relaxed);
             commit_horizon.store(next_height.saturating_add(batch_window), Ordering::Release);
@@ -378,24 +539,20 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
             next_height += 1;
         }
         if !tail.is_empty() {
-            let refs: Vec<(u32, &MsgBlock)> = tail.iter().map(|(h, b)| (*h, b)).collect();
-            let new_summary = store.connect_blocks_batch(&refs)?;
+            let tail_len = tail.len() as u32;
+            let outcome = indexer
+                .connect_batch(tail, mempool.is_some(), events_tx.is_some())
+                .await?;
+            let new_summary = outcome.summary;
             if let Some(mp) = &mempool {
-                let confirmed_txids: Vec<Hash> = tail
-                    .iter()
-                    .flat_map(|(_, b)| {
-                        b.transactions
-                            .iter()
-                            .chain(&b.stransactions)
-                            .map(dcroxide_wire::MsgTx::tx_hash)
-                    })
-                    .collect();
-                mp.evict_confirmed(&confirmed_txids);
+                mp.evict_confirmed(&outcome.confirmed_txids);
             }
             if let Some(ev_tx) = &events_tx {
-                emit_committed_blocks(ev_tx, &tail);
+                for ev in outcome.live_events {
+                    let _ = ev_tx.send(ev);
+                }
             }
-            indexed_count = indexed_count.saturating_add(tail.len() as u32);
+            indexed_count = indexed_count.saturating_add(tail_len);
             let mut snap = (**status.load()).clone();
             snap.indexed_height = new_summary.indexed_height.unwrap_or(0);
             snap.header_height = new_summary.header_height.unwrap_or(0);
@@ -421,27 +578,30 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
     Ok(indexed_count)
 }
 
-fn emit_committed_blocks(ev_tx: &broadcast::Sender<LiveEvent>, committed: &[(u32, MsgBlock)]) {
+fn build_live_events(committed: &[(u32, MsgBlock)]) -> Vec<LiveEvent> {
     if committed.len() <= 4 {
-        for (h, b) in committed {
-            let _ = ev_tx.send(LiveEvent::NewBlock {
+        committed
+            .iter()
+            .map(|(h, b)| LiveEvent::NewBlock {
                 height: *h,
                 hash: b.block_hash().to_string(),
                 tx_count: (b.transactions.len() + b.stransactions.len()) as u32,
                 voters: b.header.voters,
                 tickets: b.header.fresh_stake,
                 time: b.header.timestamp,
-            });
-        }
+            })
+            .collect()
     } else if let Some((h, b)) = committed.last() {
-        let _ = ev_tx.send(LiveEvent::NewBlock {
+        vec![LiveEvent::NewBlock {
             height: *h,
             hash: b.block_hash().to_string(),
             tx_count: (b.transactions.len() + b.stransactions.len()) as u32,
             voters: b.header.voters,
             tickets: b.header.fresh_stake,
             time: b.header.timestamp,
-        });
+        }]
+    } else {
+        Vec::new()
     }
 }
 

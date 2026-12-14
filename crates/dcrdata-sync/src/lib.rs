@@ -102,6 +102,7 @@ impl SyncConfig {
 /// Orchestrates header sync, parallel block indexing, reorg reconciliation, and tip following.
 pub struct SyncEngine {
     store: Arc<ChainStore>,
+    indexer: blocks::BlockIndexer,
     cfg: SyncConfig,
     status: Arc<ArcSwap<SyncStatus>>,
     mempool: Option<Arc<Mempool>>,
@@ -123,8 +124,10 @@ impl SyncEngine {
             current_sbits: initial.current_sbits,
             current_pool_size: initial.current_pool_size,
         }));
+        let indexer = blocks::BlockIndexer::new(Arc::clone(&store));
         let engine = Self {
             store,
+            indexer,
             cfg,
             status: Arc::clone(&status),
             mempool: None,
@@ -206,6 +209,7 @@ impl SyncEngine {
 
             blocks::sync_blocks_to_height_with_hooks(
                 Arc::clone(&self.store),
+                &self.indexer,
                 candidates,
                 target,
                 &self.cfg.blocks,

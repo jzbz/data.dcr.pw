@@ -111,11 +111,12 @@ default_cache_mb_for_mem_kb() {
   fi
   local mem_mb target_mb
   mem_mb=$(( mem_kb / 1024 ))
-  # Target ~20% of RAM in logical redb page bytes (~25.6% actual RSS once
+  # Target ~12.5% of RAM in logical redb page bytes (~16% actual RSS once
   # mimalloc 5120-byte binning for 4112-byte Arc<[u8; 4096]> pages and
-  # LRUCache metadata are counted), leaving headroom for IBD buffers,
-  # Arti Tor, OS/Caddy, and kernel file page cache.
-  target_mb=$(( mem_mb / 5 ))
+  # LRUCache metadata are counted), leaving generous RAM for IBD buffers,
+  # Arti Tor, OS/Caddy, and evictable Linux kernel file page cache on
+  # zero-swap hosts.
+  target_mb=$(( mem_mb / 8 ))
   if (( target_mb < 128 )); then
     target_mb=128
   elif (( target_mb > 8192 )); then
@@ -160,6 +161,10 @@ DCRDATA_DATA_DIR=${DATA_DIR}
 DCRDATA_CACHE_MB=${CACHE_MB}
 DCRDATA_LISTEN=${LISTEN}
 DCRDATA_TRUST_PROXY=true
+MIMALLOC_ALLOW_THP=0
+MIMALLOC_ABANDONED_RECLAIM_ON_FREE=1
+MIMALLOC_ARENA_PURGE_MULT=1
+MIMALLOC_GENERIC_COLLECT=1000
 RUST_LOG=info
 EOF
   chmod 0640 "$target_path"
