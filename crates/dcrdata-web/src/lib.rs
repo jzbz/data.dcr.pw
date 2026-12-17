@@ -26,7 +26,9 @@ pub fn build_router(state: AppState) -> Router {
 pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) -> Router {
     let limiter = RateLimiter::new(rate_limit);
     let ws_limiter = api::WsLimiter::new(rate_limit.max_ws_connections, rate_limit.ws_send_timeout)
-        .with_ping_interval(rate_limit.ws_ping_interval);
+        .with_ping_interval(rate_limit.ws_ping_interval)
+        .with_max_per_ip(rate_limit.max_ws_per_ip)
+        .with_trust_proxy(rate_limit.trust_proxy);
     let dl_limiter = pages::DownloadLimiter::new(rate_limit.max_concurrent_downloads);
     Router::new()
         // Static assets embedded at compile time
@@ -2247,6 +2249,99 @@ mod tests {
             0x09,
             "expected WebSocket Ping frame (opcode 0x9), got {next_frame:02x?}"
         );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), server_handle).await;
+    }
+
+    #[tokio::test]
+    async fn websocket_enforces_per_ip_cap_and_closes_idle_no_pong_clients() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let app = build_router_with_config(
+            test_state_with_shutdown(
+                store,
+                DcrNetwork::Mainnet,
+                NetworkSnapshot::default(),
+                shutdown_rx.clone(),
+            ),
+            RateLimitConfig {
+                max_ws_per_ip: 1,
+                ws_ping_interval: Duration::from_millis(40),
+                ws_send_timeout: Duration::from_millis(40),
+                ..RateLimitConfig::default()
+            },
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut stop_rx = shutdown_rx;
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                while !*stop_rx.borrow_and_update() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        });
+
+        let upgrade_req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+
+        // First WS connection succeeds and holds the sole per-IP slot.
+        let mut s1 = TcpStream::connect(addr).await.unwrap();
+        s1.write_all(upgrade_req.as_bytes()).await.unwrap();
+        let mut buf1 = [0u8; 512];
+        let n1 = tokio::time::timeout(Duration::from_secs(2), s1.read(&mut buf1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            buf1[..n1].starts_with(b"HTTP/1.1 101"),
+            "first /ws upgrade must succeed, got: {:?}",
+            String::from_utf8_lossy(&buf1[..n1])
+        );
+
+        // Second concurrent WS connection from same IP must be rejected with 429.
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        s2.write_all(upgrade_req.as_bytes()).await.unwrap();
+        let mut buf2 = [0u8; 512];
+        let n2 = tokio::time::timeout(Duration::from_secs(2), s2.read(&mut buf2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            buf2[..n2].starts_with(b"HTTP/1.1 429"),
+            "second /ws upgrade exceeding max_ws_per_ip must return 429, got: {:?}",
+            String::from_utf8_lossy(&buf2[..n2])
+        );
+
+        // Ignoring server Pings on s1 must cause the server to close s1 after liveness deadline.
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut tmp = [0u8; 256];
+            loop {
+                match s1.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .expect("idle WS client that never sends Pong must be closed by server");
+        assert!(closed);
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(1), server_handle).await;

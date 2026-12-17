@@ -499,39 +499,53 @@ mod tests {
 
         let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
 
-        // Block 1: Coinbase (100 DCR) to Alice + TreasuryBase (10 DCR).
-        let cb1 = make_coinbase(1, p2pkh_script(alice_h), 100_0000_0000);
+        // Block 1: Coinbase (80 DCR to Alice + 20 DCR to Bob = 100 DCR) + TreasuryBase (10 DCR).
+        let mut cb1 = make_coinbase(1, p2pkh_script(alice_h), 80_0000_0000);
+        cb1.tx_out.push(TxOut {
+            value: 20_0000_0000,
+            version: 0,
+            pk_script: p2pkh_script(bob_h),
+        });
         let cb1_txid = cb1.tx_hash();
         let tbase1 = make_treasury_base(1, 10_0000_0000);
         assert!(dcroxide_stake::is_treasury_base(&tbase1));
         let blk1 = make_block(&genesis, 1, 1_700_000_000, 0x0001, vec![cb1], vec![tbase1]);
 
         // Block 2:
-        // Regular: Coinbase (10 DCR + 0.01 fee) to Alice + Alice sends 20 DCR to Bob (0.01 fee, 79.99 change).
-        // Stake: TreasuryBase (5 DCR) + Alice buys 30 DCR ticket (0.005 fee, 49.985 change) + TAdd 2 DCR from Bob (0.001 fee).
+        // Stake (connected first): TreasuryBase (5 DCR) + Alice buys 30 DCR ticket from cb1:1 (0.005 fee, 49.995 SStxChange)
+        //        + Bob submits TAdd 2 DCR from cb1:2 (0.001 fee, 17.999 change).
+        // Regular (connected second): Coinbase (10 DCR + 0.01 fee) to Alice + Alice spends same-block SStxChange (ticket:2)
+        //        sending 10 DCR to Bob (0.01 fee, 39.985 change to Alice).
+        let tbase2 = make_treasury_base(2, 5_0000_0000);
+        let ticket = make_sstx(cb1_txid, 1, 80_0000_0000, 30_0000_0000, 50_0000, alice_h);
+        assert!(dcroxide_stake::is_sstx(&ticket));
+        let ticket_txid = ticket.tx_hash();
+        let tadd = make_tadd(cb1_txid, 2, 20_0000_0000, 2_0000_0000, 10_0000, bob_h);
+        assert!(dcroxide_stake::is_tadd(&tadd));
+
         let pay_tx = MsgTx {
             ser_type: TxSerializeType::Full,
             version: 1,
             tx_in: vec![TxIn {
                 previous_out_point: OutPoint {
-                    hash: cb1_txid,
-                    index: 1,
-                    tree: TX_TREE_REGULAR,
+                    hash: ticket_txid,
+                    index: 2,
+                    tree: TX_TREE_STAKE,
                 },
                 sequence: u32::MAX,
-                value_in: 100_0000_0000,
-                block_height: 1,
-                block_index: 0,
+                value_in: 49_9950_0000,
+                block_height: 2,
+                block_index: 1,
                 signature_script: vec![OP_0],
             }],
             tx_out: vec![
                 TxOut {
-                    value: 20_0000_0000,
+                    value: 10_0000_0000,
                     version: 0,
                     pk_script: p2pkh_script(bob_h),
                 },
                 TxOut {
-                    value: 79_9900_0000,
+                    value: 39_9850_0000,
                     version: 0,
                     pk_script: p2pkh_script(alice_h),
                 },
@@ -539,15 +553,7 @@ mod tests {
             lock_time: 0,
             expiry: 0,
         };
-        let pay_txid = pay_tx.tx_hash();
         let cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0100_0000);
-
-        let tbase2 = make_treasury_base(2, 5_0000_0000);
-        let ticket = make_sstx(pay_txid, 1, 79_9900_0000, 30_0000_0000, 50_0000, alice_h);
-        assert!(dcroxide_stake::is_sstx(&ticket));
-        let ticket_txid = ticket.tx_hash();
-        let tadd = make_tadd(pay_txid, 0, 20_0000_0000, 2_0000_0000, 10_0000, bob_h);
-        assert!(dcroxide_stake::is_tadd(&tadd));
         let blk2 = make_block(
             &blk1,
             2,
@@ -607,10 +613,10 @@ mod tests {
         assert_eq!(carol_tot.balance_atoms, 4_0000_0000);
         assert_eq!(carol_tot.utxo_count, 1);
 
-        // Bob received 20 DCR, spent 20 DCR in TAdd, got 17.999 DCR change.
+        // Bob received 20 DCR (cb1), spent 20 DCR in TAdd (17.999 DCR change), and received 10 DCR in pay_tx.
         let bob_tot = store.get_addr_summary(&bob_key).unwrap().unwrap();
-        assert_eq!(bob_tot.balance_atoms, 17_9990_0000);
-        assert_eq!(bob_tot.tx_count, 2);
+        assert_eq!(bob_tot.balance_atoms, 27_9990_0000);
+        assert_eq!(bob_tot.tx_count, 3);
 
         // Both TAdd and TSpend appear in treasury_events (TreasuryBase does not bloat it).
         let tevs = store.list_treasury_events(10).unwrap();
@@ -626,10 +632,12 @@ mod tests {
         assert_eq!(rolled.total_tickets, 0);
         assert_eq!(rolled.total_votes, 0);
         assert!(store.get_addr_summary(&carol_key).unwrap().is_none());
-        assert!(store.get_addr_summary(&bob_key).unwrap().is_none());
+        let bob_after = store.get_addr_summary(&bob_key).unwrap().unwrap();
+        assert_eq!(bob_after.balance_atoms, 20_0000_0000);
+        assert_eq!(bob_after.utxo_count, 1);
         assert_eq!(store.list_treasury_events(10).unwrap().len(), 0);
         let alice_after = store.get_addr_summary(&alice_key).unwrap().unwrap();
-        assert_eq!(alice_after.balance_atoms, 100_0000_0000);
+        assert_eq!(alice_after.balance_atoms, 80_0000_0000);
         assert_eq!(alice_after.utxo_count, 1);
     }
 
@@ -799,23 +807,30 @@ mod tests {
         let cb1_txid = cb1.tx_hash();
         let blk1 = make_block(&genesis, 1, 1_700_000_000, 0x0001, vec![cb1], vec![]);
 
+        let ticket = make_sstx(cb1_txid, 1, 50_0000_0000, 10_0000_0000, 10_0000, alice_h);
+        let ticket_id = ticket.tx_hash();
+        let rev = make_ssrtx(ticket_id, 10_0000_0000, 10_0000, alice_h);
+        assert!(dcroxide_stake::is_ssrtx(&rev));
+
+        // Same-block stake->regular spend: tx1 spends ticket's SStxChange (39.999 DCR),
+        // then tx2 spends tx1[0] inside the same block 2!
         let tx1 = MsgTx {
             ser_type: TxSerializeType::Full,
             version: 1,
             tx_in: vec![TxIn {
                 previous_out_point: OutPoint {
-                    hash: cb1_txid,
-                    index: 1,
-                    tree: TX_TREE_REGULAR,
+                    hash: ticket_id,
+                    index: 2,
+                    tree: TX_TREE_STAKE,
                 },
                 sequence: u32::MAX,
-                value_in: 50_0000_0000,
-                block_height: 1,
+                value_in: 39_9900_0000,
+                block_height: 2,
                 block_index: 0,
                 signature_script: vec![OP_0],
             }],
             tx_out: vec![TxOut {
-                value: 49_9900_0000,
+                value: 39_9800_0000,
                 version: 0,
                 pk_script: p2pkh_script(bob_h),
             }],
@@ -824,7 +839,6 @@ mod tests {
         };
         let tx1_id = tx1.tx_hash();
 
-        // Intra-block spend: tx2 spends tx1[0] inside the same block 2!
         let tx2 = MsgTx {
             ser_type: TxSerializeType::Full,
             version: 1,
@@ -835,29 +849,19 @@ mod tests {
                     tree: TX_TREE_REGULAR,
                 },
                 sequence: u32::MAX,
-                value_in: 49_9900_0000,
+                value_in: 39_9800_0000,
                 block_height: 2,
                 block_index: 1,
                 signature_script: vec![OP_0],
             }],
             tx_out: vec![TxOut {
-                value: 49_9800_0000,
+                value: 39_9700_0000,
                 version: 0,
                 pk_script: p2pkh_script(alice_h),
             }],
             lock_time: 0,
             expiry: 0,
         };
-        let ticket = make_sstx(
-            tx2.tx_hash(),
-            0,
-            49_9800_0000,
-            10_0000_0000,
-            10_0000,
-            alice_h,
-        );
-        let rev = make_ssrtx(ticket.tx_hash(), 10_0000_0000, 10_0000, alice_h);
-        assert!(dcroxide_stake::is_ssrtx(&rev));
 
         let cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0200_0000);
         let blk2 = make_block(
@@ -873,9 +877,11 @@ mod tests {
             .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
             .unwrap();
         assert!(store.get_utxo(&tx1_id, 0).unwrap().is_none());
+        assert!(store.get_utxo(&ticket_id, 2).unwrap().is_none());
 
         store.rollback_to_height(1).unwrap();
         assert!(store.get_utxo(&tx1_id, 0).unwrap().is_none());
+        assert!(store.get_utxo(&ticket_id, 2).unwrap().is_none());
         assert!(store.get_addr_summary(&bob_key).unwrap().is_none());
         assert!(store.get_utxo(&cb1_txid, 1).unwrap().is_some());
         assert_eq!(
@@ -1106,36 +1112,65 @@ mod tests {
         let carol = [0x33; 20];
         let dave_only_reg1 = [0x44; 20];
 
-        // Block 1: coinbase + intra-block regular spend + grandfathered regular->stake ticket + TAdd + TreasuryBase.
-        let cb1 = make_coinbase(1, p2pkh_script(alice), 100_0000_0000);
-        let reg1_spend = MsgTx {
+        // Block 1: coinbase funding Alice, Bob, and Carol + TreasuryBase.
+        let mut cb1 = make_coinbase(1, p2pkh_script(alice), 100_0000_0000);
+        cb1.tx_out.push(TxOut {
+            value: 40_0000_0000,
+            version: 0,
+            pk_script: p2pkh_script(bob),
+        });
+        cb1.tx_out.push(TxOut {
+            value: 30_0000_0000,
+            version: 0,
+            pk_script: p2pkh_script(carol),
+        });
+        let cb1_id = cb1.tx_hash();
+        let tbase1 = make_treasury_base(1, 5_0000_0000);
+        let blk1 = make_block(&genesis, 1, 1_700_000_000, 0x0001, vec![cb1], vec![tbase1]);
+
+        // Block 2: approves Block 1, buys a ticket & submits TAdd from Block 1 coinbase outputs,
+        // and spends the same-block ticket SStxChange + Block 1 coinbase in Block 2's regular tree.
+        let tbase2 = make_treasury_base(2, 5_0000_0000);
+        let sstx2 = make_sstx(cb1_id, 2, 40_0000_0000, 20_0000_0000, 100_0000, bob);
+        let tadd2 = make_tadd(cb1_id, 3, 30_0000_0000, 10_0000_0000, 100_0000, carol);
+        let cb2 = make_coinbase(2, p2pkh_script(alice), 100_0000_0000);
+        let reg2_spend = MsgTx {
             ser_type: TxSerializeType::Full,
             version: 1,
-            tx_in: vec![TxIn {
-                previous_out_point: OutPoint {
-                    hash: cb1.tx_hash(),
-                    index: 1,
-                    tree: TX_TREE_REGULAR,
+            tx_in: vec![
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: cb1_id,
+                        index: 1,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 100_0000_0000,
+                    block_height: 1,
+                    block_index: 0,
+                    signature_script: vec![OP_0],
                 },
-                sequence: u32::MAX,
-                value_in: 100_0000_0000,
-                block_height: 1,
-                block_index: 0,
-                signature_script: vec![OP_0],
-            }],
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: sstx2.tx_hash(),
+                        index: 2,
+                        tree: TX_TREE_STAKE,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 19_9900_0000,
+                    block_height: 2,
+                    block_index: 1,
+                    signature_script: vec![OP_0],
+                },
+            ],
             tx_out: vec![
-                TxOut {
-                    value: 40_0000_0000,
-                    version: 0,
-                    pk_script: p2pkh_script(bob),
-                },
                 TxOut {
                     value: 30_0000_0000,
                     version: 0,
                     pk_script: p2pkh_script(dave_only_reg1),
                 },
                 TxOut {
-                    value: 29_9900_0000,
+                    value: 89_9800_0000,
                     version: 0,
                     pk_script: p2pkh_script(carol),
                 },
@@ -1143,95 +1178,19 @@ mod tests {
             lock_time: 0,
             expiry: 0,
         };
-        let tbase1 = make_treasury_base(1, 5_0000_0000);
-        let sstx1 = make_sstx(
-            reg1_spend.tx_hash(),
-            0,
-            40_0000_0000,
-            20_0000_0000,
-            100_0000,
-            bob,
-        );
-        let tadd1 = make_tadd(
-            reg1_spend.tx_hash(),
-            2,
-            29_9900_0000,
-            10_0000_0000,
-            100_0000,
-            carol,
-        );
-        let blk1 = make_block(
-            &genesis,
-            1,
-            1_700_000_000,
-            0x0001,
-            vec![cb1, reg1_spend],
-            vec![tbase1, sstx1.clone(), tadd1.clone()],
-        );
-
-        // Block 2: disapproves Block 1's regular tree (`vote_bits = 0x0000`) mid-batch,
-        // votes on Block 1's ticket, and creates new regular & stake outputs spent in Block 3.
-        let cb2 = make_coinbase(2, p2pkh_script(alice), 100_0000_0000);
-        let reg2_spend = MsgTx {
-            ser_type: TxSerializeType::Full,
-            version: 1,
-            tx_in: vec![TxIn {
-                previous_out_point: OutPoint {
-                    hash: cb2.tx_hash(),
-                    index: 1,
-                    tree: TX_TREE_REGULAR,
-                },
-                sequence: u32::MAX,
-                value_in: 100_0000_0000,
-                block_height: 2,
-                block_index: 0,
-                signature_script: vec![OP_0],
-            }],
-            tx_out: vec![
-                TxOut {
-                    value: 60_0000_0000,
-                    version: 0,
-                    pk_script: p2pkh_script(bob),
-                },
-                TxOut {
-                    value: 39_9900_0000,
-                    version: 0,
-                    pk_script: p2pkh_script(carol),
-                },
-            ],
-            lock_time: 0,
-            expiry: 0,
-        };
-        let tbase2 = make_treasury_base(2, 5_0000_0000);
-        let sstx2 = make_sstx(
-            reg2_spend.tx_hash(),
-            0,
-            60_0000_0000,
-            20_0000_0000,
-            100_0000,
-            bob,
-        );
-        let ssgen2 = make_ssgen(
-            blk1.block_hash(),
-            1,
-            sstx1.tx_hash(),
-            20_0000_0000,
-            2_0000_0000,
-            0x0005,
-            10,
-            bob,
-        );
         let blk2 = make_block(
             &blk1,
             2,
             1_700_000_300,
-            0x0000,
-            vec![cb2, reg2_spend.clone()],
-            vec![tbase2, sstx2.clone(), ssgen2],
+            0x0001,
+            vec![cb2, reg2_spend],
+            vec![tbase2, sstx2.clone(), tadd2.clone()],
         );
 
-        // Block 3 (next UTC day): approves Block 2, spends cross-block intra-batch UTXOs
-        // from Block 2 and Block 1's stake tree, revokes sstx2, and executes a TSpend.
+        // Block 3 (next UTC day): disapproves Block 2's regular tree (`vote_bits = 0x0000`) mid-batch!
+        // That restores both cb1:1 AND Block 2's same-block stake output sstx2:2, which Block 3's
+        // regular tree immediately spends alongside tadd2:1, while Block 3's stake tree votes on
+        // sstx2 and executes a TSpend.
         let cb3 = make_coinbase(3, p2pkh_script(alice), 100_0000_0000);
         let reg3_spend = MsgTx {
             ser_type: TxSerializeType::Full,
@@ -1239,31 +1198,31 @@ mod tests {
             tx_in: vec![
                 TxIn {
                     previous_out_point: OutPoint {
-                        hash: reg2_spend.tx_hash(),
-                        index: 1,
-                        tree: TX_TREE_REGULAR,
+                        hash: sstx2.tx_hash(),
+                        index: 2,
+                        tree: TX_TREE_STAKE,
                     },
                     sequence: u32::MAX,
-                    value_in: 39_9900_0000,
+                    value_in: 19_9900_0000,
                     block_height: 2,
                     block_index: 1,
                     signature_script: vec![OP_0],
                 },
                 TxIn {
                     previous_out_point: OutPoint {
-                        hash: tadd1.tx_hash(),
+                        hash: tadd2.tx_hash(),
                         index: 1,
                         tree: TX_TREE_STAKE,
                     },
                     sequence: u32::MAX,
-                    value_in: 19_9800_0000,
-                    block_height: 1,
+                    value_in: 19_9900_0000,
+                    block_height: 2,
                     block_index: 2,
                     signature_script: vec![OP_0],
                 },
             ],
             tx_out: vec![TxOut {
-                value: 59_9600_0000,
+                value: 39_9700_0000,
                 version: 0,
                 pk_script: p2pkh_script(alice),
             }],
@@ -1271,15 +1230,24 @@ mod tests {
             expiry: 0,
         };
         let tbase3 = make_treasury_base(3, 5_0000_0000);
-        let ssrtx3 = make_ssrtx(sstx2.tx_hash(), 20_0000_0000, 100_0000, bob);
+        let ssgen3 = make_ssgen(
+            blk2.block_hash(),
+            2,
+            sstx2.tx_hash(),
+            20_0000_0000,
+            2_0000_0000,
+            0x0005,
+            10,
+            bob,
+        );
         let tspend3 = make_tspend(8_0000_0000, 100_0000, carol);
         let blk3 = make_block(
             &blk2,
             3,
             1_700_086_400,
-            0x0001,
+            0x0000,
             vec![cb3, reg3_spend],
-            vec![tbase3, ssrtx3, tspend3],
+            vec![tbase3, ssgen3, tspend3],
         );
 
         let dir_single = tempdir().unwrap();
@@ -1300,7 +1268,7 @@ mod tests {
             "batched connect must match single-block connect byte-for-byte across all redb tables"
         );
 
-        // Verify rollback equivalence across every step including restoring Block 1's disapproved regular tree.
+        // Verify rollback equivalence across every step including restoring Block 2's disapproved regular tree.
         for target in [2u32, 1, 0] {
             store_single.rollback_to_height(target).unwrap();
             store_batch.rollback_to_height(target).unwrap();
@@ -1310,5 +1278,78 @@ mod tests {
                 "rollback to height {target} diverged between batched and single-block stores"
             );
         }
+    }
+
+    #[test]
+    fn connect_blocks_rejects_missing_utxo_in_regular_and_stake_trees() {
+        let dir = tempdir().unwrap();
+        let net = DcrNetwork::Simnet;
+        let store = ChainStore::open(dir.path(), net, 8 * 1024 * 1024).unwrap();
+        let genesis = net.params().genesis_block.clone();
+        let alice = [0xaa; 20];
+
+        let cb1 = make_coinbase(1, p2pkh_script(alice), 50_0000_0000);
+        let bogus_reg = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0xde; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 10_0000_0000,
+                block_height: 0,
+                block_index: 0,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![TxOut {
+                value: 9_9900_0000,
+                version: 0,
+                pk_script: p2pkh_script(alice),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let blk_bad_reg = make_block(
+            &genesis,
+            1,
+            1_700_000_000,
+            0x0001,
+            vec![cb1.clone(), bogus_reg],
+            vec![],
+        );
+        let err = store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk_bad_reg)])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("spends missing UTXO"),
+            "expected missing UTXO error for regular tx, got: {err}"
+        );
+
+        let bogus_sstx = make_sstx(
+            Hash([0xef; 32]),
+            0,
+            20_0000_0000,
+            10_0000_0000,
+            10_0000,
+            alice,
+        );
+        let blk_bad_stake = make_block(
+            &genesis,
+            1,
+            1_700_000_000,
+            0x0001,
+            vec![cb1],
+            vec![bogus_sstx],
+        );
+        let err = store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk_bad_stake)])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("spends missing UTXO"),
+            "expected missing UTXO error for stake tx, got: {err}"
+        );
     }
 }

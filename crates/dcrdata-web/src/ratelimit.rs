@@ -44,6 +44,8 @@ pub struct RateLimitConfig {
     pub trust_proxy: bool,
     /// Maximum concurrent active `/ws` WebSocket connections.
     pub max_ws_connections: usize,
+    /// Maximum concurrent active `/ws` WebSocket connections per normalized client IP (`/64` for IPv6).
+    pub max_ws_per_ip: usize,
     /// Per-frame write timeout for `/ws` WebSocket sends.
     pub ws_send_timeout: Duration,
     /// Interval between server-initiated WebSocket `Ping` keepalive frames on `/ws`.
@@ -64,6 +66,7 @@ impl Default for RateLimitConfig {
             broadcast_burst: 3.0,
             trust_proxy: false,
             max_ws_connections: 1_024,
+            max_ws_per_ip: 16,
             ws_send_timeout: Duration::from_secs(10),
             ws_ping_interval: Duration::from_secs(30),
         }
@@ -149,29 +152,39 @@ impl RateLimiter {
     }
 
     fn client_ip(&self, req: &Request<Body>) -> IpAddr {
-        if self.cfg.trust_proxy {
-            if let Some(ip) = req
-                .headers()
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            {
-                return ip;
-            }
-            if let Some(ip) = req
-                .headers()
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            {
-                return ip;
-            }
-        }
-        req.extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |ci| ci.0.ip())
+        client_ip_from_parts(
+            req.headers(),
+            req.extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0),
+            self.cfg.trust_proxy,
+        )
     }
+}
+
+pub(crate) fn client_ip_from_parts(
+    headers: &axum::http::HeaderMap,
+    peer_addr: Option<SocketAddr>,
+    trust_proxy: bool,
+) -> IpAddr {
+    if trust_proxy {
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return ip;
+        }
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return ip;
+        }
+    }
+    peer_addr.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |sa| sa.ip())
 }
 
 /// Axum middleware enforcing tiered per-IP token-bucket rate limits.
@@ -207,7 +220,7 @@ pub async fn rate_limit_middleware(
 
 /// Collapses IPv6 clients to their `/64` subnet prefix and unwraps IPv4-mapped IPv6
 /// addresses so a single IPv6 allocation cannot create unbounded rate-limit buckets.
-fn normalize_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {

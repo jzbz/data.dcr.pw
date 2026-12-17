@@ -438,8 +438,8 @@ async fn main() {
                 let crawled_count = if cli.data_dir.join("crawler.redb").is_file() {
                     CrawlerStore::open(&cli.data_dir)
                         .ok()
-                        .and_then(|c| c.load_nodes().ok())
-                        .map_or(0, |v| v.len())
+                        .and_then(|c| c.node_count().ok())
+                        .unwrap_or(0)
                 } else {
                     0
                 };

@@ -41,6 +41,12 @@ pub enum LiveEvent {
 }
 
 const MAX_PENDING_BROADCASTS: usize = 256;
+/// Maximum unique `InvType::TX` hashes checked against `ChainStore` per `inv` frame.
+const MAX_INV_TX_CHECKS_PER_MSG: usize = 512;
+/// Maximum `InvType::BLOCK` hashes checked per `inv` frame before notifying sync.
+const MAX_INV_BLOCK_CHECKS_PER_MSG: usize = 64;
+/// Maximum unique broadcast transactions served in response to a single `getdata` frame.
+const MAX_GETDATA_TX_REPLIES_PER_MSG: usize = 64;
 
 #[derive(Default)]
 struct PendingBroadcasts {
@@ -311,7 +317,7 @@ fn record_mempool_tx(
     events_tx: &broadcast::Sender<LiveEvent>,
     tx: MsgTx,
 ) {
-    if let Some(entry) = mempool.insert(tx, store) {
+    for entry in mempool.insert_with_orphans(tx, store) {
         let _ = events_tx.send(LiveEvent::MempoolTx(entry.summary()));
     }
 }
@@ -394,7 +400,8 @@ async fn run_live_peer_worker(
         let connected_at = Instant::now();
         info!(
             "live stream [{worker_id}] connected to {addr} ({}, pver={})",
-            info.user_agent, info.protocol_version
+            crate::sanitize_peer_str(&info.user_agent, 128),
+            info.protocol_version
         );
 
         // Request initial mempool inventory once per connection.
@@ -454,82 +461,144 @@ async fn run_live_peer_worker(
                             ping_interval.reset();
                             match msg {
                                 Message::Inv(inv) => {
+                                    let mut seen_txs = HashSet::new();
                                     let mut tx_candidates = Vec::new();
                                     let mut tx_hashes = Vec::new();
-                                    let mut saw_block = false;
+                                    let mut seen_blocks = HashSet::new();
+                                    let mut block_hashes = Vec::new();
                                     for item in inv.inv_list {
                                         match item.inv_type {
                                             InvType::TX => {
-                                                if !mempool.contains(&item.hash) {
+                                                if tx_hashes.len() < MAX_INV_TX_CHECKS_PER_MSG
+                                                    && seen_txs.insert(item.hash)
+                                                    && !mempool.contains(&item.hash)
+                                                {
                                                     tx_hashes.push(item.hash);
                                                     tx_candidates.push(item);
                                                 }
                                             }
-                                            InvType::BLOCK => {
-                                                saw_block = true;
+                                            InvType::BLOCK
+                                                if block_hashes.len()
+                                                    < MAX_INV_BLOCK_CHECKS_PER_MSG
+                                                    && seen_blocks.insert(item.hash) =>
+                                            {
+                                                block_hashes.push(item.hash);
                                             }
                                             _ => {}
                                         }
                                     }
-                                    if saw_block {
-                                        tip_notify.send_modify(|v| *v = v.wrapping_add(1));
-                                    }
-                                    if !tx_candidates.is_empty() {
-                                        let indexed_flags = store.has_txs(&tx_hashes).ok();
-                                        let to_fetch: Vec<InvVect> = tx_candidates
-                                            .into_iter()
-                                            .enumerate()
-                                            .filter_map(|(i, item)| {
-                                                let already_indexed = indexed_flags
-                                                    .as_ref()
-                                                    .and_then(|flags| flags.get(i).copied())
-                                                    .unwrap_or(false);
-                                                (!already_indexed).then_some(item)
-                                            })
-                                            .collect();
-                                        if !to_fetch.is_empty()
-                                            && peer
-                                                .send(&Message::GetData(MsgGetData {
-                                                    inv_list: to_fetch,
-                                                }))
-                                                .await
-                                                .is_err()
-                                        {
-                                            break;
+                                    if !block_hashes.is_empty() || !tx_hashes.is_empty() {
+                                        let store_bg = Arc::clone(&store);
+                                        let lookup = tokio::task::spawn_blocking(move || {
+                                            let has_unknown_block = block_hashes.iter().any(|bh| {
+                                                matches!(
+                                                    store_bg.get_header_height_by_hash(bh),
+                                                    Ok(None)
+                                                )
+                                            });
+                                            let indexed_flags = if tx_hashes.is_empty() {
+                                                None
+                                            } else {
+                                                store_bg.has_txs(&tx_hashes).ok()
+                                            };
+                                            (has_unknown_block, indexed_flags)
+                                        })
+                                        .await;
+                                        if let Ok((has_unknown_block, indexed_flags)) = lookup {
+                                            if has_unknown_block {
+                                                tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                                            }
+                                            if !tx_candidates.is_empty() {
+                                                let to_fetch: Vec<InvVect> = tx_candidates
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .filter_map(|(i, item)| {
+                                                        let already_indexed = indexed_flags
+                                                            .as_ref()
+                                                            .and_then(|flags| flags.get(i).copied())
+                                                            .unwrap_or(false);
+                                                        (!already_indexed).then_some(item)
+                                                    })
+                                                    .collect();
+                                                if !to_fetch.is_empty()
+                                                    && peer
+                                                        .send(&Message::GetData(MsgGetData {
+                                                            inv_list: to_fetch,
+                                                        }))
+                                                        .await
+                                                        .is_err()
+                                                {
+                                                    break;
+                                                }
+                                            }
                                         }
                                     }
                                 }
                                 Message::Headers(h) if !h.headers.is_empty() => {
-                                    tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                                    if let Some(last) = h.headers.last() {
+                                        let tip_hash = last.block_hash();
+                                        let store_bg = Arc::clone(&store);
+                                        let is_unknown = tokio::task::spawn_blocking(move || {
+                                            matches!(
+                                                store_bg.get_header_height_by_hash(&tip_hash),
+                                                Ok(None)
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or(false);
+                                        if is_unknown {
+                                            tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                                        }
+                                    }
                                 }
                                 Message::MiningState(_) => {
-                                    tip_notify.send_modify(|v| *v = v.wrapping_add(1));
+                                    // Ignored: peers emit `miningstate` periodically even without
+                                    // a new chain tip; actual tips wake sync via `Inv(BLOCK)` or `Headers`.
                                 }
                                 Message::Tx(tx) => {
-                                    record_mempool_tx(&mempool, &store, &events_tx, tx);
+                                    let mempool_bg = Arc::clone(&mempool);
+                                    let store_bg = Arc::clone(&store);
+                                    let events_bg = events_tx.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        record_mempool_tx(&mempool_bg, &store_bg, &events_bg, tx);
+                                    })
+                                    .await;
                                 }
                                 Message::GetData(gd) => {
                                     let mut send_err = false;
                                     let mut missing = Vec::new();
+                                    let mut served_txs = HashSet::new();
                                     for item in gd.inv_list {
                                         if item.inv_type == InvType::TX
                                             && let Some(tx) = broadcaster.get_queued(&item.hash)
                                         {
+                                            if !served_txs.insert(item.hash) {
+                                                continue;
+                                            }
+                                            if served_txs.len() > MAX_GETDATA_TX_REPLIES_PER_MSG {
+                                                break;
+                                            }
                                             // Record before sending so local API callers immediately see the
                                             // relayed tx even in single-peer deployments where the peer will
                                             // not echo an `inv` back to its sender.
-                                            record_mempool_tx(
-                                                &mempool,
-                                                &store,
-                                                &events_tx,
-                                                tx.clone(),
-                                            );
+                                            let mempool_bg = Arc::clone(&mempool);
+                                            let store_bg = Arc::clone(&store);
+                                            let events_bg = events_tx.clone();
+                                            let tx_clone = tx.clone();
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                record_mempool_tx(
+                                                    &mempool_bg,
+                                                    &store_bg,
+                                                    &events_bg,
+                                                    tx_clone,
+                                                );
+                                            })
+                                            .await;
                                             if peer.send(&Message::Tx(tx)).await.is_err() {
-                                                mempool.evict_confirmed(&[item.hash]);
                                                 send_err = true;
                                                 break;
                                             }
-                                        } else {
+                                        } else if missing.len() < MAX_INV_TX_CHECKS_PER_MSG {
                                             missing.push(item);
                                         }
                                     }
@@ -549,7 +618,9 @@ async fn run_live_peer_worker(
                                     const REJECT_DUPLICATE: u8 = 0x12;
                                     warn!(
                                         "live peer {addr} sent reject for {} (0x{:02x}): {}",
-                                        r.cmd, r.code, r.reason
+                                        crate::sanitize_peer_str(&r.cmd, 32),
+                                        r.code,
+                                        crate::sanitize_peer_str(&r.reason, 128)
                                     );
                                     if r.cmd.eq_ignore_ascii_case("tx")
                                         && r.hash != Hash::ZERO

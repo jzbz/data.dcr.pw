@@ -172,13 +172,36 @@ pub async fn query_https_seeders(network: DcrNetwork, limit: usize) -> Vec<Socke
         let url = format!("https://{seeder}/api/addrs?services=1");
         handles.push(tokio::spawn(async move {
             match client.get(&url).send().await {
-                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                    Ok(bytes) => parse_seeder_response(&bytes),
-                    Err(e) => {
-                        debug!("seeder {seeder} body read failed: {e}");
-                        Vec::new()
+                Ok(mut resp) if resp.status().is_success() => {
+                    let mut body = Vec::with_capacity(MAX_SEEDER_BODY_BYTES.min(4096));
+                    let mut truncated_err = false;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                let remaining = MAX_SEEDER_BODY_BYTES.saturating_sub(body.len());
+                                if remaining == 0 {
+                                    break;
+                                }
+                                let take = chunk.len().min(remaining);
+                                body.extend_from_slice(&chunk[..take]);
+                                if body.len() >= MAX_SEEDER_BODY_BYTES {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                debug!("seeder {seeder} body read failed: {e}");
+                                truncated_err = true;
+                                break;
+                            }
+                        }
                     }
-                },
+                    if truncated_err && body.is_empty() {
+                        Vec::new()
+                    } else {
+                        parse_seeder_response(&body)
+                    }
+                }
                 Ok(resp) => {
                     debug!("seeder {seeder} returned HTTP {}", resp.status());
                     Vec::new()
@@ -287,7 +310,7 @@ pub async fn connect_peer(
     let v = conn.peer_version();
     let info = ConnectedPeerInfo {
         addr,
-        user_agent: v.user_agent.clone(),
+        user_agent: sanitize_peer_str(&v.user_agent, 128),
         protocol_version: conn.negotiated_pver(),
         services: v.services,
         start_height: v.last_block,

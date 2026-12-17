@@ -107,11 +107,29 @@ fn not_found(state: &AppState, heading: &str, message: impl Into<String>) -> Res
 /// Safely serializes JSON for embedding inside an HTML `<script type="application/json">` block.
 pub fn json_for_html_script<T: serde::Serialize>(val: &T) -> String {
     let raw = serde_json::to_string(val).unwrap_or_else(|_| "[]".into());
-    raw.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    let mut out = String::with_capacity(raw.len().saturating_add(16));
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("\\u0026"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
 }
 
 // ── Shared view rows ─────────────────────────────────────────────────────────
@@ -382,96 +400,113 @@ struct BlockDetailTemplate {
 }
 
 pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let meta = if let Ok(h) = id.parse::<u32>() {
-        state.store.get_block_meta(h).ok().flatten()
-    } else if let Some(hash) = parse_exact_hash(&id) {
-        state.store.get_block_by_hash(&hash).ok().flatten()
-    } else {
-        None
-    };
+    let state_bg = state.clone();
+    let id_bg = id.clone();
+    let Ok(loaded) = tokio::task::spawn_blocking(move || {
+        let meta = if let Ok(h) = id_bg.parse::<u32>() {
+            state_bg.store.get_block_meta(h).ok().flatten()
+        } else if let Some(hash) = parse_exact_hash(&id_bg) {
+            state_bg.store.get_block_by_hash(&hash).ok().flatten()
+        } else {
+            None
+        };
+        let Some(meta) = meta else {
+            return Ok::<_, ()>(None);
+        };
+        let Ok(Some(block)) = state_bg.store.read_block(meta.height) else {
+            return Err(());
+        };
+        let tip = state_bg
+            .store
+            .chain_summary()
+            .ok()
+            .and_then(|s| s.indexed_height)
+            .unwrap_or(meta.height);
+        let treasury_active = state_bg.network.is_treasury_active(meta.height);
 
-    let Some(meta) = meta else {
-        return not_found(
-            &state,
-            "Block Not Found",
-            format!("No indexed block matches {id:?}."),
+        let stake_len = block.stransactions.len();
+        let all_txids: Vec<Hash> = block
+            .stransactions
+            .iter()
+            .chain(block.transactions.iter())
+            .map(MsgTx::tx_hash)
+            .collect();
+        let all_locs = state_bg
+            .store
+            .get_tx_locs(&all_txids)
+            .unwrap_or_else(|_| vec![None; all_txids.len()]);
+
+        let build_rows = |txs: &[MsgTx],
+                          txids: &[Hash],
+                          locs: &[Option<dcrdata_db::TxLoc>],
+                          tree: u8|
+         -> Vec<BlockTxRow> {
+            txs.iter()
+                .enumerate()
+                .map(|(idx, tx)| {
+                    let txid = txids[idx];
+                    let loc = locs.get(idx).and_then(Clone::clone);
+                    let kind = loc.as_ref().map_or_else(
+                        || classify_tx(tx, tree, idx as u32, treasury_active),
+                        |l| l.tx_kind,
+                    );
+                    let txid_s = txid.to_string();
+                    let out_atoms: u64 = tx
+                        .tx_out
+                        .iter()
+                        .fold(0u64, |acc, o| acc.saturating_add(o.value.max(0) as u64));
+                    BlockTxRow {
+                        index: idx,
+                        txid_short: short_hash(&txid_s),
+                        txid: txid_s,
+                        kind_label: kind.label(),
+                        badge_class: tx_kind_badge_class(kind),
+                        disapproved: loc.as_ref().is_some_and(|l| l.disapproved),
+                        vin_count: tx.tx_in.len(),
+                        vout_count: tx.tx_out.len(),
+                        out_dcr: fmt_dcr(out_atoms),
+                        fee_dcr: fmt_dcr(loc.map_or(0, |l| l.fee_atoms)),
+                    }
+                })
+                .collect()
+        };
+
+        let stake_txs = build_rows(
+            &block.stransactions,
+            &all_txids[..stake_len],
+            &all_locs[..stake_len],
+            1,
         );
-    };
-    let Ok(Some(block)) = state.store.read_block(meta.height) else {
-        return not_found(
-            &state,
-            "Block Blob Missing",
-            format!("Block #{} raw bytes unavailable.", meta.height),
+        let regular_txs = build_rows(
+            &block.transactions,
+            &all_txids[stake_len..],
+            &all_locs[stake_len..],
+            0,
         );
+        Ok(Some((meta, tip, stake_txs, regular_txs)))
+    })
+    .await
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "block load failed").into_response();
     };
 
-    let tip = state
-        .store
-        .chain_summary()
-        .ok()
-        .and_then(|s| s.indexed_height)
-        .unwrap_or(meta.height);
-    let treasury_active = state.network.is_treasury_active(meta.height);
-
-    let stake_len = block.stransactions.len();
-    let all_txids: Vec<Hash> = block
-        .stransactions
-        .iter()
-        .chain(block.transactions.iter())
-        .map(MsgTx::tx_hash)
-        .collect();
-    let all_locs = state
-        .store
-        .get_tx_locs(&all_txids)
-        .unwrap_or_else(|_| vec![None; all_txids.len()]);
-
-    let build_rows = |txs: &[MsgTx],
-                      txids: &[Hash],
-                      locs: &[Option<dcrdata_db::TxLoc>],
-                      tree: u8|
-     -> Vec<BlockTxRow> {
-        txs.iter()
-            .enumerate()
-            .map(|(idx, tx)| {
-                let txid = txids[idx];
-                let loc = locs.get(idx).and_then(Clone::clone);
-                let kind = loc.as_ref().map_or_else(
-                    || classify_tx(tx, tree, idx as u32, treasury_active),
-                    |l| l.tx_kind,
-                );
-                let txid_s = txid.to_string();
-                let out_atoms: u64 = tx
-                    .tx_out
-                    .iter()
-                    .fold(0u64, |acc, o| acc.saturating_add(o.value.max(0) as u64));
-                BlockTxRow {
-                    index: idx,
-                    txid_short: short_hash(&txid_s),
-                    txid: txid_s,
-                    kind_label: kind.label(),
-                    badge_class: tx_kind_badge_class(kind),
-                    disapproved: loc.as_ref().is_some_and(|l| l.disapproved),
-                    vin_count: tx.tx_in.len(),
-                    vout_count: tx.tx_out.len(),
-                    out_dcr: fmt_dcr(out_atoms),
-                    fee_dcr: fmt_dcr(loc.map_or(0, |l| l.fee_atoms)),
-                }
-            })
-            .collect()
+    let (meta, tip, stake_txs, regular_txs) = match loaded {
+        Ok(Some(tuple)) => tuple,
+        Ok(None) => {
+            return not_found(
+                &state,
+                "Block Not Found",
+                format!("No indexed block matches {id:?}."),
+            );
+        }
+        Err(()) => {
+            return not_found(
+                &state,
+                "Block Blob Missing",
+                format!("Block {id:?} raw bytes unavailable."),
+            );
+        }
     };
-
-    let stake_txs = build_rows(
-        &block.stransactions,
-        &all_txids[..stake_len],
-        &all_locs[..stake_len],
-        1,
-    );
-    let regular_txs = build_rows(
-        &block.transactions,
-        &all_txids[stake_len..],
-        &all_locs[stake_len..],
-        0,
-    );
 
     render_html(&BlockDetailTemplate {
         chrome: state.chrome(
@@ -840,76 +875,92 @@ pub async fn address_page(
     };
 
     let addr_key = AddrKey::from_address(&addr);
-    let totals = state
-        .store
-        .get_addr_summary(&addr_key)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-
-    let utxos: Vec<AddrUtxoRow> = state
-        .store
-        .list_addr_utxos(&addr_key, 25)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(txid, vout, val)| {
-            let s = txid.to_string();
-            AddrUtxoRow {
-                txid_short: short_hash(&s),
-                txid: s,
-                vout,
-                value_dcr: fmt_dcr(val),
-            }
-        })
-        .collect();
-
     let before = q.before.as_deref().and_then(parse_addr_cursor);
-    let raw_rows = state
-        .store
-        .list_addr_txs(&addr_key, before, 50)
-        .unwrap_or_default();
+    let store_bg = Arc::clone(&state.store);
+    let Ok((totals, utxos, txs, next_cursor)) = tokio::task::spawn_blocking(move || {
+        let totals = store_bg
+            .get_addr_summary(&addr_key)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
 
-    let next_cursor = if raw_rows.len() == 50 {
-        raw_rows
-            .last()
-            .map(|(h, tree, idx, _)| format!("{h}:{tree}:{idx}"))
-    } else {
-        None
-    };
-
-    let mut txs = Vec::with_capacity(raw_rows.len());
-    let mut cached_block: Option<(u32, Option<MsgBlock>)> = None;
-    for (height, tree, tx_idx, delta) in raw_rows {
-        let block_opt = match &cached_block {
-            Some((h, b)) if *h == height => b.as_ref(),
-            _ => {
-                let loaded = state.store.read_block(height).ok().flatten();
-                cached_block = Some((height, loaded));
-                cached_block.as_ref().and_then(|(_, b)| b.as_ref())
-            }
-        };
-        let txid = block_opt
-            .and_then(|b| {
-                let slice = if tree == 0 {
-                    &b.transactions
-                } else {
-                    &b.stransactions
-                };
-                slice.get(tx_idx as usize).map(MsgTx::tx_hash)
+        let utxos: Vec<AddrUtxoRow> = store_bg
+            .list_addr_utxos(&addr_key, 25)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(txid, vout, val)| {
+                let s = txid.to_string();
+                AddrUtxoRow {
+                    txid_short: short_hash(&s),
+                    txid: s,
+                    vout,
+                    value_dcr: fmt_dcr(val),
+                }
             })
-            .map_or_else(
-                || format!("block-{height}-{tree}-{tx_idx}"),
-                |t| t.to_string(),
-            );
-        txs.push(AddrTxRow {
-            height,
-            tree_label: if tree == 0 { "Regular" } else { "Stake" },
-            txid_short: short_hash(&txid),
-            txid,
-            delta_dcr: fmt_dcr_signed(delta),
-            is_positive: delta >= 0,
-        });
-    }
+            .collect();
+
+        let raw_rows = store_bg
+            .list_addr_txs(&addr_key, before, 50)
+            .unwrap_or_default();
+
+        let next_cursor = if raw_rows.len() == 50 {
+            raw_rows
+                .last()
+                .map(|(h, tree, idx, _)| format!("{h}:{tree}:{idx}"))
+        } else {
+            None
+        };
+
+        // Group rows by height so each distinct block is decoded at most once and dropped
+        // immediately before moving to the next height.
+        let mut by_height: std::collections::BTreeMap<u32, Vec<(usize, u8, u32, i64)>> =
+            std::collections::BTreeMap::new();
+        for (orig_idx, (height, tree, tx_idx, delta)) in raw_rows.into_iter().enumerate() {
+            by_height
+                .entry(height)
+                .or_default()
+                .push((orig_idx, tree, tx_idx, delta));
+        }
+
+        let mut ordered: Vec<(usize, AddrTxRow)> = Vec::new();
+        for (height, entries) in by_height {
+            let block_opt = store_bg.read_block(height).ok().flatten();
+            for (orig_idx, tree, tx_idx, delta) in entries {
+                let txid = block_opt
+                    .as_ref()
+                    .and_then(|b| {
+                        let slice = if tree == 0 {
+                            &b.transactions
+                        } else {
+                            &b.stransactions
+                        };
+                        slice.get(tx_idx as usize).map(MsgTx::tx_hash)
+                    })
+                    .map_or_else(
+                        || format!("block-{height}-{tree}-{tx_idx}"),
+                        |t| t.to_string(),
+                    );
+                ordered.push((
+                    orig_idx,
+                    AddrTxRow {
+                        height,
+                        tree_label: if tree == 0 { "Regular" } else { "Stake" },
+                        txid_short: short_hash(&txid),
+                        txid,
+                        delta_dcr: fmt_dcr_signed(delta),
+                        is_positive: delta >= 0,
+                    },
+                ));
+            }
+        }
+        ordered.sort_unstable_by_key(|(idx, _)| *idx);
+        let txs: Vec<AddrTxRow> = ordered.into_iter().map(|(_, row)| row).collect();
+        (totals, utxos, txs, next_cursor)
+    })
+    .await
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "address load failed").into_response();
+    };
 
     let addr_encoded = addr.encode();
     render_html(&AddressTemplate {
@@ -1278,11 +1329,11 @@ pub async fn map_nodes_page(
             if ql.is_empty() {
                 return true;
             }
-            n.key.to_ascii_lowercase().contains(&ql)
-                || n.country_name.to_ascii_lowercase().contains(&ql)
-                || n.city.to_ascii_lowercase().contains(&ql)
-                || n.user_agent.to_ascii_lowercase().contains(&ql)
-                || n.asn.to_ascii_lowercase().contains(&ql)
+            contains_ascii_icase(&n.key, &ql)
+                || contains_ascii_icase(&n.country_name, &ql)
+                || contains_ascii_icase(&n.city, &ql)
+                || contains_ascii_icase(&n.user_agent, &ql)
+                || contains_ascii_icase(&n.asn, &ql)
         })
         .collect();
 

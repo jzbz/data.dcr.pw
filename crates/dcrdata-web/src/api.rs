@@ -1,11 +1,13 @@
 //! REST JSON API (`/api/v1/*`) and live WebSocket (`/ws`) for `data.dcr.pw`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine as _;
@@ -699,11 +701,35 @@ pub async fn api_tool_verify_message(
 
 /// Default interval between server-initiated WebSocket `Ping` keepalive frames on `/ws`.
 const DEFAULT_WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+/// Default per-IP concurrent `/ws` connection cap (IPv6 normalized to `/64`).
+const DEFAULT_WS_MAX_PER_IP: usize = 16;
 
-/// Bounds concurrent active `/ws` WebSocket connections and per-frame write timeouts.
+struct WsIpPermit {
+    ip: IpAddr,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for WsIpPermit {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.per_ip.lock()
+            && let Some(count) = map.get_mut(&self.ip)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Bounds concurrent active `/ws` WebSocket connections (globally and per normalized IP)
+/// and per-frame write/keepalive timeouts.
 #[derive(Clone)]
 pub struct WsLimiter {
     permits: Arc<Semaphore>,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max_per_ip: usize,
+    trust_proxy: bool,
     send_timeout: Duration,
     ping_interval: Duration,
 }
@@ -713,6 +739,9 @@ impl WsLimiter {
     pub fn new(max_connections: usize, send_timeout: Duration) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(max_connections.max(1))),
+            per_ip: Arc::new(Mutex::new(HashMap::new())),
+            max_per_ip: DEFAULT_WS_MAX_PER_IP,
+            trust_proxy: false,
             send_timeout,
             ping_interval: DEFAULT_WS_PING_INTERVAL,
         }
@@ -722,6 +751,32 @@ impl WsLimiter {
     pub fn with_ping_interval(mut self, interval: Duration) -> Self {
         self.ping_interval = interval;
         self
+    }
+
+    /// Sets the maximum concurrent `/ws` connections permitted per normalized IP (`/64` for IPv6).
+    pub fn with_max_per_ip(mut self, max_per_ip: usize) -> Self {
+        self.max_per_ip = max_per_ip.max(1);
+        self
+    }
+
+    /// Sets whether proxy headers (`X-Real-IP` / `X-Forwarded-For`) are trusted for per-IP caps.
+    pub fn with_trust_proxy(mut self, trust_proxy: bool) -> Self {
+        self.trust_proxy = trust_proxy;
+        self
+    }
+
+    fn try_acquire_ip(&self, ip: IpAddr) -> Option<WsIpPermit> {
+        let key = crate::ratelimit::normalize_ip(ip);
+        let mut map = self.per_ip.lock().ok()?;
+        let count = map.entry(key).or_insert(0);
+        if *count >= self.max_per_ip {
+            return None;
+        }
+        *count += 1;
+        Some(WsIpPermit {
+            ip: key,
+            per_ip: Arc::clone(&self.per_ip),
+        })
     }
 }
 
@@ -733,10 +788,24 @@ pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     Extension(ws_limiter): Extension<WsLimiter>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
     if *state.shutdown.borrow() {
         return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down").into_response();
     }
+    let client_ip = crate::ratelimit::client_ip_from_parts(
+        &headers,
+        connect_info.map(|Extension(ci)| ci.0),
+        ws_limiter.trust_proxy,
+    );
+    let Some(ip_permit) = ws_limiter.try_acquire_ip(client_ip) else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many active WebSocket connections from this IP",
+        )
+            .into_response();
+    };
     let Ok(permit) = Arc::clone(&ws_limiter.permits).try_acquire_owned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -748,7 +817,16 @@ pub async fn ws_handler(
     let ping_interval = ws_limiter.ping_interval;
     ws.max_frame_size(MAX_WS_CLIENT_PAYLOAD_BYTES)
         .max_message_size(MAX_WS_CLIENT_PAYLOAD_BYTES)
-        .on_upgrade(move |socket| handle_ws(socket, state, permit, send_timeout, ping_interval))
+        .on_upgrade(move |socket| {
+            handle_ws(
+                socket,
+                state,
+                permit,
+                ip_permit,
+                send_timeout,
+                ping_interval,
+            )
+        })
 }
 
 async fn send_ws_timed(socket: &mut WebSocket, msg: Message, timeout: Duration) -> bool {
@@ -762,6 +840,7 @@ async fn handle_ws(
     mut socket: WebSocket,
     state: AppState,
     _permit: OwnedSemaphorePermit,
+    _ip_permit: WsIpPermit,
     send_timeout: Duration,
     ping_interval: Duration,
 ) {
@@ -796,6 +875,8 @@ async fn handle_ws(
     }
 
     let period = ping_interval.max(Duration::from_millis(10));
+    let liveness_deadline = period.saturating_mul(2).saturating_add(send_timeout);
+    let mut last_activity = tokio::time::Instant::now();
     let mut ping_ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -813,6 +894,15 @@ async fn handle_ws(
                 }
             }
             _ = ping_ticker.tick() => {
+                if last_activity.elapsed() > liveness_deadline {
+                    let _ = send_ws_timed(
+                        &mut socket,
+                        Message::Close(None),
+                        Duration::from_millis(250),
+                    )
+                    .await;
+                    break;
+                }
                 if !send_ws_timed(
                     &mut socket,
                     Message::Ping(axum::body::Bytes::new()),
@@ -839,12 +929,15 @@ async fn handle_ws(
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Ping(p))) => {
+                        last_activity = tokio::time::Instant::now();
                         if !send_ws_timed(&mut socket, Message::Pong(p), send_timeout).await {
                             break;
                         }
                     }
+                    Some(Ok(Message::Pong(_) | Message::Text(_) | Message::Binary(_))) => {
+                        last_activity = tokio::time::Instant::now();
+                    }
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                    _ => {}
                 }
             }
         }

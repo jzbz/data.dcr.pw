@@ -22,6 +22,123 @@ use crate::types::{
 /// Rolling number of recent blocks retained in `undo_log` for instant reorg rollback.
 pub const MAX_UNDO_DEPTH: u32 = 200;
 
+/// Grandfathered Decred same-block-stake-spend (SBSS) regular transaction outputs
+/// (`(height, txid_internal_bytes)`). In each of these 7 historical blocks, a stake
+/// transaction spent output 0 of a regular transaction in the same block before the
+/// consensus rule forbidding same-block stake spends was enforced.
+const SBSS_VIOLATIONS_MAINNET: &[(u32, [u8; 32])] = &[
+    (
+        1_106_817,
+        [
+            0x3b, 0x61, 0x39, 0xb9, 0xe3, 0xe5, 0x2d, 0x88, 0x09, 0xdb, 0x3a, 0x2a, 0x88, 0x39,
+            0x66, 0x78, 0x5e, 0x5b, 0xfd, 0x31, 0x43, 0xd5, 0xe0, 0x6e, 0xaa, 0xc8, 0x12, 0x5f,
+            0xdc, 0xec, 0x75, 0x08,
+        ],
+    ),
+    (
+        1_106_831,
+        [
+            0x27, 0xee, 0x80, 0x7c, 0xc3, 0xb0, 0xae, 0xfe, 0xcd, 0xba, 0x38, 0x7b, 0xa6, 0x0c,
+            0x44, 0xa3, 0x3e, 0xd4, 0x53, 0x08, 0x90, 0xd2, 0x0f, 0x48, 0x33, 0xcd, 0x37, 0x89,
+            0x35, 0x71, 0x4e, 0x71,
+        ],
+    ),
+    (
+        1_106_837,
+        [
+            0x18, 0xcd, 0xda, 0x2c, 0x3c, 0xa3, 0x38, 0x9f, 0xd6, 0x88, 0x3f, 0x26, 0x3c, 0x64,
+            0xa7, 0xcd, 0x37, 0xbd, 0x40, 0x7f, 0xf2, 0x68, 0x3e, 0xc1, 0xe3, 0x34, 0xa3, 0xef,
+            0xa4, 0x09, 0xba, 0xae,
+        ],
+    ),
+    (
+        1_106_854,
+        [
+            0x39, 0xa4, 0xc7, 0x70, 0x14, 0x15, 0xc8, 0x28, 0xcf, 0xb3, 0xdb, 0xd2, 0xa9, 0xc2,
+            0x55, 0xd7, 0xa6, 0xac, 0x19, 0x93, 0x47, 0x2e, 0xaa, 0x84, 0x70, 0xdd, 0xd6, 0xd9,
+            0x66, 0x82, 0x22, 0x17,
+        ],
+    ),
+    (
+        1_106_860,
+        [
+            0x6d, 0x4e, 0xfc, 0x70, 0x92, 0x9b, 0x1f, 0x06, 0x58, 0xfd, 0x7d, 0x45, 0x66, 0x57,
+            0x03, 0x5e, 0xc2, 0x52, 0xf4, 0xa1, 0xdc, 0x74, 0x94, 0x96, 0x03, 0x9f, 0x60, 0x1b,
+            0xed, 0xd3, 0xd6, 0x20,
+        ],
+    ),
+    (
+        1_107_195,
+        [
+            0xd3, 0xb2, 0x0a, 0xac, 0x85, 0xab, 0xd3, 0x4d, 0xa6, 0xde, 0xe8, 0x6b, 0x82, 0xf1,
+            0x72, 0x97, 0x8d, 0xcf, 0xb3, 0x6f, 0x90, 0xb1, 0x95, 0xb7, 0x1c, 0x63, 0x0c, 0xfe,
+            0x98, 0x18, 0x2e, 0x5d,
+        ],
+    ),
+];
+
+const SBSS_VIOLATIONS_TESTNET3: &[(u32, [u8; 32])] = &[(
+    1_980_161,
+    [
+        0x58, 0xbb, 0xdc, 0xb3, 0x76, 0xa6, 0xb7, 0xc6, 0x5f, 0xb7, 0xad, 0x63, 0xd8, 0xb7, 0xbe,
+        0x4c, 0x44, 0x9e, 0x0a, 0xe1, 0xdb, 0xc1, 0xb5, 0xbb, 0xc5, 0x7b, 0x77, 0x1a, 0xed, 0x6e,
+        0x1b, 0x45,
+    ],
+)];
+
+fn sbss_violation_txid(network: DcrNetwork, height: u32) -> Option<[u8; 32]> {
+    let table: &[(u32, [u8; 32])] = match network {
+        DcrNetwork::Mainnet => SBSS_VIOLATIONS_MAINNET,
+        DcrNetwork::Testnet3 => SBSS_VIOLATIONS_TESTNET3,
+        DcrNetwork::Simnet | DcrNetwork::Regnet => return None,
+    };
+    table
+        .iter()
+        .find_map(|&(h, txid)| (h == height).then_some(txid))
+}
+
+fn preseed_sbss_output(
+    height: u32,
+    block: &MsgBlock,
+    reg_txids: &[[u8; 32]],
+    treasury_active: bool,
+    network: DcrNetwork,
+    overlay: &mut BatchOverlay,
+) -> Option<([u8; 32], u32)> {
+    if height == 0 {
+        return None;
+    }
+    let sbss_txid = sbss_violation_txid(network, height)?;
+    let (tx_idx_usize, tx) = block
+        .transactions
+        .iter()
+        .enumerate()
+        .zip(reg_txids)
+        .find_map(|((idx, tx), &txid)| (txid == sbss_txid).then_some((idx, tx)))?;
+    let out = tx.tx_out.first()?;
+    if dcroxide_txscript::is_unspendable(out.value, &out.pk_script) {
+        return None;
+    }
+    let tx_kind = classify_tx(tx, 0, tx_idx_usize as u32, treasury_active);
+    let val_atoms = out.value.max(0) as u64;
+    let (script_kind, addr_key) = AddrKey::from_script(out.version, &out.pk_script, network);
+    let utxo = UtxoEntry {
+        value_atoms: val_atoms,
+        height,
+        tree: 0,
+        tx_kind,
+        script_kind,
+        addr_key,
+    };
+    overlay.utxos.insert_fresh((sbss_txid, 0), utxo);
+    if let Some(ak) = addr_key {
+        overlay
+            .addr_utxos
+            .insert_fresh((ak, sbss_txid, 0), val_atoms);
+    }
+    Some((sbss_txid, 0))
+}
+
 /// Schema version stored in `meta["schema_version"]`.
 const SCHEMA_VERSION: u32 = 1;
 const META_KEY_SCHEMA: &str = "schema_version";
@@ -518,20 +635,20 @@ impl ChainStore {
                     }
                 }
 
-                // 2. Index Regular tree (`tree = 0`) first, then Stake tree (`tree = 1`) second.
-                //    This order naturally supports Decred's grandfathered same-block stake spends
-                //    where a stake tx spends output 0 of a regular tx in the same block.
+                // 2. Index Stake tree (`tree = 1`) first, then Regular tree (`tree = 0`) second,
+                //    matching Decred consensus order so regular transactions can spend same-block
+                //    stake outputs (such as `SStxChange`). For the 7 grandfathered historical
+                //    SBSS blocks, pre-seed the exempted regular output 0 before connecting the
+                //    stake tree so the stake spend resolves cleanly.
                 let treasury_active = self.network.is_treasury_active(*height);
-                let (regular_undo, regular_out_atoms, regular_fees_atoms, pow_subsidy_atoms) =
-                    connect_regular_tree(
-                        *height,
-                        block,
-                        reg_txids,
-                        treasury_active,
-                        self.network,
-                        &utxos_tbl,
-                        &mut overlay,
-                    )?;
+                let preseeded_sbss = preseed_sbss_output(
+                    *height,
+                    block,
+                    reg_txids,
+                    treasury_active,
+                    self.network,
+                    &mut overlay,
+                );
 
                 let stake_res = connect_stake_tree(
                     *height,
@@ -542,6 +659,18 @@ impl ChainStore {
                     &utxos_tbl,
                     &mut overlay,
                 )?;
+
+                let (regular_undo, regular_out_atoms, regular_fees_atoms, pow_subsidy_atoms) =
+                    connect_regular_tree(
+                        *height,
+                        block,
+                        reg_txids,
+                        treasury_active,
+                        self.network,
+                        preseeded_sbss,
+                        &utxos_tbl,
+                        &mut overlay,
+                    )?;
 
                 let total_out_atoms = regular_out_atoms.saturating_add(stake_res.total_out_atoms);
                 let total_fees_atoms =
@@ -754,9 +883,9 @@ impl ChainStore {
                 overlay.blocks.remove_blind(h);
                 overlay.height_by_hash.remove_blind(undo.block_hash);
 
-                // Reverse stake tree first, then regular tree second (inverse of connect order).
-                undo_tree_changes(h, &undo.stake_undo, false, &tx_loc_tbl, &mut overlay)?;
+                // Reverse regular tree first, then stake tree second (inverse of connect order).
                 undo_tree_changes(h, &undo.regular_undo, false, &tx_loc_tbl, &mut overlay)?;
+                undo_tree_changes(h, &undo.stake_undo, false, &tx_loc_tbl, &mut overlay)?;
 
                 // Reverse vote tallies.
                 for &(ver, bits) in &undo.votes_cast {
@@ -879,6 +1008,7 @@ impl ChainStore {
                                 &reg_txids,
                                 parent_treasury,
                                 self.network,
+                                None,
                                 &utxos_tbl,
                                 &mut overlay,
                             )?;
@@ -1984,6 +2114,7 @@ fn connect_regular_tree(
     txids: &[[u8; 32]],
     treasury_active: bool,
     network: DcrNetwork,
+    preseeded_sbss: Option<([u8; 32], u32)>,
     utxos_tbl: &Table<OutPointKey<'_>, &[u8]>,
     overlay: &mut BatchOverlay,
 ) -> Result<(TreeUndo, u64, u64, u64)> {
@@ -2036,8 +2167,13 @@ fn connect_regular_tree(
                         *tx_addr_net.entry(ak).or_insert(0) -= utxo.value_atoms as i64;
                     }
                     spent_utxos.push((prev_txid, prev_vout, utxo));
-                } else if inp.value_in > 0 {
-                    tx_in_atoms = tx_in_atoms.saturating_add(inp.value_in as u64);
+                } else {
+                    return Err(DbError::Invariant(format!(
+                        "block {height} regular tx {} input {vin_usize} spends missing UTXO {}:{}",
+                        Hash(txid_bytes),
+                        Hash(prev_txid),
+                        prev_vout
+                    )));
                 }
             }
         }
@@ -2057,21 +2193,23 @@ fn connect_regular_tree(
                 AddrKey::from_script(out.version, &out.pk_script, network);
 
             if is_spendable {
-                let utxo = UtxoEntry {
-                    value_atoms: val_atoms,
-                    height,
-                    tree: TREE,
-                    tx_kind,
-                    script_kind,
-                    addr_key,
-                };
-                overlay.utxos.insert_fresh((txid_bytes, vout), utxo);
                 created_utxos.push((txid_bytes, vout, addr_key));
+                if preseeded_sbss != Some((txid_bytes, vout)) {
+                    let utxo = UtxoEntry {
+                        value_atoms: val_atoms,
+                        height,
+                        tree: TREE,
+                        tx_kind,
+                        script_kind,
+                        addr_key,
+                    };
+                    overlay.utxos.insert_fresh((txid_bytes, vout), utxo);
 
-                if let Some(ak) = addr_key {
-                    overlay
-                        .addr_utxos
-                        .insert_fresh((ak, txid_bytes, vout), val_atoms);
+                    if let Some(ak) = addr_key {
+                        overlay
+                            .addr_utxos
+                            .insert_fresh((ak, txid_bytes, vout), val_atoms);
+                    }
                 }
             }
 
@@ -2256,8 +2394,13 @@ fn connect_stake_tree(
                         *tx_addr_net.entry(ak).or_insert(0) -= utxo.value_atoms as i64;
                     }
                     spent_utxos.push((prev_txid, prev_vout, utxo));
-                } else if inp.value_in > 0 {
-                    tx_in_atoms = tx_in_atoms.saturating_add(inp.value_in as u64);
+                } else {
+                    return Err(DbError::Invariant(format!(
+                        "block {height} stake tx {} input {vin_usize} spends missing UTXO {}:{}",
+                        Hash(txid_bytes),
+                        Hash(prev_txid),
+                        prev_vout
+                    )));
                 }
             }
         }
@@ -2468,11 +2611,13 @@ fn undo_tree_changes(
         }
     }
 
-    // 2. Restore UTXOs spent by this tree (skipping intra-block spends created at `height`
-    //    so rolled-back outputs never reappear as phantom UTXOs).
+    // 2. Restore UTXOs spent by this tree (skipping intra-block spends whose creator is
+    //    also being undone so rolled-back outputs never reappear as phantom UTXOs; when
+    //    disapproving only the regular tree, same-block stake outputs remain active and
+    //    must be restored).
     for (txid, vout, utxo) in &undo.spent_utxos {
         overlay.spent_by.remove_blind((*txid, *vout));
-        if utxo.height == height {
+        if utxo.height == height && (!mark_disapproved || utxo.tree == 0) {
             continue;
         }
         overlay.utxos.insert_any((*txid, *vout), utxo.clone());
@@ -2525,4 +2670,214 @@ fn undo_tree_changes(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod sbss_tests {
+    use dcroxide_chainhash::Hash;
+    use dcroxide_txscript::{
+        OP_0, OP_CHECKSIG, OP_DATA_20, OP_DUP, OP_EQUALVERIFY, OP_HASH160, OP_RETURN, OP_SSTX,
+        OP_SSTXCHANGE, ScriptBuilder,
+    };
+    use dcroxide_wire::{
+        MsgBlock, MsgTx, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX, OutPoint, TX_TREE_REGULAR, TxIn,
+        TxOut, TxSerializeType,
+    };
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn sbss_violation_table_covers_all_seven_grandfathered_blocks() {
+        for height in [
+            1_106_817, 1_106_831, 1_106_837, 1_106_854, 1_106_860, 1_107_195,
+        ] {
+            assert!(sbss_violation_txid(DcrNetwork::Mainnet, height).is_some());
+            assert!(sbss_violation_txid(DcrNetwork::Testnet3, height).is_none());
+        }
+        assert!(sbss_violation_txid(DcrNetwork::Testnet3, 1_980_161).is_some());
+        assert!(sbss_violation_txid(DcrNetwork::Mainnet, 1_980_161).is_none());
+        assert!(sbss_violation_txid(DcrNetwork::Simnet, 1_106_817).is_none());
+    }
+
+    #[test]
+    fn sbss_preseed_connect_and_rollback_leaves_zero_phantom_utxos() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap();
+        let owner = [0x33u8; 20];
+        let mut p2pkh = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+        p2pkh.extend_from_slice(&owner);
+        p2pkh.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+
+        let mut sstx_pk = vec![OP_SSTX];
+        sstx_pk.extend_from_slice(&p2pkh);
+        let mut sstx_chg = vec![OP_SSTXCHANGE];
+        sstx_chg.extend_from_slice(&p2pkh);
+
+        // Regular tx whose output 0 is pre-seeded as an SBSS output.
+        let reg_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: dcroxide_stake::TX_VERSION_TREASURY,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 50_0000_0000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![1, 2, 3, 4],
+            }],
+            tx_out: vec![TxOut {
+                value: 50_0000_0000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let reg_txid = *reg_tx.tx_hash().as_bytes();
+
+        let mut commit_data = Vec::with_capacity(30);
+        commit_data.extend_from_slice(&owner);
+        commit_data.extend_from_slice(&20_0000_0000u64.to_le_bytes());
+        commit_data.extend_from_slice(&0u16.to_le_bytes());
+        let commit_script = ScriptBuilder::new()
+            .add_op(OP_RETURN)
+            .add_data(&commit_data)
+            .script()
+            .unwrap();
+
+        let stake_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash(reg_txid),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 50_0000_0000,
+                block_height: 1_106_817,
+                block_index: 0,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 20_0000_0000,
+                    version: 0,
+                    pk_script: sstx_pk,
+                },
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: commit_script,
+                },
+                TxOut {
+                    value: 29_9900_0000,
+                    version: 0,
+                    pk_script: sstx_chg,
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let stake_txid = *stake_tx.tx_hash().as_bytes();
+
+        let mut header = DcrNetwork::Mainnet.params().genesis_block.header;
+        header.height = 1_106_817;
+        let blk = MsgBlock {
+            header,
+            transactions: vec![reg_tx],
+            stransactions: vec![stake_tx],
+        };
+
+        let txn = store.db.begin_write().unwrap();
+        {
+            let utxos_tbl = txn.open_table(UTXOS).unwrap();
+            let tx_loc_tbl = txn.open_table(TX_LOC).unwrap();
+            let mut overlay = BatchOverlay::default();
+
+            // Pre-seed (reg_txid, 0) as if it were the grandfathered SBSS output.
+            let (_, addr_key) = AddrKey::from_script(0, &p2pkh, DcrNetwork::Mainnet);
+            overlay.utxos.insert_fresh(
+                (reg_txid, 0),
+                UtxoEntry {
+                    value_atoms: 50_0000_0000,
+                    height: 1_106_817,
+                    tree: 0,
+                    tx_kind: TxKind::Coinbase,
+                    script_kind: crate::types::ScriptKind::P2pkhEcdsa,
+                    addr_key,
+                },
+            );
+            if let Some(ak) = addr_key {
+                overlay
+                    .addr_utxos
+                    .insert_fresh((ak, reg_txid, 0), 50_0000_0000);
+            }
+
+            let stake_res = connect_stake_tree(
+                1_106_817,
+                &blk,
+                &[stake_txid],
+                true,
+                DcrNetwork::Mainnet,
+                &utxos_tbl,
+                &mut overlay,
+            )
+            .unwrap();
+            let (reg_undo, _, _, _) = connect_regular_tree(
+                1_106_817,
+                &blk,
+                &[reg_txid],
+                true,
+                DcrNetwork::Mainnet,
+                Some((reg_txid, 0)),
+                &utxos_tbl,
+                &mut overlay,
+            )
+            .unwrap();
+
+            // Pre-seeded regular output must remain spent (not resurrected by connect_regular_tree).
+            assert!(
+                overlay
+                    .utxos
+                    .get((reg_txid, 0), |_| Ok(None))
+                    .unwrap()
+                    .is_none()
+            );
+
+            // Roll back regular first, then stake second: zero UTXOs should remain.
+            undo_tree_changes(1_106_817, &reg_undo, false, &tx_loc_tbl, &mut overlay).unwrap();
+            undo_tree_changes(1_106_817, &stake_res.undo, false, &tx_loc_tbl, &mut overlay)
+                .unwrap();
+
+            assert!(
+                overlay
+                    .utxos
+                    .get((reg_txid, 0), |_| Ok(None))
+                    .unwrap()
+                    .is_none(),
+                "SBSS rollback must not leave phantom regular output"
+            );
+            assert!(
+                overlay
+                    .utxos
+                    .get((stake_txid, 0), |_| Ok(None))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                overlay
+                    .utxos
+                    .get((stake_txid, 2), |_| Ok(None))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
 }

@@ -1,6 +1,6 @@
 //! Lock-free live unconfirmed Decred mempool tracking regular and stake transactions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,10 @@ use serde::Serialize;
 const MAX_MEMPOOL_TXS: usize = 5_000;
 /// Maximum aggregate serialized transaction bytes retained in memory (`64 MiB`).
 pub const MAX_MEMPOOL_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum orphan transactions buffered while waiting for an out-of-order 0-conf parent.
+const MAX_ORPHAN_TXS: usize = 128;
+/// Maximum aggregate bytes retained in the orphan buffer (`4 MiB`).
+const MAX_ORPHAN_BYTES: usize = 4 * 1024 * 1024;
 
 fn standard_verify_flags(kind: TxKind) -> ScriptFlags {
     let base = ScriptFlags::DISCOURAGE_UPGRADABLE_NOPS
@@ -287,10 +291,112 @@ pub struct MempoolSnapshot {
     pub txs: Vec<MempoolSummary>,
 }
 
+struct OrphanEntry {
+    tx: MsgTx,
+    size: usize,
+    first_seen: u64,
+    missing_parents: Vec<Hash>,
+}
+
 #[derive(Default)]
 struct MempoolState {
     entries: HashMap<Hash, Arc<MempoolEntry>>,
+    spent_outpoints: HashMap<(Hash, u32), Hash>,
+    by_age: BTreeSet<(u64, Hash)>,
     total_bytes: usize,
+    orphans: HashMap<Hash, OrphanEntry>,
+    orphans_by_parent: HashMap<Hash, Vec<Hash>>,
+    orphan_order: VecDeque<Hash>,
+    orphan_bytes: usize,
+}
+
+impl MempoolState {
+    fn insert_entry(&mut self, entry: Arc<MempoolEntry>) {
+        let txid = entry.txid;
+        for (vin_idx, inp) in entry.tx.tx_in.iter().enumerate() {
+            let op = &inp.previous_out_point;
+            let is_null = op.hash == Hash::ZERO && op.index == u32::MAX;
+            if is_null || (entry.tx_kind == TxKind::Vote && vin_idx == 0) {
+                continue;
+            }
+            self.spent_outpoints.insert((op.hash, op.index), txid);
+        }
+        self.by_age.insert((entry.first_seen, txid));
+        self.total_bytes = self.total_bytes.saturating_add(entry.size);
+        self.entries.insert(txid, entry);
+    }
+
+    fn remove_entry(&mut self, txid: &Hash) -> Option<Arc<MempoolEntry>> {
+        let removed = self.entries.remove(txid)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.size);
+        self.by_age.remove(&(removed.first_seen, *txid));
+        for inp in &removed.tx.tx_in {
+            let key = (inp.previous_out_point.hash, inp.previous_out_point.index);
+            if self.spent_outpoints.get(&key) == Some(txid) {
+                self.spent_outpoints.remove(&key);
+            }
+        }
+        Some(removed)
+    }
+
+    fn remove_orphan(&mut self, txid: &Hash) -> Option<OrphanEntry> {
+        let removed = self.orphans.remove(txid)?;
+        self.orphan_bytes = self.orphan_bytes.saturating_sub(removed.size);
+        for parent in &removed.missing_parents {
+            if let Some(list) = self.orphans_by_parent.get_mut(parent) {
+                list.retain(|h| h != txid);
+                if list.is_empty() {
+                    self.orphans_by_parent.remove(parent);
+                }
+            }
+        }
+        Some(removed)
+    }
+
+    fn insert_orphan(&mut self, txid: Hash, tx: MsgTx, size: usize, missing_parents: Vec<Hash>) {
+        if self.orphans.contains_key(&txid) || size > MAX_ORPHAN_BYTES {
+            return;
+        }
+        while !self.orphans.is_empty()
+            && (self.orphans.len() >= MAX_ORPHAN_TXS
+                || self.orphan_bytes.saturating_add(size) > MAX_ORPHAN_BYTES)
+        {
+            let Some(oldest) = self.orphan_order.pop_front() else {
+                break;
+            };
+            let _ = self.remove_orphan(&oldest);
+        }
+        let first_seen = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for &parent in &missing_parents {
+            self.orphans_by_parent.entry(parent).or_default().push(txid);
+        }
+        self.orphan_bytes = self.orphan_bytes.saturating_add(size);
+        self.orphan_order.push_back(txid);
+        self.orphans.insert(
+            txid,
+            OrphanEntry {
+                tx,
+                size,
+                first_seen,
+                missing_parents,
+            },
+        );
+    }
+
+    fn take_orphans_for_parent(&mut self, parent: &Hash) -> Vec<MsgTx> {
+        let Some(child_ids) = self.orphans_by_parent.remove(parent) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(child_ids.len());
+        for child_id in child_ids {
+            if let Some(entry) = self.remove_orphan(&child_id) {
+                out.push(entry.tx);
+            }
+        }
+        out
+    }
 }
 
 /// Thread-safe bounded live mempool.
@@ -332,20 +438,50 @@ impl Mempool {
         let Ok(guard) = self.inner.read() else {
             return false;
         };
-        guard.entries.values().any(|entry| {
-            entry.txid != *ignore_txid
-                && entry.tx.tx_in.iter().any(|inp| {
-                    inp.previous_out_point.hash == *prev_txid
-                        && inp.previous_out_point.index == prev_vout
-                })
-        })
+        guard
+            .spent_outpoints
+            .get(&(*prev_txid, prev_vout))
+            .is_some_and(|spender| spender != ignore_txid)
     }
 
-    /// Inserts an unconfirmed transaction if sane and not already tracked, resolving input values
-    /// from `store` (falling back to Decred's witness `value_in` for unconfirmed parent chains)
-    /// and verifying input scripts whenever the referenced prevout is available.
+    /// Inserts an unconfirmed transaction if sane, inputs resolve to active UTXOs in `store`
+    /// or `self`, and input scripts pass verification. Transactions referencing missing
+    /// unconfirmed parents are buffered in a bounded orphan pool and promoted automatically
+    /// once their parent arrives.
     pub fn insert(&self, tx: MsgTx, store: &ChainStore) -> Option<Arc<MempoolEntry>> {
-        self.insert_inner(tx, store, false)
+        let inserted = self.insert_with_orphans(tx, store);
+        inserted.into_iter().next()
+    }
+
+    /// Inserts an unconfirmed transaction and returns it along with any buffered orphan
+    /// children unlocked by its arrival.
+    pub fn insert_with_orphans(&self, tx: MsgTx, store: &ChainStore) -> Vec<Arc<MempoolEntry>> {
+        let mut accepted = Vec::new();
+        let Some(first) = self.insert_inner(tx, store, false) else {
+            return accepted;
+        };
+        let mut queue = VecDeque::new();
+        queue.push_back(first.txid);
+        accepted.push(first);
+
+        while let Some(parent_txid) = queue.pop_front() {
+            if accepted.len() > MAX_ORPHAN_TXS {
+                break;
+            }
+            let children = {
+                let Ok(mut guard) = self.inner.write() else {
+                    break;
+                };
+                guard.take_orphans_for_parent(&parent_txid)
+            };
+            for child_tx in children {
+                if let Some(child_entry) = self.insert_inner(child_tx, store, false) {
+                    queue.push_back(child_entry.txid);
+                    accepted.push(child_entry);
+                }
+            }
+        }
+        accepted
     }
 
     /// Inserts or replaces an already-validated unconfirmed transaction in the mempool.
@@ -379,6 +515,8 @@ impl Mempool {
             .iter()
             .fold(0u64, |acc, o| acc.saturating_add(o.value.max(0) as u64));
 
+        let mut missing_parents: Vec<Hash> = Vec::new();
+        let mut verified_inputs = 0usize;
         let total_in_atoms = match tx_kind {
             TxKind::Coinbase | TxKind::TreasuryBase => total_out_atoms,
             TxKind::TreasurySpend => tx.tx_in.first().map_or(0, |i| i.value_in.max(0) as u64),
@@ -390,29 +528,39 @@ impl Mempool {
                         continue;
                     }
                     let op = &inp.previous_out_point;
+                    if !replace_existing
+                        && self.is_outpoint_spent_by_other(&op.hash, op.index, &txid)
+                    {
+                        return None;
+                    }
                     if let Ok(Some(utxo)) = store.get_utxo(&op.hash, op.index) {
-                        if let Ok(Some((loc, prev_tx))) = store.read_tx(&op.hash) {
-                            if loc.disapproved {
-                                return None;
-                            }
-                            let prev_out = prev_tx.tx_out.get(op.index as usize)?;
-                            if !replace_existing
-                                && verify_input_script(
-                                    &tx,
-                                    &txid,
-                                    vin_idx,
-                                    prev_out.version,
-                                    &prev_out.pk_script,
-                                    flags,
-                                )
-                                .is_err()
-                            {
-                                return None;
-                            }
+                        let Ok(Some((loc, prev_tx))) = store.read_tx(&op.hash) else {
+                            return None;
+                        };
+                        if loc.disapproved {
+                            return None;
+                        }
+                        let prev_out = prev_tx.tx_out.get(op.index as usize)?;
+                        if !replace_existing
+                            && verify_input_script(
+                                &tx,
+                                &txid,
+                                vin_idx,
+                                prev_out.version,
+                                &prev_out.pk_script,
+                                flags,
+                            )
+                            .is_err()
+                        {
+                            return None;
                         }
                         sum = sum.saturating_add(utxo.value_atoms);
+                        verified_inputs += 1;
                     } else if let Some(parent_mp) = self.get(&op.hash) {
                         let prev_out = parent_mp.tx.tx_out.get(op.index as usize)?;
+                        if is_unspendable(prev_out.value, &prev_out.pk_script) {
+                            return None;
+                        }
                         if !replace_existing
                             && verify_input_script(
                                 &tx,
@@ -427,13 +575,39 @@ impl Mempool {
                             return None;
                         }
                         sum = sum.saturating_add(prev_out.value.max(0) as u64);
-                    } else if inp.value_in > 0 {
-                        sum = sum.saturating_add(inp.value_in as u64);
+                        verified_inputs += 1;
+                    } else {
+                        // If the parent is already confirmed (and not disapproved) in `store`,
+                        // this outpoint is already spent or invalid — reject instead of buffering.
+                        if let Ok(Some(loc)) = store.get_tx_loc(&op.hash)
+                            && !loc.disapproved
+                        {
+                            return None;
+                        }
+                        if !missing_parents.contains(&op.hash) {
+                            missing_parents.push(op.hash);
+                        }
                     }
                 }
                 sum
             }
         };
+
+        if !missing_parents.is_empty() {
+            if !replace_existing && let Ok(mut guard) = self.inner.write() {
+                guard.insert_orphan(txid, tx, size, missing_parents);
+            }
+            return None;
+        }
+
+        if tx_kind != TxKind::TreasurySpend {
+            if verified_inputs == 0 {
+                return None;
+            }
+            if tx_kind != TxKind::Vote && total_in_atoms < total_out_atoms {
+                return None;
+            }
+        }
 
         let fee_atoms = if matches!(
             tx_kind,
@@ -462,33 +636,39 @@ impl Mempool {
         let Ok(mut guard) = self.inner.write() else {
             return None;
         };
-        if let Some(existing) = guard.entries.get(&txid) {
+        if guard.entries.contains_key(&txid) {
             if !replace_existing {
                 return None;
             }
-            guard.total_bytes = guard.total_bytes.saturating_sub(existing.size);
-            guard.entries.remove(&txid);
+            guard.remove_entry(&txid);
+        }
+        // Re-check for a concurrent double-spend under the write lock.
+        if !replace_existing {
+            for (vin_idx, inp) in entry.tx.tx_in.iter().enumerate() {
+                let op = &inp.previous_out_point;
+                let is_null = op.hash == Hash::ZERO && op.index == u32::MAX;
+                if is_null || (tx_kind == TxKind::Vote && vin_idx == 0) {
+                    continue;
+                }
+                if guard
+                    .spent_outpoints
+                    .get(&(op.hash, op.index))
+                    .is_some_and(|spender| spender != &txid)
+                {
+                    return None;
+                }
+            }
         }
         while !guard.entries.is_empty()
             && (guard.entries.len() >= self.max_txs
                 || guard.total_bytes.saturating_add(size) > self.max_bytes)
         {
-            let Some(oldest_key) = guard
-                .entries
-                .iter()
-                .min_by(|(ka, ea), (kb, eb)| {
-                    ea.first_seen.cmp(&eb.first_seen).then_with(|| ka.cmp(kb))
-                })
-                .map(|(k, _)| *k)
-            else {
+            let Some(&(_, oldest_key)) = guard.by_age.first() else {
                 break;
             };
-            if let Some(removed) = guard.entries.remove(&oldest_key) {
-                guard.total_bytes = guard.total_bytes.saturating_sub(removed.size);
-            }
+            guard.remove_entry(&oldest_key);
         }
-        guard.total_bytes = guard.total_bytes.saturating_add(size);
-        guard.entries.insert(txid, Arc::clone(&entry));
+        guard.insert_entry(Arc::clone(&entry));
         Some(entry)
     }
 
@@ -517,10 +697,10 @@ impl Mempool {
         };
         let mut removed = 0usize;
         for id in txids {
-            if let Some(entry) = guard.entries.remove(id) {
-                guard.total_bytes = guard.total_bytes.saturating_sub(entry.size);
+            if guard.remove_entry(id).is_some() {
                 removed += 1;
             }
+            let _ = guard.remove_orphan(id);
         }
         removed
     }
@@ -534,13 +714,33 @@ impl Mempool {
         let Ok(mut guard) = self.inner.write() else {
             return 0;
         };
-        let before = guard.entries.len();
-        guard.entries.retain(|_, e| e.first_seen >= cutoff);
-        guard.total_bytes = guard
-            .entries
-            .values()
-            .fold(0usize, |acc, e| acc.saturating_add(e.size));
-        before.saturating_sub(guard.entries.len())
+        let expired: Vec<Hash> = guard
+            .by_age
+            .iter()
+            .take_while(|&&(ts, _)| ts < cutoff)
+            .map(|&(_, id)| id)
+            .collect();
+        let mut removed = 0usize;
+        for id in expired {
+            if guard.remove_entry(&id).is_some() {
+                removed += 1;
+            }
+        }
+        let expired_orphans: Vec<Hash> = guard
+            .orphans
+            .iter()
+            .filter_map(|(&id, e)| (e.first_seen < cutoff).then_some(id))
+            .collect();
+        for id in expired_orphans {
+            let _ = guard.remove_orphan(&id);
+        }
+        let MempoolState {
+            orphans,
+            orphan_order,
+            ..
+        } = &mut *guard;
+        orphan_order.retain(|id| orphans.contains_key(id));
+        removed
     }
 
     /// Builds a sorted [`MempoolSnapshot`] (newest-first).

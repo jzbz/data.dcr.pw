@@ -314,10 +314,63 @@ mod tests {
         assert_eq!(addrs[1].to_string(), "[2001:4860:4860::8888]:9108");
     }
 
+    /// Connects genesis + a height-1 coinbase paying `output_values` to `OP_TRUE` (`0x51`)
+    /// so tests can construct consensus-valid transactions spending real confirmed UTXOs.
+    fn seed_confirmed_utxos(store: &ChainStore, output_values: &[i64]) -> (Hash, MsgBlock) {
+        let network = store.network();
+        let genesis = &network.params().genesis_block;
+        let total_val: i64 = output_values.iter().copied().sum();
+        let cb = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: dcroxide_stake::TX_VERSION_TREASURY,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: total_val,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x01, 0x01, 0x02, 0x03],
+            }],
+            tx_out: output_values
+                .iter()
+                .map(|&val| TxOut {
+                    value: val,
+                    version: 0,
+                    pk_script: vec![0x51],
+                })
+                .collect(),
+            lock_time: 0,
+            expiry: 0,
+        };
+        let cb_txid = cb.tx_hash();
+        let blk1 = mine_simnet_block(
+            genesis.block_hash(),
+            1,
+            genesis.header.timestamp + 60,
+            vec![cb],
+            Vec::new(),
+        );
+        ensure_genesis_header(store).unwrap();
+        let genesis_work = block_work_from_bits(genesis.header.bits);
+        let work1 = add_u256_be(genesis_work, block_work_from_bits(blk1.header.bits));
+        store
+            .put_headers_batch(&[(1, header_meta_from_wire(&blk1.header, network, work1))])
+            .unwrap();
+        store
+            .connect_blocks_batch(&[(0, genesis), (1, &blk1)])
+            .unwrap();
+        (cb_txid, blk1)
+    }
+
     #[test]
     fn mempool_insert_snapshot_and_eviction() {
         let dir = tempdir().unwrap();
         let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        let (cb_txid, _) = seed_confirmed_utxos(&store, &[500_000_000]);
         let mp = Mempool::new();
 
         let tx = MsgTx {
@@ -325,15 +378,15 @@ mod tests {
             version: 1,
             tx_in: vec![TxIn {
                 previous_out_point: OutPoint {
-                    hash: Hash([0x11; 32]),
+                    hash: cb_txid,
                     index: 0,
                     tree: 0,
                 },
                 sequence: u32::MAX,
                 value_in: 500_000_000,
-                block_height: 0,
-                block_index: u32::MAX,
-                signature_script: vec![0x51],
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
             }],
             tx_out: vec![TxOut {
                 value: 499_990_000,
@@ -354,6 +407,104 @@ mod tests {
 
         assert_eq!(mp.evict_confirmed(&[txid]), 1);
         assert!(!mp.contains(&txid));
+    }
+
+    #[test]
+    fn mempool_rejects_unknown_inputs_and_resolves_out_of_order_orphans() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        let (cb_txid, _) = seed_confirmed_utxos(&store, &[500_000_000]);
+        let mp = Mempool::new();
+
+        // Bogus tx spending an unknown nonexistent UTXO is NOT admitted into mempool.
+        let bogus = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x99; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 99_990_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let bogus_id = bogus.tx_hash();
+        assert!(mp.insert(bogus, &store).is_none());
+        assert!(!mp.contains(&bogus_id));
+
+        // 0-conf parent -> child pair arriving child-first resolves when parent arrives.
+        let parent = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb_txid,
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 500_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 499_990_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let parent_id = parent.tx_hash();
+        let child = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: parent_id,
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 499_990_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 499_980_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let child_id = child.tx_hash();
+
+        // Child arrives first -> buffered as orphan, not yet in active mempool.
+        assert!(mp.insert_with_orphans(child, &store).is_empty());
+        assert!(!mp.contains(&child_id));
+
+        // Parent arrives -> both parent and orphan child are admitted together.
+        let admitted = mp.insert_with_orphans(parent, &store);
+        assert_eq!(admitted.len(), 2);
+        assert_eq!(admitted[0].txid, parent_id);
+        assert_eq!(admitted[1].txid, child_id);
+        assert!(mp.contains(&parent_id));
+        assert!(mp.contains(&child_id));
     }
 
     #[test]
@@ -446,34 +597,38 @@ mod tests {
         );
 
         // 4. Byte-budget cap evicts older entries so total_bytes never exceeds max_bytes.
-        let mk_tx = |tag: u8| MsgTx {
+        let dir_sim = tempdir().unwrap();
+        let sim_store =
+            ChainStore::open(dir_sim.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        let (cb_txid, _) = seed_confirmed_utxos(&sim_store, &[100_000, 100_000, 100_000]);
+        let mk_tx = |vout: u32| MsgTx {
             ser_type: dcroxide_wire::TxSerializeType::Full,
             version: 1,
             tx_in: vec![TxIn {
                 previous_out_point: OutPoint {
-                    hash: Hash([tag; 32]),
-                    index: 0,
+                    hash: cb_txid,
+                    index: vout,
                     tree: 0,
                 },
                 sequence: u32::MAX,
                 value_in: 100_000,
-                block_height: 0,
-                block_index: u32::MAX,
-                signature_script: vec![0x51; 64],
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
             }],
             tx_out: vec![TxOut {
                 value: 90_000,
                 version: 0,
                 pk_script: vec![0x51],
             }],
-            lock_time: 0,
+            lock_time: vout,
             expiry: 0,
         };
-        let sample_size = mk_tx(1).serialize_size();
+        let sample_size = mk_tx(0).serialize_size();
         let capped = Mempool::with_limits(5_000, sample_size * 2 + 10);
-        assert!(capped.insert(mk_tx(1), &store).is_some());
-        assert!(capped.insert(mk_tx(2), &store).is_some());
-        assert!(capped.insert(mk_tx(3), &store).is_some());
+        assert!(capped.insert(mk_tx(0), &sim_store).is_some());
+        assert!(capped.insert(mk_tx(1), &sim_store).is_some());
+        assert!(capped.insert(mk_tx(2), &sim_store).is_some());
         let snap = capped.snapshot();
         assert_eq!(snap.tx_count, 2);
         assert!(snap.total_bytes <= sample_size * 2 + 10);
@@ -553,11 +708,11 @@ mod tests {
         let network = DcrNetwork::Simnet;
         let net = network.currency_net();
         let store = Arc::new(ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap());
-        let genesis = &network.params().genesis_block;
+        let (cb1_txid, blk1) = seed_confirmed_utxos(&store, &[100_000_000]);
 
-        let coinbase = MsgTx {
+        let coinbase2 = MsgTx {
             ser_type: dcroxide_wire::TxSerializeType::Full,
-            version: 1,
+            version: dcroxide_stake::TX_VERSION_TREASURY,
             tx_in: vec![TxIn {
                 previous_out_point: OutPoint {
                     hash: Hash::ZERO,
@@ -568,7 +723,7 @@ mod tests {
                 value_in: 3_000_000_000,
                 block_height: 0,
                 block_index: u32::MAX,
-                signature_script: vec![0x01, 0x01, 0x02, 0x03],
+                signature_script: vec![0x01, 0x02, 0x02, 0x03],
             }],
             tx_out: vec![TxOut {
                 value: 3_000_000_000,
@@ -583,15 +738,15 @@ mod tests {
             version: 1,
             tx_in: vec![TxIn {
                 previous_out_point: OutPoint {
-                    hash: Hash([0x55; 32]),
+                    hash: cb1_txid,
                     index: 0,
                     tree: 0,
                 },
                 sequence: u32::MAX,
                 value_in: 100_000_000,
-                block_height: 0,
-                block_index: u32::MAX,
-                signature_script: vec![0x51],
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
             }],
             tx_out: vec![TxOut {
                 value: 99_990_000,
@@ -602,11 +757,11 @@ mod tests {
             expiry: 0,
         };
         let extra_txid = extra_tx.tx_hash();
-        let blk1 = mine_simnet_block(
-            genesis.block_hash(),
-            1,
-            genesis.header.timestamp + 60,
-            vec![coinbase, extra_tx.clone()],
+        let blk2 = mine_simnet_block(
+            blk1.block_hash(),
+            2,
+            blk1.header.timestamp + 60,
+            vec![coinbase2, extra_tx.clone()],
             Vec::new(),
         );
 
@@ -616,11 +771,11 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = listener.local_addr().unwrap();
-        let blk1_clone = blk1.clone();
+        let blk2_clone = blk2.clone();
 
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
-                let b1 = blk1_clone.clone();
+                let b2 = blk2_clone.clone();
                 tokio::spawn(async move {
                     let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
                         return;
@@ -633,7 +788,7 @@ mod tests {
                         addr_me: NetAddress::default(),
                         nonce: v.nonce.wrapping_add(1),
                         user_agent: "/mock-dcrd:2.0.0/".into(),
-                        last_block: 1,
+                        last_block: 2,
                         disable_relay_tx: false,
                     });
                     write_wire_msg(&mut sock, &reply_ver, net).await;
@@ -647,7 +802,7 @@ mod tests {
                                     Vec::new()
                                 } else {
                                     sent_headers = true;
-                                    vec![b1.header]
+                                    vec![b2.header]
                                 };
                                 write_wire_msg(
                                     &mut sock,
@@ -658,8 +813,8 @@ mod tests {
                             }
                             Message::GetData(gd) => {
                                 for item in gd.inv_list {
-                                    if item.hash == b1.block_hash() {
-                                        write_wire_msg(&mut sock, &Message::Block(b1.clone()), net)
+                                    if item.hash == b2.block_hash() {
+                                        write_wire_msg(&mut sock, &Message::Block(b2.clone()), net)
                                             .await;
                                     }
                                 }
@@ -681,8 +836,8 @@ mod tests {
         let (_stop_tx, stop_rx) = watch::channel(false);
         let snap = engine.sync_once(&stop_rx).await.unwrap();
 
-        assert_eq!(snap.header_height, 1);
-        assert_eq!(snap.indexed_height, 1);
+        assert_eq!(snap.header_height, 2);
+        assert_eq!(snap.indexed_height, 2);
         assert!(
             !mempool.contains(&extra_txid),
             "confirmed tx must be evicted from mempool"
@@ -1132,8 +1287,7 @@ mod tests {
         let network = DcrNetwork::Simnet;
         let net = network.currency_net();
         let store = Arc::new(ChainStore::open(dir.path(), network, 16 * 1024 * 1024).unwrap());
-        crate::ensure_genesis_header(&store).unwrap();
-        crate::ensure_genesis_block(&store).unwrap();
+        let (cb_txid, _) = seed_confirmed_utxos(&store, &[100_000, 200_000]);
 
         let genesis = &network.params().genesis_block;
         let indexed_txid = genesis.transactions[0].tx_hash();
@@ -1144,15 +1298,15 @@ mod tests {
             version: 1,
             tx_in: vec![TxIn {
                 previous_out_point: OutPoint {
-                    hash: Hash([0x31; 32]),
+                    hash: cb_txid,
                     index: 0,
                     tree: 0,
                 },
                 sequence: u32::MAX,
                 value_in: 100_000,
-                block_height: 0,
-                block_index: u32::MAX,
-                signature_script: vec![0x51],
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
             }],
             tx_out: vec![TxOut {
                 value: 90_000,
@@ -1171,15 +1325,15 @@ mod tests {
             version: 1,
             tx_in: vec![TxIn {
                 previous_out_point: OutPoint {
-                    hash: Hash([0x52; 32]),
-                    index: 0,
+                    hash: cb_txid,
+                    index: 1,
                     tree: 0,
                 },
                 sequence: u32::MAX,
                 value_in: 200_000,
-                block_height: 0,
-                block_index: u32::MAX,
-                signature_script: vec![0x51],
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
             }],
             tx_out: vec![TxOut {
                 value: 190_000,

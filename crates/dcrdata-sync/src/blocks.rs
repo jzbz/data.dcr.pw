@@ -348,6 +348,112 @@ pub async fn sync_blocks_to_height(
     .await
 }
 
+/// Number of headers loaded per lazy window during block sync so IBD does not
+/// materialize the entire chain's header hashes upfront.
+const HEADER_PREFETCH_WINDOW: u32 = 2_048;
+
+struct LazyChunkQueue {
+    store: Arc<ChainStore>,
+    requeued: VecDeque<Vec<(u32, Hash)>>,
+    prefetched: VecDeque<Vec<(u32, Hash)>>,
+    next_load_height: u32,
+    target_height: u32,
+    chunk_size: usize,
+}
+
+impl LazyChunkQueue {
+    fn new(
+        store: Arc<ChainStore>,
+        start_height: u32,
+        target_height: u32,
+        chunk_size: usize,
+    ) -> Result<Self> {
+        let mut q = Self {
+            store,
+            requeued: VecDeque::new(),
+            prefetched: VecDeque::new(),
+            next_load_height: start_height,
+            target_height,
+            chunk_size: chunk_size.max(1),
+        };
+        q.refill_if_needed()?;
+        Ok(q)
+    }
+
+    fn refill_if_needed(&mut self) -> Result<()> {
+        if !self.prefetched.is_empty() || self.next_load_height > self.target_height {
+            return Ok(());
+        }
+        let end = self
+            .next_load_height
+            .saturating_add(HEADER_PREFETCH_WINDOW.saturating_sub(1))
+            .min(self.target_height);
+        let header_hashes = self.store.list_header_hashes(self.next_load_height, end)?;
+        let mut header_iter = header_hashes.into_iter();
+        let mut cur_chunk = Vec::with_capacity(self.chunk_size);
+        for expected in self.next_load_height..=end {
+            let Some((h, hash)) = header_iter.next() else {
+                return Err(SyncError::Protocol(format!(
+                    "missing header at height {expected} during block sync"
+                )));
+            };
+            if h != expected {
+                return Err(SyncError::Protocol(format!(
+                    "missing header at height {expected} during block sync"
+                )));
+            }
+            cur_chunk.push((h, hash));
+            if cur_chunk.len() >= self.chunk_size {
+                self.prefetched.push_back(std::mem::take(&mut cur_chunk));
+                cur_chunk = Vec::with_capacity(self.chunk_size);
+            }
+        }
+        if !cur_chunk.is_empty() {
+            self.prefetched.push_back(cur_chunk);
+        }
+        self.next_load_height = end.saturating_add(1);
+        Ok(())
+    }
+
+    fn peek_front_height(&mut self) -> Option<u32> {
+        if let Some(h) = self
+            .requeued
+            .front()
+            .and_then(|c| c.first())
+            .map(|&(h, _)| h)
+        {
+            return Some(h);
+        }
+        if self.prefetched.is_empty()
+            && self.next_load_height <= self.target_height
+            && self.refill_if_needed().is_err()
+        {
+            return None;
+        }
+        self.prefetched
+            .front()
+            .and_then(|c| c.first())
+            .map(|&(h, _)| h)
+    }
+
+    fn pop_front(&mut self) -> Option<Vec<(u32, Hash)>> {
+        if let Some(c) = self.requeued.pop_front() {
+            return Some(c);
+        }
+        if self.prefetched.is_empty()
+            && self.next_load_height <= self.target_height
+            && self.refill_if_needed().is_err()
+        {
+            return None;
+        }
+        self.prefetched.pop_front()
+    }
+
+    fn requeue(&mut self, chunk: Vec<(u32, Hash)>) {
+        requeue_chunk_sorted(&mut self.requeued, chunk);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_blocks_to_height_with_hooks(
     store: Arc<ChainStore>,
@@ -371,39 +477,21 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
         return Err(SyncError::NoPeers);
     }
 
-    let header_hashes = store.list_header_hashes(start_height, target_height)?;
-    let mut header_iter = header_hashes.into_iter();
-    let mut chunks: VecDeque<Vec<(u32, Hash)>> = VecDeque::new();
-    let mut cur_chunk = Vec::with_capacity(cfg.chunk_size);
-    for expected in start_height..=target_height {
-        let Some((h, hash)) = header_iter.next() else {
-            return Err(SyncError::Protocol(format!(
-                "missing header at height {expected} during block sync"
-            )));
-        };
-        if h != expected {
-            return Err(SyncError::Protocol(format!(
-                "missing header at height {expected} during block sync"
-            )));
-        }
-        cur_chunk.push((h, hash));
-        if cur_chunk.len() >= cfg.chunk_size {
-            chunks.push_back(std::mem::take(&mut cur_chunk));
-            cur_chunk = Vec::with_capacity(cfg.chunk_size);
-        }
-    }
-    if !cur_chunk.is_empty() {
-        chunks.push_back(cur_chunk);
-    }
+    let chunk_queue = LazyChunkQueue::new(
+        Arc::clone(&store),
+        start_height,
+        target_height,
+        cfg.chunk_size,
+    )?;
 
     let total_needed = target_height - start_height + 1;
-    let total_chunks = chunks.len();
+    let total_chunks = (total_needed as usize).div_ceil(cfg.chunk_size.max(1));
     let worker_count = cfg.workers.min(candidates.len()).max(1);
     info!(
         "downloading {total_needed} blocks ({start_height}..={target_height}) across {worker_count} workers ({total_chunks} chunks)"
     );
 
-    let queue = Arc::new(Mutex::new(chunks));
+    let queue: ChunkQueue = Arc::new(Mutex::new(chunk_queue));
     let buffered_count = Arc::new(AtomicUsize::new(0));
     let batch_window = u32::try_from(cfg.ibd_batch_size.max(1)).unwrap_or(512);
     let commit_horizon = Arc::new(AtomicU32::new(start_height.saturating_add(batch_window)));
@@ -605,7 +693,7 @@ fn build_live_events(committed: &[(u32, MsgBlock)]) -> Vec<LiveEvent> {
     }
 }
 
-type ChunkQueue = Arc<Mutex<VecDeque<Vec<(u32, Hash)>>>>;
+type ChunkQueue = Arc<Mutex<LazyChunkQueue>>;
 
 fn requeue_chunk_sorted(q: &mut VecDeque<Vec<(u32, Hash)>>, chunk: Vec<(u32, Hash)>) {
     let Some(&(start_h, _)) = chunk.first() else {
@@ -646,10 +734,7 @@ async fn download_worker(
         let chunk_opt = {
             let mut q = queue.lock().await;
             let horizon = commit_horizon.load(Ordering::Acquire);
-            let front_needed_for_commit = q
-                .front()
-                .and_then(|c| c.first())
-                .is_some_and(|&(h, _)| h < horizon);
+            let front_needed_for_commit = q.peek_front_height().is_some_and(|h| h < horizon);
             if !front_needed_for_commit && buffered_count.load(Ordering::Relaxed) >= max_buffered {
                 drop(q);
                 tokio::select! {
@@ -671,7 +756,7 @@ async fn download_worker(
             for _ in 0..candidates.len() {
                 if *stop_rx.borrow_and_update() {
                     let mut q = queue.lock().await;
-                    requeue_chunk_sorted(&mut q, chunk);
+                    q.requeue(chunk);
                     return;
                 }
                 let addr = candidates[peer_idx % candidates.len()];
@@ -680,7 +765,7 @@ async fn download_worker(
                     biased;
                     () = crate::wait_for_shutdown(&mut stop_rx) => {
                         let mut q = queue.lock().await;
-                        requeue_chunk_sorted(&mut q, chunk);
+                        q.requeue(chunk);
                         return;
                     }
                     res = connect_peer(addr, network, 0, peer_timeout) => res,
@@ -705,7 +790,7 @@ async fn download_worker(
                 consecutive_failures += 1;
                 {
                     let mut q = queue.lock().await;
-                    requeue_chunk_sorted(&mut q, chunk);
+                    q.requeue(chunk);
                 }
                 if consecutive_failures >= 3 {
                     warn!("worker {worker_id} could not connect to any full peer, exiting");
@@ -722,7 +807,7 @@ async fn download_worker(
 
         let Some(conn) = conn_opt.as_mut() else {
             let mut q = queue.lock().await;
-            requeue_chunk_sorted(&mut q, chunk);
+            q.requeue(chunk);
             continue;
         };
 
@@ -739,7 +824,7 @@ async fn download_worker(
             }
             Err(SyncError::Shutdown) => {
                 let mut q = queue.lock().await;
-                requeue_chunk_sorted(&mut q, chunk);
+                q.requeue(chunk);
                 return;
             }
             Err(e) => {
@@ -748,7 +833,7 @@ async fn download_worker(
                 consecutive_failures += 1;
                 {
                     let mut q = queue.lock().await;
-                    requeue_chunk_sorted(&mut q, chunk);
+                    q.requeue(chunk);
                 }
                 if consecutive_failures >= candidates.len().saturating_mul(2).max(6) {
                     warn!("worker {worker_id} hit retry limit, exiting");

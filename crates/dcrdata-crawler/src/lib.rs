@@ -32,6 +32,12 @@ pub use snapshot::{NetworkNode, NetworkSnapshot, NetworkSummary, RankedCount, bu
 
 /// Maximum Tor v3 `.onion` candidates accepted from any single peer's `addrv2` reply.
 const MAX_ONION_PER_PEER: usize = 64;
+/// Maximum clearnet (`ipv4`/`ipv6`) candidates accepted from any single peer's `addr`/`addrv2` reply.
+const MAX_CLEARNET_PER_PEER: usize = 256;
+/// Maximum non-`addr`/`addrv2` frames tolerated while waiting for peer gossip during one probe.
+const MAX_NON_ADDR_FRAMES_PER_PROBE: usize = 32;
+/// Maximum distinct ports/endpoints retained per clearnet host (or IPv6 `/64` prefix).
+const MAX_ENDPOINTS_PER_SUBNET: usize = 2;
 /// Maximum Tor `.onion` endpoints probed per crawl cycle to prevent gossip amplification stalls.
 const MAX_ONION_PROBES_PER_CYCLE: usize = 256;
 
@@ -585,11 +591,14 @@ async fn probe_node(
     let start_height = pv.last_block;
 
     // Request peer addresses (`addrv2` for pver >= 12, `addr` for older peers).
+    let default_port = network.default_p2p_port();
     let mut discovered = Vec::new();
+    let mut clearnet_discovered = 0usize;
     let mut onion_discovered = 0usize;
+    let mut non_addr_frames = 0usize;
     if conn.send(&Message::GetAddr).await.is_ok() {
         let deadline = Instant::now() + addr_wait;
-        while discovered.len() < 1_000 {
+        while discovered.len() < MAX_CLEARNET_PER_PEER + MAX_ONION_PER_PEER {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -599,7 +608,11 @@ async fn probe_node(
                 Ok(Message::Addr(msg)) => {
                     let count = msg.addr_list.len();
                     for a in msg.addr_list {
+                        if clearnet_discovered >= MAX_CLEARNET_PER_PEER {
+                            break;
+                        }
                         if let Some(sock) = net_addr_to_socket(&a)
+                            && sock.port() == default_port
                             && is_routable_ip(sock.ip())
                         {
                             discovered.push(DiscoveredAddr {
@@ -607,6 +620,7 @@ async fn probe_node(
                                 port: sock.port(),
                                 net_type: if sock.is_ipv4() { "ipv4" } else { "ipv6" },
                             });
+                            clearnet_discovered += 1;
                         }
                     }
                     if count > 5 {
@@ -620,7 +634,11 @@ async fn probe_node(
                             continue;
                         }
                         match a.addr_type {
-                            NetAddressType::IPV4 if a.encoded_addr.len() == 4 => {
+                            NetAddressType::IPV4
+                                if a.encoded_addr.len() == 4
+                                    && a.port == default_port
+                                    && clearnet_discovered < MAX_CLEARNET_PER_PEER =>
+                            {
                                 let ip = Ipv4Addr::new(
                                     a.encoded_addr[0],
                                     a.encoded_addr[1],
@@ -633,9 +651,14 @@ async fn probe_node(
                                         port: a.port,
                                         net_type: "ipv4",
                                     });
+                                    clearnet_discovered += 1;
                                 }
                             }
-                            NetAddressType::IPV6 if a.encoded_addr.len() == 16 => {
+                            NetAddressType::IPV6
+                                if a.encoded_addr.len() == 16
+                                    && a.port == default_port
+                                    && clearnet_discovered < MAX_CLEARNET_PER_PEER =>
+                            {
                                 let mut octets = [0u8; 16];
                                 octets.copy_from_slice(&a.encoded_addr);
                                 let ip = Ipv6Addr::from(octets);
@@ -645,6 +668,7 @@ async fn probe_node(
                                         port: a.port,
                                         net_type: "ipv6",
                                     });
+                                    clearnet_discovered += 1;
                                 }
                             }
                             NetAddressType::TOR_V3 if onion_discovered < MAX_ONION_PER_PEER => {
@@ -665,9 +689,18 @@ async fn probe_node(
                     }
                 }
                 Ok(Message::Ping(p)) => {
+                    non_addr_frames += 1;
                     let _ = conn.send(&Message::Pong(MsgPong { nonce: p.nonce })).await;
+                    if non_addr_frames >= MAX_NON_ADDR_FRAMES_PER_PROBE {
+                        break;
+                    }
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    non_addr_frames += 1;
+                    if non_addr_frames >= MAX_NON_ADDR_FRAMES_PER_PROBE {
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         }
@@ -686,6 +719,21 @@ async fn probe_node(
     }
 }
 
+fn clearnet_subnet_key(host: &str) -> Option<IpAddr> {
+    let ip: IpAddr = host.parse().ok()?;
+    Some(match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let prefix = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
+                IpAddr::V6(Ipv6Addr::from(prefix))
+            }
+        }
+    })
+}
+
 fn insert_candidate(
     map: &mut HashMap<String, CrawledNode>,
     addr: &DiscoveredAddr,
@@ -699,6 +747,17 @@ fn insert_candidate(
     }
     if map.len() >= max_nodes {
         return false;
+    }
+    if (addr.net_type == "ipv4" || addr.net_type == "ipv6")
+        && let Some(subnet) = clearnet_subnet_key(&addr.host)
+    {
+        let existing_in_subnet = map
+            .values()
+            .filter(|n| clearnet_subnet_key(&n.host) == Some(subnet))
+            .count();
+        if existing_in_subnet >= MAX_ENDPOINTS_PER_SUBNET {
+            return false;
+        }
     }
     map.insert(
         key.clone(),
@@ -947,5 +1006,40 @@ mod tests {
             "hydrate_snapshot_from_store must exclude nodes older than active_cutoff"
         );
         assert_eq!(hydrated.nodes[0].key, "95.179.153.189:9108");
+    }
+
+    #[test]
+    fn insert_candidate_caps_clearnet_endpoints_per_subnet() {
+        let mut nodes = HashMap::new();
+        let now = 1_750_000_000;
+        for port in 9108u16..9120u16 {
+            insert_candidate(
+                &mut nodes,
+                &DiscoveredAddr {
+                    host: "95.179.153.189".into(),
+                    port,
+                    net_type: "ipv4",
+                },
+                now,
+                1000,
+            );
+        }
+        assert_eq!(nodes.len(), MAX_ENDPOINTS_PER_SUBNET);
+
+        // IPv6 addresses in the same /64 share the subnet cap.
+        let mut v6_nodes = HashMap::new();
+        for host_suffix in 1u16..10u16 {
+            insert_candidate(
+                &mut v6_nodes,
+                &DiscoveredAddr {
+                    host: format!("2606:4700:4700::{host_suffix}"),
+                    port: 9108,
+                    net_type: "ipv6",
+                },
+                now,
+                1000,
+            );
+        }
+        assert_eq!(v6_nodes.len(), MAX_ENDPOINTS_PER_SUBNET);
     }
 }

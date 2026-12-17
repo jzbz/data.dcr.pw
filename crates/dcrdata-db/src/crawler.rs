@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::Path;
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 use crate::error::Result;
 use crate::types::{CrawledNode, GeoRecord};
@@ -39,6 +39,13 @@ impl CrawlerStore {
         txn.commit()?;
 
         Ok(Self { db })
+    }
+
+    /// Returns the number of persisted node records without deserializing rows.
+    pub fn node_count(&self) -> Result<u64> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(NODES)?;
+        Ok(tbl.len()?)
     }
 
     /// Loads all persisted [`CrawledNode`] records on startup.

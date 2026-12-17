@@ -1,7 +1,7 @@
 //! Go `decred/dcrdata` (`/api/*`) and BitPay Insight (`/insight/api/*`) drop-in
 //! compatibility endpoints plus API CORS middleware for `data.dcr.pw`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
@@ -767,71 +767,95 @@ pub async fn insight_addr_command(
         }
         "unconfirmedBalance" => Json(0_i64).into_response(),
         "utxo" => {
-            let raw_utxos = state
-                .store
-                .list_addr_utxos(&key, MAX_INSIGHT_UTXOS)
-                .unwrap_or_default();
-            let tip = indexed_tip(&state).unwrap_or(0);
-            let txids: Vec<Hash> = raw_utxos.iter().map(|(h, _, _)| *h).collect();
-            let locs = state.store.get_tx_locs(&txids).unwrap_or_default();
-            let mut block_cache: HashMap<
-                u32,
-                (Option<BlockMeta>, Option<dcroxide_wire::MsgBlock>),
-            > = HashMap::new();
-            let mut items = Vec::with_capacity(raw_utxos.len());
+            let store = state.store.clone();
+            let canonical_addr_bg = canonical_addr.clone();
+            let items = tokio::task::spawn_blocking(move || {
+                let raw_utxos = store
+                    .list_addr_utxos(&key, MAX_INSIGHT_UTXOS)
+                    .unwrap_or_default();
+                let tip = store
+                    .chain_summary()
+                    .ok()
+                    .and_then(|s| s.indexed_height)
+                    .unwrap_or(0);
+                let txids: Vec<Hash> = raw_utxos.iter().map(|(h, _, _)| *h).collect();
+                let locs = store.get_tx_locs(&txids).unwrap_or_default();
 
-            for ((txid, vout, value_atoms), loc_opt) in raw_utxos.into_iter().zip(locs) {
-                let Some(loc) = loc_opt else {
-                    continue;
-                };
-                if loc.disapproved {
-                    continue;
+                // Group valid UTXOs by block height so each block is decoded at most once
+                // and dropped immediately before moving to the next height (O(1) block RAM).
+                let mut by_height: BTreeMap<u32, Vec<_>> = BTreeMap::new();
+                for (orig_idx, ((txid, vout, value_atoms), loc_opt)) in
+                    raw_utxos.into_iter().zip(locs).enumerate()
+                {
+                    let Some(loc) = loc_opt else {
+                        continue;
+                    };
+                    if loc.disapproved {
+                        continue;
+                    }
+                    by_height.entry(loc.height).or_default().push((
+                        orig_idx,
+                        txid,
+                        vout,
+                        value_atoms,
+                        loc,
+                    ));
                 }
-                let (bm_opt, blk_opt) = block_cache.entry(loc.height).or_insert_with(|| {
-                    let bm = state.store.get_block_meta(loc.height).ok().flatten();
-                    let blk = state.store.read_block(loc.height).ok().flatten();
-                    (bm, blk)
-                });
-                let Some(blk) = blk_opt.as_ref() else {
-                    continue;
-                };
-                let tree_slice = if loc.tree == 0 {
-                    &blk.transactions
-                } else {
-                    &blk.stransactions
-                };
-                let Some(tx) = tree_slice.get(loc.tx_index as usize) else {
-                    continue;
-                };
-                let Some(tx_out) = tx.tx_out.get(vout as usize) else {
-                    continue;
-                };
-                if tx_out.version != 0 {
-                    continue;
+
+                let mut ordered: Vec<(usize, Value)> = Vec::new();
+                for (height, entries) in by_height {
+                    let bm_opt = store.get_block_meta(height).ok().flatten();
+                    let Some(blk) = store.read_block(height).ok().flatten() else {
+                        continue;
+                    };
+                    let (ts, block_hash) = bm_opt.as_ref().map_or_else(
+                        || (0_u32, String::new()),
+                        |m| (m.time, Hash(m.hash).to_string()),
+                    );
+                    let confirmations = if tip >= height {
+                        i64::from(tip - height) + 1
+                    } else {
+                        0
+                    };
+                    for (orig_idx, txid, vout, value_atoms, loc) in entries {
+                        let tree_slice = if loc.tree == 0 {
+                            &blk.transactions
+                        } else {
+                            &blk.stransactions
+                        };
+                        let Some(tx) = tree_slice.get(loc.tx_index as usize) else {
+                            continue;
+                        };
+                        let Some(tx_out) = tx.tx_out.get(vout as usize) else {
+                            continue;
+                        };
+                        if tx_out.version != 0 {
+                            continue;
+                        }
+                        ordered.push((
+                            orig_idx,
+                            json!({
+                                "address": canonical_addr_bg,
+                                "txid": txid.to_string(),
+                                "vout": vout,
+                                "ts": ts,
+                                "scriptPubKey": hex::encode(&tx_out.pk_script),
+                                "height": loc.height,
+                                "block_hash": block_hash,
+                                "amount": u64_atoms_to_dcr(value_atoms),
+                                "atoms": value_atoms,
+                                "satoshis": value_atoms,
+                                "confirmations": confirmations,
+                            }),
+                        ));
+                    }
+                    // `blk` drops here before the next height is decoded.
                 }
-                let (ts, block_hash) = bm_opt.as_ref().map_or_else(
-                    || (0_u32, String::new()),
-                    |m| (m.time, Hash(m.hash).to_string()),
-                );
-                let confirmations = if tip >= loc.height {
-                    i64::from(tip - loc.height) + 1
-                } else {
-                    0
-                };
-                items.push(json!({
-                    "address": canonical_addr,
-                    "txid": txid.to_string(),
-                    "vout": vout,
-                    "ts": ts,
-                    "scriptPubKey": hex::encode(&tx_out.pk_script),
-                    "height": loc.height,
-                    "block_hash": block_hash,
-                    "amount": u64_atoms_to_dcr(value_atoms),
-                    "atoms": value_atoms,
-                    "satoshis": value_atoms,
-                    "confirmations": confirmations,
-                }));
-            }
+                ordered.sort_unstable_by_key(|(idx, _)| *idx);
+                ordered.into_iter().map(|(_, v)| v).collect::<Vec<Value>>()
+            })
+            .await
+            .unwrap_or_default();
             Json(items).into_response()
         }
         _ => json_error(StatusCode::NOT_FOUND, "unknown address command"),
@@ -847,209 +871,277 @@ pub async fn insight_tx(
     let Some(txid) = parse_exact_hash(&txid_str) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid txid");
     };
-    let Some(resolved) = resolve_tx(&state, &txid) else {
-        return json_error(StatusCode::NOT_FOUND, "transaction not found");
-    };
+    let Ok(out_opt) = tokio::task::spawn_blocking(move || {
+        let resolved = resolve_tx(&state, &txid)?;
 
-    let (
-        tx,
-        kind,
-        is_confirmed,
-        confirmations,
-        block_hash,
-        block_height,
-        tx_time,
-        total_in,
-        total_out,
-        fee,
-    ) = match resolved {
-        ResolvedTx::Confirmed {
-            loc,
-            tx,
-            block_meta,
-            confirmations,
-        } => {
-            let (bh, bt) = block_meta.map_or_else(
-                || (None, 0_u64),
-                |m| (Some(Hash(m.hash).to_string()), u64::from(m.time)),
-            );
-            (
-                tx,
-                loc.tx_kind,
-                true,
-                confirmations,
-                bh,
-                i64::from(loc.height),
-                bt,
-                loc.total_in_atoms,
-                loc.total_out_atoms,
-                loc.fee_atoms,
-            )
-        }
-        ResolvedTx::Unconfirmed {
+        let (
             tx,
             kind,
-            first_seen,
-            total_in_atoms,
-            total_out_atoms,
-            fee_atoms,
+            is_confirmed,
             confirmations,
-            block_meta,
-            ..
-        } => {
-            let (bh, height, bt) = block_meta.map_or_else(
-                || (None, -1_i64, first_seen),
-                |m| {
-                    (
-                        Some(Hash(m.hash).to_string()),
-                        i64::from(m.height),
-                        u64::from(m.time),
-                    )
-                },
-            );
-            (
+            block_hash,
+            block_height,
+            tx_time,
+            total_in,
+            total_out,
+            fee,
+        ) = match resolved {
+            ResolvedTx::Confirmed {
+                loc,
+                tx,
+                block_meta,
+                confirmations,
+            } => {
+                let (bh, bt) = block_meta.map_or_else(
+                    || (None, 0_u64),
+                    |m| (Some(Hash(m.hash).to_string()), u64::from(m.time)),
+                );
+                (
+                    tx,
+                    loc.tx_kind,
+                    true,
+                    confirmations,
+                    bh,
+                    i64::from(loc.height),
+                    bt,
+                    loc.total_in_atoms,
+                    loc.total_out_atoms,
+                    loc.fee_atoms,
+                )
+            }
+            ResolvedTx::Unconfirmed {
                 tx,
                 kind,
-                false,
-                confirmations,
-                bh,
-                height,
-                bt,
+                first_seen,
                 total_in_atoms,
                 total_out_atoms,
                 fee_atoms,
-            )
-        }
-    };
-
-    // Resolve forward spends for confirmed outputs in one batch.
-    let spent_info: Vec<Option<(Hash, u32)>> = if is_confirmed {
-        state
-            .store
-            .get_spent_by_outputs(&txid, tx.tx_out.len() as u32)
-            .unwrap_or_default()
-    } else {
-        vec![None; tx.tx_out.len()]
-    };
-    let spending_txids: Vec<Hash> = spent_info
-        .iter()
-        .filter_map(|opt| opt.map(|(h, _)| h))
-        .collect();
-    let spending_locs = state.store.get_tx_locs(&spending_txids).unwrap_or_default();
-    let spending_heights: HashMap<Hash, i64> = spending_txids
-        .into_iter()
-        .zip(spending_locs)
-        .filter_map(|(h, loc_opt)| {
-            loc_opt
-                .filter(|l| !l.disapproved)
-                .map(|l| (h, i64::from(l.height)))
-        })
-        .collect();
-
-    // Best-effort resolve previous output addresses for inputs.
-    let vins: Vec<Value> = tx
-        .tx_in
-        .iter()
-        .enumerate()
-        .map(|(n, inp)| {
-            let op = &inp.previous_out_point;
-            let is_null = op.hash == Hash::ZERO && op.index == u32::MAX;
-            let mut v = Map::new();
-            v.insert("n".into(), json!(n));
-            v.insert("sequence".into(), json!(inp.sequence));
-            v.insert("amountin".into(), json!(atoms_to_dcr(inp.value_in)));
-            v.insert("blockheight".into(), json!(inp.block_height));
-            v.insert("blockindex".into(), json!(inp.block_index));
-            if is_null {
-                v.insert("coinbase".into(), json!(hex::encode(&inp.signature_script)));
-            } else {
-                v.insert("txid".into(), json!(op.hash.to_string()));
-                v.insert("vout".into(), json!(op.index));
-                v.insert("tree".into(), json!(op.tree));
-                v.insert(
-                    "scriptSig".into(),
-                    json!({
-                        "hex": hex::encode(&inp.signature_script),
-                        "asm": hex::encode(&inp.signature_script),
-                    }),
+                confirmations,
+                block_meta,
+                ..
+            } => {
+                let (bh, height, bt) = block_meta.map_or_else(
+                    || (None, -1_i64, first_seen),
+                    |m| {
+                        (
+                            Some(Hash(m.hash).to_string()),
+                            i64::from(m.height),
+                            u64::from(m.time),
+                        )
+                    },
                 );
-                let prev_addr_and_val = state
-                    .store
-                    .read_tx(&op.hash)
-                    .ok()
-                    .flatten()
-                    .and_then(|(_, prev_tx)| prev_tx.tx_out.get(op.index as usize).cloned())
-                    .map(|prev_out| {
+                (
+                    tx,
+                    kind,
+                    false,
+                    confirmations,
+                    bh,
+                    height,
+                    bt,
+                    total_in_atoms,
+                    total_out_atoms,
+                    fee_atoms,
+                )
+            }
+        };
+
+        // Resolve forward spends for confirmed outputs in one batch.
+        let spent_info: Vec<Option<(Hash, u32)>> = if is_confirmed {
+            state
+                .store
+                .get_spent_by_outputs(&txid, tx.tx_out.len() as u32)
+                .unwrap_or_default()
+        } else {
+            vec![None; tx.tx_out.len()]
+        };
+        let spending_txids: Vec<Hash> = spent_info
+            .iter()
+            .filter_map(|opt| opt.map(|(h, _)| h))
+            .collect();
+        let spending_locs = state.store.get_tx_locs(&spending_txids).unwrap_or_default();
+        let spending_heights: HashMap<Hash, i64> = spending_txids
+            .into_iter()
+            .zip(spending_locs)
+            .filter_map(|(h, loc_opt)| {
+                loc_opt
+                    .filter(|l| !l.disapproved)
+                    .map(|l| (h, i64::from(l.height)))
+            })
+            .collect();
+
+        // Batch-resolve previous output addresses/values by grouping parent txs by block height
+        // so each distinct parent block is decompressed and decoded at most once per request.
+        let mut unique_parents = Vec::new();
+        let mut seen_parents = HashSet::new();
+        for inp in &tx.tx_in {
+            let op = &inp.previous_out_point;
+            if !(op.hash == Hash::ZERO && op.index == u32::MAX) && seen_parents.insert(op.hash) {
+                unique_parents.push(op.hash);
+            }
+        }
+        let parent_locs = state.store.get_tx_locs(&unique_parents).unwrap_or_default();
+        let mut parents_by_height: BTreeMap<u32, Vec<(Hash, TxLoc)>> = BTreeMap::new();
+        let mut needed_outpoints: HashMap<Hash, Vec<u32>> = HashMap::new();
+        for inp in &tx.tx_in {
+            let op = &inp.previous_out_point;
+            if !(op.hash == Hash::ZERO && op.index == u32::MAX) {
+                needed_outpoints.entry(op.hash).or_default().push(op.index);
+            }
+        }
+        let mut resolved_prevouts: HashMap<(Hash, u32), (Option<String>, i64)> = HashMap::new();
+        for (p_hash, loc_opt) in unique_parents.into_iter().zip(parent_locs) {
+            if let Some(loc) = loc_opt {
+                parents_by_height
+                    .entry(loc.height)
+                    .or_default()
+                    .push((p_hash, loc));
+            } else if let Some(mp_entry) = state.mempool.get(&p_hash)
+                && let Some(vouts) = needed_outpoints.get(&p_hash)
+            {
+                for &vout in vouts {
+                    if let Some(prev_out) = mp_entry.tx.tx_out.get(vout as usize) {
                         let (_, key) = AddrKey::from_script(
                             prev_out.version,
                             &prev_out.pk_script,
                             state.network,
                         );
                         let addr = key.and_then(|k| k.to_address_string(state.network));
-                        (addr, prev_out.value)
-                    });
-                let (addr_opt, val_atoms) = prev_addr_and_val.unwrap_or((None, inp.value_in));
-                if let Some(a) = addr_opt {
-                    v.insert("addr".into(), json!(a));
+                        resolved_prevouts.insert((p_hash, vout), (addr, prev_out.value));
+                    }
                 }
-                v.insert("valueSat".into(), json!(val_atoms));
-                v.insert("value".into(), json!(atoms_to_dcr(val_atoms)));
             }
-            Value::Object(v)
-        })
-        .collect();
-
-    let vouts: Vec<Value> = tx
-        .tx_out
-        .iter()
-        .enumerate()
-        .map(|(n, o)| {
-            let (spent_txid, spent_idx, spent_height) = match spent_info.get(n).copied().flatten() {
-                Some((sh, vin_idx)) => match spending_heights.get(&sh).copied() {
-                    Some(h) => (Value::String(sh.to_string()), json!(vin_idx), json!(h)),
-                    None => (Value::Null, Value::Null, Value::Null),
-                },
-                None => (Value::Null, Value::Null, Value::Null),
+        }
+        for (height, parent_entries) in parents_by_height {
+            let Some(blk) = state.store.read_block(height).ok().flatten() else {
+                continue;
             };
-            json!({
-                "value": atoms_to_dcr(o.value),
-                "n": n,
-                "version": o.version,
-                "scriptPubKey": build_script_pub_key_json(&state, o.version, &o.pk_script),
-                "spentTxId": spent_txid,
-                "spentIndex": spent_idx,
-                "spentHeight": spent_height,
+            for (p_hash, loc) in parent_entries {
+                let slice = if loc.tree == 0 {
+                    &blk.transactions
+                } else {
+                    &blk.stransactions
+                };
+                let Some(prev_tx) = slice.get(loc.tx_index as usize) else {
+                    continue;
+                };
+                let Some(vouts) = needed_outpoints.get(&p_hash) else {
+                    continue;
+                };
+                for &vout in vouts {
+                    if let Some(prev_out) = prev_tx.tx_out.get(vout as usize) {
+                        let (_, key) = AddrKey::from_script(
+                            prev_out.version,
+                            &prev_out.pk_script,
+                            state.network,
+                        );
+                        let addr = key.and_then(|k| k.to_address_string(state.network));
+                        resolved_prevouts.insert((p_hash, vout), (addr, prev_out.value));
+                    }
+                }
+            }
+        }
+
+        let vins: Vec<Value> = tx
+            .tx_in
+            .iter()
+            .enumerate()
+            .map(|(n, inp)| {
+                let op = &inp.previous_out_point;
+                let is_null = op.hash == Hash::ZERO && op.index == u32::MAX;
+                let mut v = Map::new();
+                v.insert("n".into(), json!(n));
+                v.insert("sequence".into(), json!(inp.sequence));
+                v.insert("amountin".into(), json!(atoms_to_dcr(inp.value_in)));
+                v.insert("blockheight".into(), json!(inp.block_height));
+                v.insert("blockindex".into(), json!(inp.block_index));
+                if is_null {
+                    v.insert("coinbase".into(), json!(hex::encode(&inp.signature_script)));
+                } else {
+                    v.insert("txid".into(), json!(op.hash.to_string()));
+                    v.insert("vout".into(), json!(op.index));
+                    v.insert("tree".into(), json!(op.tree));
+                    v.insert(
+                        "scriptSig".into(),
+                        json!({
+                            "hex": hex::encode(&inp.signature_script),
+                            "asm": hex::encode(&inp.signature_script),
+                        }),
+                    );
+                    let (addr_opt, val_atoms) = resolved_prevouts
+                        .get(&(op.hash, op.index))
+                        .cloned()
+                        .unwrap_or((None, inp.value_in));
+                    if let Some(a) = addr_opt {
+                        v.insert("addr".into(), json!(a));
+                    }
+                    v.insert("valueSat".into(), json!(val_atoms));
+                    v.insert("value".into(), json!(atoms_to_dcr(val_atoms)));
+                }
+                Value::Object(v)
             })
-        })
-        .collect();
+            .collect();
 
-    let mut out = Map::new();
-    out.insert("txid".into(), json!(txid.to_string()));
-    out.insert("version".into(), json!(tx.version));
-    out.insert("locktime".into(), json!(tx.lock_time));
-    out.insert("expiry".into(), json!(tx.expiry));
-    if kind == TxKind::Coinbase {
-        out.insert("isCoinBase".into(), json!(true));
-    }
-    if kind == TxKind::TreasuryBase {
-        out.insert("isTreasurybase".into(), json!(true));
-    }
-    out.insert("size".into(), json!(tx.serialize_size()));
-    out.insert("confirmations".into(), json!(confirmations));
-    out.insert(
-        "blockhash".into(),
-        block_hash.map_or(Value::Null, Value::String),
-    );
-    out.insert("blockheight".into(), json!(block_height));
-    out.insert("time".into(), json!(tx_time));
-    out.insert("blocktime".into(), json!(tx_time));
-    out.insert("valueOut".into(), json!(u64_atoms_to_dcr(total_out)));
-    out.insert("valueIn".into(), json!(u64_atoms_to_dcr(total_in)));
-    out.insert("fees".into(), json!(u64_atoms_to_dcr(fee)));
-    out.insert("vin".into(), Value::Array(vins));
-    out.insert("vout".into(), Value::Array(vouts));
+        let vouts: Vec<Value> = tx
+            .tx_out
+            .iter()
+            .enumerate()
+            .map(|(n, o)| {
+                let (spent_txid, spent_idx, spent_height) =
+                    match spent_info.get(n).copied().flatten() {
+                        Some((sh, vin_idx)) => match spending_heights.get(&sh).copied() {
+                            Some(h) => (Value::String(sh.to_string()), json!(vin_idx), json!(h)),
+                            None => (Value::Null, Value::Null, Value::Null),
+                        },
+                        None => (Value::Null, Value::Null, Value::Null),
+                    };
+                json!({
+                    "value": atoms_to_dcr(o.value),
+                    "n": n,
+                    "version": o.version,
+                    "scriptPubKey": build_script_pub_key_json(&state, o.version, &o.pk_script),
+                    "spentTxId": spent_txid,
+                    "spentIndex": spent_idx,
+                    "spentHeight": spent_height,
+                })
+            })
+            .collect();
 
-    Json(Value::Object(out)).into_response()
+        let mut out = Map::new();
+        out.insert("txid".into(), json!(txid.to_string()));
+        out.insert("version".into(), json!(tx.version));
+        out.insert("locktime".into(), json!(tx.lock_time));
+        out.insert("expiry".into(), json!(tx.expiry));
+        if kind == TxKind::Coinbase {
+            out.insert("isCoinBase".into(), json!(true));
+        }
+        if kind == TxKind::TreasuryBase {
+            out.insert("isTreasurybase".into(), json!(true));
+        }
+        out.insert("size".into(), json!(tx.serialize_size()));
+        out.insert("confirmations".into(), json!(confirmations));
+        out.insert(
+            "blockhash".into(),
+            block_hash.map_or(Value::Null, Value::String),
+        );
+        out.insert("blockheight".into(), json!(block_height));
+        out.insert("time".into(), json!(tx_time));
+        out.insert("blocktime".into(), json!(tx_time));
+        out.insert("valueOut".into(), json!(u64_atoms_to_dcr(total_out)));
+        out.insert("valueIn".into(), json!(u64_atoms_to_dcr(total_in)));
+        out.insert("fees".into(), json!(u64_atoms_to_dcr(fee)));
+        out.insert("vin".into(), Value::Array(vins));
+        out.insert("vout".into(), Value::Array(vouts));
+
+        Some(Value::Object(out))
+    })
+    .await
+    else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let Some(out) = out_opt else {
+        return json_error(StatusCode::NOT_FOUND, "transaction not found");
+    };
+    Json(out).into_response()
 }
 
 /// `GET /insight/api/rawtx/{txid}` — returns `{"rawtx": "<hex>"}`.
