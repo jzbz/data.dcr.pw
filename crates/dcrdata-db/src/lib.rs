@@ -8,7 +8,7 @@ pub mod network;
 pub mod types;
 
 pub use blobs::BlockBlobStore;
-pub use chain::{ChainStore, MAX_UNDO_DEPTH};
+pub use chain::{ChainStore, MAX_RAW_HEADERS_BATCH, MAX_UNDO_DEPTH};
 pub use crawler::CrawlerStore;
 pub use error::{DbError, Result};
 pub use network::DcrNetwork;

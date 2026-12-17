@@ -4,7 +4,7 @@
 //! bloat during IBD and keeps the indexed B-trees hot in RAM while still
 //! providing sub-millisecond random access to any historical block or tx.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -266,6 +266,74 @@ impl BlockBlobStore {
         self.read_raw_bytes(ptr)
     }
 
+    /// Reads the exact 180-byte wire [`BlockHeader`] at `ptr` by reading only the
+    /// record prefix (reusing cached segment [`File`] handles) instead of decompressing
+    /// the entire block payload. Falls back to [`Self::read_raw_bytes`] if needed.
+    pub fn read_raw_header_bytes_with_files(
+        &self,
+        ptr: BlockBlobPtr,
+        files: &mut BTreeMap<u32, File>,
+    ) -> Result<[u8; BLOCK_HEADER_BYTES]> {
+        if let Ok(mut cache) = self.cache.lock()
+            && let Some(blk) = cache.get(ptr)
+        {
+            return Ok(blk.header.serialize());
+        }
+
+        let file = match files.entry(ptr.file_id) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let path = segment_path(&self.dir, ptr.file_id);
+                e.insert(File::open(&path)?)
+            }
+        };
+
+        let prefix_payload_len = (ptr.compressed_len as usize).min(512);
+        let mut buf = [0u8; RECORD_HEADER_BYTES + 512];
+        let to_read = RECORD_HEADER_BYTES + prefix_payload_len;
+        file.seek(SeekFrom::Start(ptr.offset))?;
+        file.read_exact(&mut buf[..to_read])?;
+
+        let codec = buf[0];
+        let stored_len = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+        if stored_len != ptr.compressed_len {
+            return Err(DbError::Invariant(format!(
+                "blob length mismatch at file {} offset {}: expected {}, got {}",
+                ptr.file_id, ptr.offset, ptr.compressed_len, stored_len
+            )));
+        }
+
+        let payload = &buf[RECORD_HEADER_BYTES..to_read];
+        match codec {
+            CODEC_RAW => {
+                if payload.len() >= BLOCK_HEADER_BYTES {
+                    let mut out = [0u8; BLOCK_HEADER_BYTES];
+                    out.copy_from_slice(&payload[..BLOCK_HEADER_BYTES]);
+                    return Ok(out);
+                }
+            }
+            CODEC_LZ4 => {
+                if let Some(out) = decode_lz4_prefix_180(payload) {
+                    return Ok(out);
+                }
+            }
+            other => {
+                return Err(DbError::Invariant(format!("unknown blob codec {other}")));
+            }
+        }
+
+        let raw = self.read_raw_bytes(ptr)?;
+        if raw.len() < BLOCK_HEADER_BYTES {
+            return Err(DbError::Invariant(format!(
+                "stored block blob shorter than 180-byte header: {} bytes",
+                raw.len()
+            )));
+        }
+        let mut out = [0u8; BLOCK_HEADER_BYTES];
+        out.copy_from_slice(&raw[..BLOCK_HEADER_BYTES]);
+        Ok(out)
+    }
+
     /// Reads and decodes only the fixed 180-byte [`BlockHeader`] at `ptr`
     /// without parsing or allocating any transactions.
     pub fn read_block_header(&self, ptr: BlockBlobPtr) -> Result<BlockHeader> {
@@ -274,14 +342,9 @@ impl BlockBlobStore {
         {
             return Ok(blk.header);
         }
-        let raw = self.read_raw_bytes(ptr)?;
-        if raw.len() < BLOCK_HEADER_BYTES {
-            return Err(DbError::Invariant(format!(
-                "stored block blob shorter than 180-byte header: {} bytes",
-                raw.len()
-            )));
-        }
-        let (header, _) = BlockHeader::from_bytes(&raw[..BLOCK_HEADER_BYTES])?;
+        let mut files = BTreeMap::new();
+        let raw_hdr = self.read_raw_header_bytes_with_files(ptr, &mut files)?;
+        let (header, _) = BlockHeader::from_bytes(&raw_hdr)?;
         Ok(header)
     }
 
@@ -326,11 +389,127 @@ fn segment_path(dir: &Path, file_id: u32) -> PathBuf {
     dir.join(format!("blk{file_id:05}.dat"))
 }
 
+/// Decodes only the first 180 uncompressed bytes from a raw LZ4 block stream,
+/// avoiding full-block decompression when serving Web-SPV block headers.
+fn decode_lz4_prefix_180(src: &[u8]) -> Option<[u8; BLOCK_HEADER_BYTES]> {
+    let mut out = Vec::with_capacity(BLOCK_HEADER_BYTES);
+    let mut pos = 0usize;
+
+    while out.len() < BLOCK_HEADER_BYTES {
+        let token = *src.get(pos)?;
+        pos += 1;
+
+        let mut lit_len = usize::from(token >> 4);
+        if lit_len == 15 {
+            loop {
+                let extra = *src.get(pos)?;
+                pos += 1;
+                lit_len = lit_len.checked_add(usize::from(extra))?;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+
+        let need_lit = (BLOCK_HEADER_BYTES - out.len()).min(lit_len);
+        let lit_end = pos.checked_add(need_lit)?;
+        out.extend_from_slice(src.get(pos..lit_end)?);
+        if out.len() >= BLOCK_HEADER_BYTES {
+            break;
+        }
+        pos = pos.checked_add(lit_len)?;
+        if pos >= src.len() {
+            return None;
+        }
+
+        let off_lo = *src.get(pos)?;
+        let off_hi = *src.get(pos + 1)?;
+        pos += 2;
+        let offset = usize::from(u16::from_le_bytes([off_lo, off_hi]));
+        if offset == 0 || offset > out.len() {
+            return None;
+        }
+
+        let mut match_len = usize::from(token & 0x0f) + 4;
+        if (token & 0x0f) == 15 {
+            loop {
+                let extra = *src.get(pos)?;
+                pos += 1;
+                match_len = match_len.checked_add(usize::from(extra))?;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+
+        let need_match = (BLOCK_HEADER_BYTES - out.len()).min(match_len);
+        for _ in 0..need_match {
+            let b = out[out.len() - offset];
+            out.push(b);
+        }
+    }
+
+    let arr: [u8; BLOCK_HEADER_BYTES] = out.try_into().ok()?;
+    Some(arr)
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn read_raw_header_bytes_matches_full_decompress_for_raw_and_lz4_blocks() {
+        let dir = tempdir().unwrap();
+        let store = BlockBlobStore::open(dir.path()).unwrap();
+
+        // 1. Highly compressible RLE-zero-heavy block (triggers LZ4 codec + offset=1 matches)
+        let mut compressible = vec![0u8; 4096];
+        for (i, b) in compressible[..40].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(7);
+        }
+        compressible[100..140].fill(0xAB);
+        compressible[140..180].copy_from_slice(&[0x55; 40]);
+
+        // 2. Pseudo-random incompressible block (triggers CODEC_RAW)
+        let mut random_like = vec![0u8; 512];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for b in &mut random_like {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state & 0xff) as u8;
+        }
+
+        // 3. Mixed header with repeating chunks + large compressible body
+        let mut mixed = vec![0u8; 16_384];
+        for (i, b) in mixed.iter_mut().enumerate().take(180) {
+            *b = ((i * 37 + 11) % 251) as u8;
+        }
+        for (i, b) in mixed.iter_mut().enumerate().skip(180) {
+            *b = (i % 4) as u8;
+        }
+
+        let ptr1 = store.append_raw_bytes(&compressible).unwrap();
+        let ptr2 = store.append_raw_bytes(&random_like).unwrap();
+        let ptr3 = store.append_raw_bytes(&mixed).unwrap();
+
+        let mut files = BTreeMap::new();
+        assert_eq!(
+            store.read_raw_header_bytes_with_files(ptr1, &mut files).unwrap(),
+            compressible[..BLOCK_HEADER_BYTES]
+        );
+        assert_eq!(
+            store.read_raw_header_bytes_with_files(ptr2, &mut files).unwrap(),
+            random_like[..BLOCK_HEADER_BYTES]
+        );
+        assert_eq!(
+            store.read_raw_header_bytes_with_files(ptr3, &mut files).unwrap(),
+            mixed[..BLOCK_HEADER_BYTES]
+        );
+        assert_eq!(files.len(), 1);
+    }
 
     #[test]
     fn append_raw_bytes_recovers_after_partial_write_cursor_desync() {

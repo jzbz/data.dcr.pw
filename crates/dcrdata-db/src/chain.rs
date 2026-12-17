@@ -3,12 +3,13 @@
 //! disapprovals, and lock-free read queries.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dcroxide_chainhash::Hash;
-use dcroxide_wire::{MsgBlock, MsgTx};
+use dcroxide_wire::{BlockHeader, MsgBlock, MsgTx};
 use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition};
 
 use crate::blobs::BlockBlobStore;
@@ -25,6 +26,12 @@ const MAX_ATOMS: u64 = 21_000_000 * 100_000_000;
 
 /// Rolling number of recent blocks retained in `undo_log` for instant reorg rollback.
 pub const MAX_UNDO_DEPTH: u32 = 200;
+
+/// Maximum contiguous 180-byte raw wire headers served in one Web-SPV batch (`9.0 MiB` raw).
+pub const MAX_RAW_HEADERS_BATCH: u32 = 50_000;
+
+/// Fixed serialized Decred wire block header length in bytes.
+const RAW_HEADER_LEN: usize = 180;
 
 /// Grandfathered Decred same-block-stake-spend (SBSS) regular transaction outputs
 /// (`(height, txid_internal_bytes)`). In each of these 7 historical blocks, a stake
@@ -261,11 +268,12 @@ struct TreeAddrDelta {
 pub struct ChainStore {
     db: Database,
     blobs: BlockBlobStore,
+    spv_headers: Mutex<File>,
     network: DcrNetwork,
 }
 
 impl ChainStore {
-    /// Opens or creates `chain.redb` and `blocks/` inside `data_dir`.
+    /// Opens or creates `chain.redb`, `blocks/`, and `spv_headers.dat` inside `data_dir`.
     pub fn open(
         data_dir: impl AsRef<Path>,
         network: DcrNetwork,
@@ -277,8 +285,19 @@ impl ChainStore {
         let db_path = dir.join("chain.redb");
         let (db, _) = crate::open_redb_with_repair_log(&db_path, "chain.redb", cache_bytes, false)?;
         let blobs = BlockBlobStore::open(dir.join("blocks"))?;
+        let spv_headers = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join("spv_headers.dat"))?;
 
-        let store = Self { db, blobs, network };
+        let store = Self {
+            db,
+            blobs,
+            spv_headers: Mutex::new(spv_headers),
+            network,
+        };
         store.init_tables()?;
         Ok(store)
     }
@@ -937,6 +956,7 @@ impl ChainStore {
             (summary, confirmed_txids)
         };
         txn.commit()?;
+        self.append_spv_headers_batch(blocks);
         Ok((final_summary, confirmed_txids))
     }
 
@@ -1198,6 +1218,7 @@ impl ChainStore {
             summary
         };
         txn.commit()?;
+        self.truncate_spv_headers_to(target_height);
         Ok(final_summary)
     }
 
@@ -1274,34 +1295,170 @@ impl ChainStore {
         Ok(Some(self.blobs.read_raw_block_bytes(meta.blob)?))
     }
 
-    /// Reads up to `count` (capped at 2,000) contiguous 180-byte raw wire [`dcroxide_wire::BlockHeader`]s
-    /// starting at `start_height` and returns the concatenated binary buffer.
-    pub fn read_raw_headers_batch(&self, start_height: u32, count: u32) -> Result<Vec<u8>> {
-        const MAX_BATCH: u32 = 2_000;
-        const HEADER_LEN: usize = 180;
+    /// Appends newly committed contiguous block headers to `spv_headers.dat` when the slab
+    /// is already aligned up to `blocks[0].0`. Any mismatch is reconciled lazily on read.
+    fn append_spv_headers_batch(&self, blocks: &[(u32, &MsgBlock)]) {
+        let Some(&(first_h, _)) = blocks.first() else {
+            return;
+        };
+        let Ok(mut file) = self.spv_headers.lock() else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        let expected_offset = u64::from(first_h) * (RAW_HEADER_LEN as u64);
+        if meta.len() != expected_offset {
+            return;
+        }
+        let mut buf = Vec::with_capacity(blocks.len() * RAW_HEADER_LEN);
+        for (_, block) in blocks {
+            buf.extend_from_slice(&block.header.serialize());
+        }
+        if file.seek(SeekFrom::Start(expected_offset)).is_ok()
+            && file.write_all(&buf).is_ok()
+        {
+            let _ = file.flush();
+        }
+    }
 
-        let capped = count.min(MAX_BATCH);
+    /// Truncates `spv_headers.dat` after a main-chain rollback to `target_height`.
+    fn truncate_spv_headers_to(&self, target_height: u32) {
+        let Ok(mut file) = self.spv_headers.lock() else {
+            return;
+        };
+        let keep_bytes = (u64::from(target_height) + 1) * (RAW_HEADER_LEN as u64);
+        if let Ok(meta) = file.metadata()
+            && meta.len() > keep_bytes
+        {
+            let _ = file.set_len(keep_bytes);
+            let _ = file.flush();
+        }
+    }
+
+    /// Ensures `spv_headers.dat` contains exact contiguous 180-byte raw wire headers for
+    /// `0..=indexed_height` matching `chain.redb`, lazily backfilling any missing tail
+    /// (including first boot on an existing database or recovery after an unclean reorg).
+    fn ensure_spv_headers_synced(&self, file: &mut File) -> Result<Option<u32>> {
+        let summary = self.chain_summary()?;
+        let Some(tip_height) = summary.indexed_height else {
+            return Ok(None);
+        };
+
+        let expected_count = tip_height.saturating_add(1);
+        let expected_bytes = u64::from(expected_count) * (RAW_HEADER_LEN as u64);
+        let raw_len = file.metadata()?.len();
+        let mut synced_count = (raw_len / (RAW_HEADER_LEN as u64)) as u32;
+
+        if raw_len > expected_bytes || raw_len % (RAW_HEADER_LEN as u64) != 0 {
+            let trimmed_count = synced_count.min(expected_count);
+            file.set_len(u64::from(trimmed_count) * (RAW_HEADER_LEN as u64))?;
+            synced_count = trimmed_count;
+        }
+
+        // Fast path: verify tip header hash matches `summary.indexed_hash`.
+        if synced_count == expected_count {
+            let mut tip_raw = [0u8; RAW_HEADER_LEN];
+            file.seek(SeekFrom::Start(
+                u64::from(tip_height) * (RAW_HEADER_LEN as u64),
+            ))?;
+            file.read_exact(&mut tip_raw)?;
+            if let Ok((hdr, _)) = BlockHeader::from_bytes(&tip_raw)
+                && *hdr.block_hash().as_bytes() == summary.indexed_hash
+            {
+                return Ok(Some(tip_height));
+            }
+            // Tip hash diverged (e.g. unclean shutdown mid-reorg): rewind to matching ancestor.
+            let txn = self.db.begin_read()?;
+            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let mut match_count = 0u32;
+            let scan_floor = tip_height.saturating_sub(MAX_UNDO_DEPTH + 16);
+            let mut h = tip_height;
+            while h > scan_floor {
+                h -= 1;
+                if let Some(raw_meta) = blocks_tbl.get(h)? {
+                    let meta: BlockMeta = decode(raw_meta.value())?;
+                    let mut hbuf = [0u8; RAW_HEADER_LEN];
+                    file.seek(SeekFrom::Start(u64::from(h) * (RAW_HEADER_LEN as u64)))?;
+                    file.read_exact(&mut hbuf)?;
+                    if let Ok((hdr, _)) = BlockHeader::from_bytes(&hbuf)
+                        && *hdr.block_hash().as_bytes() == meta.hash
+                    {
+                        match_count = h + 1;
+                        break;
+                    }
+                }
+            }
+            file.set_len(u64::from(match_count) * (RAW_HEADER_LEN as u64))?;
+            synced_count = match_count;
+        }
+
+        if synced_count < expected_count {
+            let txn = self.db.begin_read()?;
+            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let mut seg_files = BTreeMap::new();
+            let mut write_buf = Vec::with_capacity(64 * 1024);
+
+            file.seek(SeekFrom::Start(
+                u64::from(synced_count) * (RAW_HEADER_LEN as u64),
+            ))?;
+
+            for height in synced_count..=tip_height {
+                let raw_hdr = if let Some(raw_meta) = blocks_tbl.get(height)? {
+                    let meta: BlockMeta = decode(raw_meta.value())?;
+                    self.blobs
+                        .read_raw_header_bytes_with_files(meta.blob, &mut seg_files)?
+                } else if height == 0 {
+                    self.network.params().genesis_block.header.serialize()
+                } else {
+                    break;
+                };
+                write_buf.extend_from_slice(&raw_hdr);
+                if write_buf.len() >= 64 * 1024 {
+                    file.write_all(&write_buf)?;
+                    write_buf.clear();
+                }
+            }
+            if !write_buf.is_empty() {
+                file.write_all(&write_buf)?;
+            }
+            file.flush()?;
+        }
+
+        Ok(Some(tip_height))
+    }
+
+    /// Reads up to `count` (capped at [`MAX_RAW_HEADERS_BATCH`] = `50,000`) contiguous
+    /// 180-byte raw wire [`dcroxide_wire::BlockHeader`]s starting at `start_height` from
+    /// the flat `spv_headers.dat` slab in a single sequential read.
+    pub fn read_raw_headers_batch(&self, start_height: u32, count: u32) -> Result<Vec<u8>> {
+        let capped = count.min(MAX_RAW_HEADERS_BATCH);
         if capped == 0 {
             return Ok(Vec::new());
         }
 
-        let end_height = start_height.saturating_add(capped - 1);
-        let txn = self.db.begin_read()?;
-        let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
-        let mut out = Vec::with_capacity((capped as usize).min(256) * HEADER_LEN);
-
-        for height in start_height..=end_height {
-            if let Some(raw_meta) = blocks_tbl.get(height)? {
-                let meta: BlockMeta = decode(raw_meta.value())?;
-                let hdr = self.blobs.read_block_header(meta.blob)?;
-                out.extend_from_slice(&hdr.serialize());
-            } else if height == 0 {
-                let genesis_hdr = self.network.params().genesis_block.header;
-                out.extend_from_slice(&genesis_hdr.serialize());
-            } else {
-                break;
+        let mut file = self
+            .spv_headers
+            .lock()
+            .map_err(|_| DbError::Invariant("spv_headers mutex poisoned".into()))?;
+        let Some(tip_height) = self.ensure_spv_headers_synced(&mut file)? else {
+            if start_height == 0 {
+                return Ok(self.network.params().genesis_block.header.serialize().to_vec());
             }
+            return Ok(Vec::new());
+        };
+
+        if start_height > tip_height {
+            return Ok(Vec::new());
         }
+        let avail = tip_height - start_height + 1;
+        let to_read_headers = capped.min(avail) as usize;
+        let byte_len = to_read_headers * RAW_HEADER_LEN;
+        let mut out = vec![0u8; byte_len];
+        file.seek(SeekFrom::Start(
+            u64::from(start_height) * (RAW_HEADER_LEN as u64),
+        ))?;
+        file.read_exact(&mut out)?;
         Ok(out)
     }
 
@@ -3450,5 +3607,89 @@ mod sbss_tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn spv_headers_slab_backfills_and_handles_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap();
+
+        // Empty DB still serves genesis at height 0.
+        let gen_only = store.read_raw_headers_batch(0, 10).unwrap();
+        assert_eq!(gen_only.len(), RAW_HEADER_LEN);
+        assert_eq!(
+            gen_only.as_slice(),
+            DcrNetwork::Mainnet.params().genesis_block.header.serialize()
+        );
+
+        // Connect genesis + 5 synthetic blocks.
+        let genesis = DcrNetwork::Mainnet.params().genesis_block.clone();
+        let base_hdr = genesis.header;
+        let mut prev = genesis.header.block_hash();
+        let mut chain_blocks = vec![(0u32, genesis)];
+        for h in 1..=5u32 {
+            let mut blk = MsgBlock {
+                header: base_hdr,
+                transactions: Vec::new(),
+                stransactions: Vec::new(),
+            };
+            blk.header.version = 1;
+            blk.header.prev_block = prev;
+            blk.header.height = h;
+            blk.header.timestamp = 1_454_954_400 + h * 300;
+            blk.header.bits = 0x1b01_ffff;
+            blk.header.nonce = h * 17;
+            blk.header.vote_bits = 1;
+            prev = blk.header.block_hash();
+            chain_blocks.push((h, blk));
+        }
+        let refs: Vec<(u32, &MsgBlock)> = chain_blocks.iter().map(|(h, b)| (*h, b)).collect();
+        store.connect_blocks_batch(&refs).unwrap();
+
+        let all = store.read_raw_headers_batch(0, MAX_RAW_HEADERS_BATCH).unwrap();
+        assert_eq!(all.len(), 6 * RAW_HEADER_LEN);
+        for (h, blk) in &chain_blocks {
+            let off = (*h as usize) * RAW_HEADER_LEN;
+            assert_eq!(&all[off..off + RAW_HEADER_LEN], &blk.header.serialize());
+        }
+
+        // Simulate existing production DB upgrade (empty spv_headers.dat) -> lazy backfill.
+        {
+            let f = store.spv_headers.lock().unwrap();
+            f.set_len(0).unwrap();
+        }
+        let refilled = store.read_raw_headers_batch(2, 4).unwrap();
+        assert_eq!(refilled.len(), 4 * RAW_HEADER_LEN);
+        assert_eq!(
+            &refilled[..RAW_HEADER_LEN],
+            &chain_blocks[2].1.header.serialize()
+        );
+        assert_eq!(
+            &refilled[3 * RAW_HEADER_LEN..],
+            &chain_blocks[5].1.header.serialize()
+        );
+
+        // Rollback to height 3 truncates spv_headers.dat cleanly.
+        store.rollback_to_height(3).unwrap();
+        let after_rb = store.read_raw_headers_batch(0, 10).unwrap();
+        assert_eq!(after_rb.len(), 4 * RAW_HEADER_LEN);
+        assert_eq!(store.read_raw_headers_batch(4, 10).unwrap().len(), 0);
+
+        // Reconnect an alternate block 4 with a different nonce -> slab reflects new tip.
+        let mut alt4 = MsgBlock {
+            header: base_hdr,
+            transactions: Vec::new(),
+            stransactions: Vec::new(),
+        };
+        alt4.header.version = 1;
+        alt4.header.prev_block = chain_blocks[3].1.header.block_hash();
+        alt4.header.height = 4;
+        alt4.header.timestamp = 1_454_954_400 + 4 * 300;
+        alt4.header.bits = 0x1b01_ffff;
+        alt4.header.nonce = 99_999;
+        alt4.header.vote_bits = 1;
+        store.connect_blocks_batch(&[(4, &alt4)]).unwrap();
+        let got4 = store.read_raw_headers_batch(4, 1).unwrap();
+        assert_eq!(got4.as_slice(), &alt4.header.serialize());
     }
 }

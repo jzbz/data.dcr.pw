@@ -26,8 +26,8 @@ use crate::state::{AppState, parse_exact_hash};
 
 /// Default raw headers returned per `/api/v1/spv/headers.bin` request.
 const DEFAULT_SPV_HEADERS_COUNT: u32 = 2_000;
-/// Maximum raw headers returned per `/api/v1/spv/headers.bin` request.
-const MAX_SPV_HEADERS_COUNT: u32 = 2_000;
+/// Maximum raw headers returned per `/api/v1/spv/headers.bin` request (`50,000` = `9.0 MiB` raw).
+const MAX_SPV_HEADERS_COUNT: u32 = dcrdata_db::MAX_RAW_HEADERS_BATCH;
 /// Maximum binary WebSocket frame size accepted on `/ws/p2p` (4 MiB).
 const MAX_P2P_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum inventory items allowed in a client-originated `getdata` frame on `/ws/p2p`.
@@ -65,7 +65,7 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
 pub struct SpvHeadersQuery {
     /// Starting block height (defaults to `0`).
     pub from: Option<u32>,
-    /// Number of contiguous 180-byte headers requested (defaults to `2000`, capped at `2000`).
+    /// Number of contiguous 180-byte headers requested (defaults to `2000`, capped at `50000`).
     pub count: Option<u32>,
 }
 

@@ -68,7 +68,7 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
             { "method": "POST", "path": "/api/v1/tools/decode",         "description": "Decode a raw hex Decred transaction" },
             { "method": "POST", "path": "/api/v1/tools/broadcast",      "description": "Validate and relay a signed raw Decred transaction over P2P" },
             { "method": "POST", "path": "/api/v1/tools/verify-message", "description": "Verify a signed Decred message" },
-            { "method": "GET",  "path": "/api/v1/spv/headers.bin",      "query": "from=<height>&count=<1..2000>", "description": "Raw 180-byte consensus wire block headers batch for Web-SPV" },
+            { "method": "GET",  "path": "/api/v1/spv/headers.bin",      "query": "from=<height>&count=<1..50000>", "description": "Raw 180-byte consensus wire block headers batch for Web-SPV" },
             { "method": "GET",  "path": "/api/v1/spv/block/{id}.bin",   "description": "Raw consensus wire MsgBlock bytes (height or hash) for Web-SPV" },
             { "method": "POST", "path": "/api/v1/dcrtime/{action}",     "description": "Stateless CORS forwarder to dcrtime v2 batch timestamp/verify" },
             { "method": "GET",  "path": "/api/v1/politeia/{*path}",     "description": "Stateless CORS forwarder to Politeia v1 records/ticketvote API" },
