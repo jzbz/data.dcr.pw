@@ -2562,7 +2562,8 @@ mod tests {
     #[tokio::test]
     async fn spv_headers_and_block_binary_endpoints_round_trip() {
         let dir = tempdir().unwrap();
-        let store = Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 32 * 1024 * 1024).unwrap());
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 32 * 1024 * 1024).unwrap());
         let genesis = DcrNetwork::Mainnet.params().genesis_block.clone();
         let genesis_hash = genesis.header.block_hash();
         store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
@@ -2586,11 +2587,15 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
             Some("*")
         );
         assert_eq!(
-            resp.headers().get("x-header-count").and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get("x-header-count")
+                .and_then(|v| v.to_str().ok()),
             Some("1")
         );
         let hdr_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)

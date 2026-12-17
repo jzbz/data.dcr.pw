@@ -211,7 +211,8 @@ pub fn decode_and_validate_client_frame(
     if frame.is_empty() || frame.len() > MAX_P2P_WS_FRAME_BYTES {
         return Err("invalid wire frame length");
     }
-    let (msg, consumed) = read_message(frame, pver, net).map_err(|_| "malformed Decred wire frame")?;
+    let (msg, consumed) =
+        read_message(frame, pver, net).map_err(|_| "malformed Decred wire frame")?;
     if consumed != frame.len() {
         return Err("trailing bytes in wire frame");
     }
@@ -310,18 +311,43 @@ async fn handle_ws_p2p(
     let candidates = gather_p2p_candidates(&state).await;
     if candidates.is_empty() {
         let err = json!({ "type": "error", "error": "no reachable Decred P2P peers available" });
-        let _ = send_ws_frame(&mut socket, WsMessage::Text(err.to_string().into()), send_timeout).await;
-        let _ = send_ws_frame(&mut socket, WsMessage::Close(None), Duration::from_millis(250)).await;
+        let _ = send_ws_frame(
+            &mut socket,
+            WsMessage::Text(err.to_string().into()),
+            send_timeout,
+        )
+        .await;
+        let _ = send_ws_frame(
+            &mut socket,
+            WsMessage::Close(None),
+            Duration::from_millis(250),
+        )
+        .await;
         return;
     }
 
-    let Ok((mut peer, info)) =
-        connect_best_full_node(&candidates, state.network, start_height, Duration::from_secs(10))
-            .await
+    let Ok((mut peer, info)) = connect_best_full_node(
+        &candidates,
+        state.network,
+        start_height,
+        Duration::from_secs(10),
+    )
+    .await
     else {
-        let err = json!({ "type": "error", "error": "failed connecting to a Decred P2P full node" });
-        let _ = send_ws_frame(&mut socket, WsMessage::Text(err.to_string().into()), send_timeout).await;
-        let _ = send_ws_frame(&mut socket, WsMessage::Close(None), Duration::from_millis(250)).await;
+        let err =
+            json!({ "type": "error", "error": "failed connecting to a Decred P2P full node" });
+        let _ = send_ws_frame(
+            &mut socket,
+            WsMessage::Text(err.to_string().into()),
+            send_timeout,
+        )
+        .await;
+        let _ = send_ws_frame(
+            &mut socket,
+            WsMessage::Close(None),
+            Duration::from_millis(250),
+        )
+        .await;
         return;
     };
 
@@ -428,7 +454,12 @@ async fn handle_ws_p2p(
         }
     }
 
-    let _ = send_ws_frame(&mut socket, WsMessage::Close(None), Duration::from_millis(250)).await;
+    let _ = send_ws_frame(
+        &mut socket,
+        WsMessage::Close(None),
+        Duration::from_millis(250),
+    )
+    .await;
 }
 
 /// Optional network override query parameter for ecosystem CORS forwarders.
@@ -477,16 +508,13 @@ pub async fn dcrtime_proxy(
         );
     };
     if body.is_empty() || body.len() > MAX_DCRTIME_REQ_BYTES {
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "dcrtime request body out of bounds");
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "dcrtime request body out of bounds",
+        );
     }
 
-    forward_json_request(
-        Method::POST,
-        &upstream,
-        Some(body),
-        MAX_DCRTIME_RESP_BYTES,
-    )
-    .await
+    forward_json_request(Method::POST, &upstream, Some(body), MAX_DCRTIME_RESP_BYTES).await
 }
 
 /// Validates and maps a Politeia v1 subpath to its upstream URL, rejecting traversal or
@@ -527,7 +555,10 @@ pub async fn politeia_proxy(
     body: Bytes,
 ) -> Response {
     if !matches!(method, Method::GET | Method::POST) {
-        return json_error(StatusCode::METHOD_NOT_ALLOWED, "only GET and POST supported");
+        return json_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "only GET and POST supported",
+        );
     }
     let testnet = is_testnet_requested(&q, state.network);
     let Some(upstream) = resolve_politeia_upstream(&subpath, testnet) else {
@@ -537,10 +568,17 @@ pub async fn politeia_proxy(
         );
     };
     if body.len() > MAX_POLITEIA_REQ_BYTES {
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Politeia request body exceeds limit");
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Politeia request body exceeds limit",
+        );
     }
 
-    let req_body = if method == Method::POST { Some(body) } else { None };
+    let req_body = if method == Method::POST {
+        Some(body)
+    } else {
+        None
+    };
     forward_json_request(method, &upstream, req_body, MAX_POLITEIA_RESP_BYTES).await
 }
 
@@ -574,7 +612,10 @@ async fn forward_json_request(
     let mut out = Vec::new();
     while let Ok(Some(chunk)) = resp.chunk().await {
         if out.len().saturating_add(chunk.len()) > max_resp_bytes {
-            return json_error(StatusCode::BAD_GATEWAY, "upstream response exceeded size limit");
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream response exceeded size limit",
+            );
         }
         out.extend_from_slice(&chunk);
     }

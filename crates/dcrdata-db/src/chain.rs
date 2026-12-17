@@ -1315,9 +1315,7 @@ impl ChainStore {
         for (_, block) in blocks {
             buf.extend_from_slice(&block.header.serialize());
         }
-        if file.seek(SeekFrom::Start(expected_offset)).is_ok()
-            && file.write_all(&buf).is_ok()
-        {
+        if file.seek(SeekFrom::Start(expected_offset)).is_ok() && file.write_all(&buf).is_ok() {
             let _ = file.flush();
         }
     }
@@ -1443,7 +1441,13 @@ impl ChainStore {
             .map_err(|_| DbError::Invariant("spv_headers mutex poisoned".into()))?;
         let Some(tip_height) = self.ensure_spv_headers_synced(&mut file)? else {
             if start_height == 0 {
-                return Ok(self.network.params().genesis_block.header.serialize().to_vec());
+                return Ok(self
+                    .network
+                    .params()
+                    .genesis_block
+                    .header
+                    .serialize()
+                    .to_vec());
             }
             return Ok(Vec::new());
         };
@@ -3619,7 +3623,11 @@ mod sbss_tests {
         assert_eq!(gen_only.len(), RAW_HEADER_LEN);
         assert_eq!(
             gen_only.as_slice(),
-            DcrNetwork::Mainnet.params().genesis_block.header.serialize()
+            DcrNetwork::Mainnet
+                .params()
+                .genesis_block
+                .header
+                .serialize()
         );
 
         // Connect genesis + 5 synthetic blocks.
@@ -3646,7 +3654,9 @@ mod sbss_tests {
         let refs: Vec<(u32, &MsgBlock)> = chain_blocks.iter().map(|(h, b)| (*h, b)).collect();
         store.connect_blocks_batch(&refs).unwrap();
 
-        let all = store.read_raw_headers_batch(0, MAX_RAW_HEADERS_BATCH).unwrap();
+        let all = store
+            .read_raw_headers_batch(0, MAX_RAW_HEADERS_BATCH)
+            .unwrap();
         assert_eq!(all.len(), 6 * RAW_HEADER_LEN);
         for (h, blk) in &chain_blocks {
             let off = (*h as usize) * RAW_HEADER_LEN;

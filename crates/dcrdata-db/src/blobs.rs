@@ -497,15 +497,21 @@ mod tests {
 
         let mut files = BTreeMap::new();
         assert_eq!(
-            store.read_raw_header_bytes_with_files(ptr1, &mut files).unwrap(),
+            store
+                .read_raw_header_bytes_with_files(ptr1, &mut files)
+                .unwrap(),
             compressible[..BLOCK_HEADER_BYTES]
         );
         assert_eq!(
-            store.read_raw_header_bytes_with_files(ptr2, &mut files).unwrap(),
+            store
+                .read_raw_header_bytes_with_files(ptr2, &mut files)
+                .unwrap(),
             random_like[..BLOCK_HEADER_BYTES]
         );
         assert_eq!(
-            store.read_raw_header_bytes_with_files(ptr3, &mut files).unwrap(),
+            store
+                .read_raw_header_bytes_with_files(ptr3, &mut files)
+                .unwrap(),
             mixed[..BLOCK_HEADER_BYTES]
         );
         assert_eq!(files.len(), 1);
