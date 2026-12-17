@@ -261,6 +261,11 @@ impl BlockBlobStore {
         }
     }
 
+    /// Reads and returns the exact raw consensus-serialized [`MsgBlock`] bytes at `ptr`.
+    pub fn read_raw_block_bytes(&self, ptr: BlockBlobPtr) -> Result<Vec<u8>> {
+        self.read_raw_bytes(ptr)
+    }
+
     /// Reads and decodes only the fixed 180-byte [`BlockHeader`] at `ptr`
     /// without parsing or allocating any transactions.
     pub fn read_block_header(&self, ptr: BlockBlobPtr) -> Result<BlockHeader> {

@@ -68,7 +68,12 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
             { "method": "POST", "path": "/api/v1/tools/decode",         "description": "Decode a raw hex Decred transaction" },
             { "method": "POST", "path": "/api/v1/tools/broadcast",      "description": "Validate and relay a signed raw Decred transaction over P2P" },
             { "method": "POST", "path": "/api/v1/tools/verify-message", "description": "Verify a signed Decred message" },
+            { "method": "GET",  "path": "/api/v1/spv/headers.bin",      "query": "from=<height>&count=<1..2000>", "description": "Raw 180-byte consensus wire block headers batch for Web-SPV" },
+            { "method": "GET",  "path": "/api/v1/spv/block/{id}.bin",   "description": "Raw consensus wire MsgBlock bytes (height or hash) for Web-SPV" },
+            { "method": "POST", "path": "/api/v1/dcrtime/{action}",     "description": "Stateless CORS forwarder to dcrtime v2 batch timestamp/verify" },
+            { "method": "GET",  "path": "/api/v1/politeia/{*path}",     "description": "Stateless CORS forwarder to Politeia v1 records/ticketvote API" },
             { "method": "GET",  "path": "/ws",                          "description": "WebSocket live event stream" },
+            { "method": "GET",  "path": "/ws/p2p",                      "description": "Allowlisted Decred P2P SPV + StakeShuffle WebSocket bridge" },
             { "method": "GET",  "path": "/download/address/{addr}.csv", "description": "Address transaction history CSV export" },
             { "method": "GET",  "path": "/api/block/best/height",       "description": "Go dcrdata compat: best indexed block height (text/plain)" },
             { "method": "GET",  "path": "/api/block/best/hash",         "description": "Go dcrdata compat: best indexed block hash (text/plain)" },
@@ -684,7 +689,7 @@ const DEFAULT_WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Default per-IP concurrent `/ws` connection cap (IPv6 normalized to `/64`).
 const DEFAULT_WS_MAX_PER_IP: usize = 16;
 
-struct WsIpPermit {
+pub(crate) struct WsIpPermit {
     ip: IpAddr,
     per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
@@ -745,7 +750,7 @@ impl WsLimiter {
         self
     }
 
-    fn try_acquire_ip(&self, ip: IpAddr) -> Option<WsIpPermit> {
+    pub(crate) fn try_acquire_ip(&self, ip: IpAddr) -> Option<WsIpPermit> {
         let key = crate::ratelimit::normalize_ip(ip);
         let mut map = self.per_ip.lock().ok()?;
         let count = map.entry(key).or_insert(0);
@@ -757,6 +762,22 @@ impl WsLimiter {
             ip: key,
             per_ip: Arc::clone(&self.per_ip),
         })
+    }
+
+    pub(crate) fn try_acquire_global(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+
+    pub(crate) const fn trust_proxy(&self) -> bool {
+        self.trust_proxy
+    }
+
+    pub(crate) const fn send_timeout(&self) -> Duration {
+        self.send_timeout
+    }
+
+    pub(crate) const fn ping_interval(&self) -> Duration {
+        self.ping_interval
     }
 }
 

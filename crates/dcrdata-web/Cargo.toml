@@ -26,6 +26,7 @@ dcroxide-txscript.workspace = true
 dcroxide-wire.workspace = true
 hex.workspace = true
 mime_guess.workspace = true
+reqwest.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -5,6 +5,7 @@ pub mod assets;
 pub mod compat;
 pub mod pages;
 pub mod ratelimit;
+pub mod spv;
 pub mod state;
 
 use axum::http::{HeaderName, HeaderValue, header};
@@ -71,6 +72,14 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
             "/api/v1/tools/verify-message",
             post(api::api_tool_verify_message),
         )
+        // Web-SPV binary endpoints & stateless ecosystem CORS forwarders
+        .route("/api/v1/spv/headers.bin", get(spv::spv_headers_bin))
+        .route("/api/v1/spv/block/{id}", get(spv::spv_block_bin))
+        .route("/api/v1/dcrtime/{action}", post(spv::dcrtime_proxy))
+        .route(
+            "/api/v1/politeia/{*subpath}",
+            get(spv::politeia_proxy).post(spv::politeia_proxy),
+        )
         // Go decred/dcrdata compatibility API (/api/*)
         .route("/api/block/best/height", get(compat::dcrdata_best_height))
         .route("/api/block/best/hash", get(compat::dcrdata_best_hash))
@@ -109,8 +118,9 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
             "/insight/api/utils/estimatefee",
             get(compat::insight_estimate_fee),
         )
-        // Live WebSocket feed
+        // Live WebSocket feeds
         .route("/ws", get(api::ws_handler))
+        .route("/ws/p2p", get(spv::ws_p2p_handler))
         .layer(Extension(ws_limiter))
         .layer(Extension(dl_limiter))
         .with_state(state)
@@ -2547,5 +2557,205 @@ mod tests {
             broadcaster.get_queued(&tx_b.tx_hash()).is_none(),
             "conflicting double-spend must not be queued in broadcaster"
         );
+    }
+
+    #[tokio::test]
+    async fn spv_headers_and_block_binary_endpoints_round_trip() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 32 * 1024 * 1024).unwrap());
+        let genesis = DcrNetwork::Mainnet.params().genesis_block.clone();
+        let genesis_hash = genesis.header.block_hash();
+        store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
+
+        let app = build_router(test_state(
+            Arc::clone(&store),
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+        ));
+
+        // 1. Fetch binary headers batch
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/spv/headers.bin?from=0&count=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert_eq!(
+            resp.headers().get("x-header-count").and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let hdr_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(hdr_bytes.len(), 180);
+        let (decoded_hdr, consumed) = BlockHeader::from_bytes(&hdr_bytes).unwrap();
+        assert_eq!(consumed, 180);
+        assert_eq!(decoded_hdr.block_hash(), genesis_hash);
+
+        // 2. Fetch raw block by hash with .bin suffix
+        let resp_blk = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/spv/block/{genesis_hash}.bin"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_blk.status(), StatusCode::OK);
+        let blk_bytes = axum::body::to_bytes(resp_blk.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let (decoded_blk, _) = MsgBlock::from_bytes(&blk_bytes).unwrap();
+        assert_eq!(decoded_blk.header.block_hash(), genesis_hash);
+
+        // 3. Reject invalid dcrtime / politeia proxy paths and test CORS preflight
+        let bad_dcrtime = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/dcrtime/evil")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_dcrtime.status(), StatusCode::BAD_REQUEST);
+
+        let bad_pi = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/politeia/admin/secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_pi.status(), StatusCode::BAD_REQUEST);
+
+        let preflight = app
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/spv/headers.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+    }
+
+    #[test]
+    fn ws_p2p_wire_frame_allowlist_and_proxy_validators() {
+        use dcroxide_wire::{
+            CurrencyNet, InvType, InvVect, Message as WireMessage, MsgGetCFsV2, MsgGetData,
+            MsgMixPairReq, MsgVersion, PROTOCOL_VERSION, write_message,
+        };
+
+        let net = CurrencyNet::MAIN_NET;
+        let pver = PROTOCOL_VERSION;
+
+        let allowed_cf = write_message(
+            &WireMessage::GetCFsV2(MsgGetCFsV2 {
+                start_hash: Hash::ZERO,
+                end_hash: Hash::ZERO,
+            }),
+            pver,
+            net,
+        )
+        .unwrap();
+        assert!(spv::decode_and_validate_client_frame(&allowed_cf, pver, net).is_ok());
+
+        let allowed_mix = write_message(
+            &WireMessage::MixPairReq(MsgMixPairReq {
+                signature: [0u8; 64],
+                identity: [0u8; 33],
+                expiry: 1000,
+                mix_amount: 1 << 20,
+                script_class: "P2PKH-v0".to_string(),
+                tx_version: 1,
+                lock_time: 0,
+                message_count: 1,
+                input_value: 1 << 20,
+                utxos: Vec::new(),
+                change: None,
+                flags: 0,
+                pairing_flags: 0,
+            }),
+            pver,
+            net,
+        )
+        .unwrap();
+        assert!(spv::decode_and_validate_client_frame(&allowed_mix, pver, net).is_ok());
+
+        let allowed_getdata = write_message(
+            &WireMessage::GetData(MsgGetData {
+                inv_list: vec![InvVect {
+                    inv_type: InvType::MIX,
+                    hash: Hash::ZERO,
+                }],
+            }),
+            pver,
+            net,
+        )
+        .unwrap();
+        assert!(spv::decode_and_validate_client_frame(&allowed_getdata, pver, net).is_ok());
+
+        // Reject forbidden wire commands (e.g. Version, GetAddr, FilteredBlock GetData)
+        let denied_ver =
+            write_message(&WireMessage::Version(MsgVersion::default()), pver, net).unwrap();
+        assert!(spv::decode_and_validate_client_frame(&denied_ver, pver, net).is_err());
+
+        let denied_filtered = write_message(
+            &WireMessage::GetData(MsgGetData {
+                inv_list: vec![InvVect {
+                    inv_type: InvType::FILTERED_BLOCK,
+                    hash: Hash::ZERO,
+                }],
+            }),
+            pver,
+            net,
+        )
+        .unwrap();
+        assert!(spv::decode_and_validate_client_frame(&denied_filtered, pver, net).is_err());
+
+        assert!(spv::decode_and_validate_client_frame(b"not-decred", pver, net).is_err());
+
+        assert_eq!(
+            spv::resolve_dcrtime_upstream("timestamp", false).as_deref(),
+            Some("https://time.decred.org:49152/v2/timestamp/batch")
+        );
+        assert_eq!(
+            spv::resolve_dcrtime_upstream("verify", true).as_deref(),
+            Some("https://time-testnet.decred.org:59152/v2/verify/batch")
+        );
+        assert!(spv::resolve_dcrtime_upstream("other", false).is_none());
+
+        assert_eq!(
+            spv::resolve_politeia_upstream("records/v1/inventory", false).as_deref(),
+            Some("https://proposals.decred.org/api/records/v1/inventory")
+        );
+        assert!(spv::resolve_politeia_upstream("records/v1/../../etc/passwd", false).is_none());
+        assert!(spv::resolve_politeia_upstream("www/v1/login", false).is_none());
     }
 }

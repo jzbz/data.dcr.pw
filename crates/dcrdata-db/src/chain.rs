@@ -1258,6 +1258,53 @@ impl ChainStore {
         Ok(self.read_block_arc(height)?.map(|arc| (*arc).clone()))
     }
 
+    /// Reads the raw consensus wire-encoded [`MsgBlock`] bytes at `height`.
+    pub fn read_raw_block_bytes(&self, height: u32) -> Result<Option<Vec<u8>>> {
+        let Some(meta) = self.get_block_meta(height)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.blobs.read_raw_block_bytes(meta.blob)?))
+    }
+
+    /// Reads the raw consensus wire-encoded [`MsgBlock`] bytes identified by `hash`.
+    pub fn read_raw_block_bytes_by_hash(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
+        let Some(meta) = self.get_block_by_hash(hash)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.blobs.read_raw_block_bytes(meta.blob)?))
+    }
+
+    /// Reads up to `count` (capped at 2,000) contiguous 180-byte raw wire [`dcroxide_wire::BlockHeader`]s
+    /// starting at `start_height` and returns the concatenated binary buffer.
+    pub fn read_raw_headers_batch(&self, start_height: u32, count: u32) -> Result<Vec<u8>> {
+        const MAX_BATCH: u32 = 2_000;
+        const HEADER_LEN: usize = 180;
+
+        let capped = count.min(MAX_BATCH);
+        if capped == 0 {
+            return Ok(Vec::new());
+        }
+
+        let end_height = start_height.saturating_add(capped - 1);
+        let txn = self.db.begin_read()?;
+        let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+        let mut out = Vec::with_capacity((capped as usize).min(256) * HEADER_LEN);
+
+        for height in start_height..=end_height {
+            if let Some(raw_meta) = blocks_tbl.get(height)? {
+                let meta: BlockMeta = decode(raw_meta.value())?;
+                let hdr = self.blobs.read_block_header(meta.blob)?;
+                out.extend_from_slice(&hdr.serialize());
+            } else if height == 0 {
+                let genesis_hdr = self.network.params().genesis_block.header;
+                out.extend_from_slice(&genesis_hdr.serialize());
+            } else {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Returns the number of full-block decode cache misses (test helper).
     #[cfg(test)]
     pub fn block_decode_misses(&self) -> usize {

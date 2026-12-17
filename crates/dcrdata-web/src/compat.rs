@@ -56,6 +56,10 @@ pub async fn api_cors_middleware(req: Request<Body>, next: Next) -> Response<Bod
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
             .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type")
+            .header(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                "X-Start-Height, X-Header-Count, X-Tip-Height",
+            )
             .header(header::ACCESS_CONTROL_MAX_AGE, "86400")
             .body(Body::empty())
             .expect("valid CORS preflight response");
@@ -74,6 +78,10 @@ pub async fn api_cors_middleware(req: Request<Body>, next: Next) -> Response<Bod
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static("Content-Type"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("X-Start-Height, X-Header-Count, X-Tip-Height"),
     );
     resp
 }
