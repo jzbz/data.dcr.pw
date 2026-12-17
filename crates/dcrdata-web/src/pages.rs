@@ -12,7 +12,7 @@ use dcrdata_crawler::{NetworkNode, NetworkSummary, RankedCount};
 use dcrdata_db::{AddrKey, AgendaSummary, BlockMeta, TxKind, classify_tx};
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::decode_address_v0;
-use dcroxide_wire::{MsgBlock, MsgTx};
+use dcroxide_wire::MsgTx;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
@@ -644,63 +644,94 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
         );
     };
 
-    let (
-        confirmed,
-        block_height,
-        block_hash,
-        block_time_utc,
-        tree_label,
-        kind,
-        disapproved,
-        total_in,
-        total_out,
-        fee,
-        tx,
-    ) = if let Ok(Some((loc, tx))) = state.store.read_tx(&txid) {
-        let bmeta = state.store.get_block_meta(loc.height).ok().flatten();
-        let bhash = bmeta.as_ref().map(|m| Hash(m.hash).to_string());
-        let btime = bmeta.map_or_else(|| "—".into(), |m| fmt_utc(u64::from(m.time)));
-        (
-            !loc.disapproved,
-            Some(loc.height),
-            bhash,
-            btime,
-            if loc.tree == 0 { "Regular" } else { "Stake" },
-            loc.tx_kind,
-            loc.disapproved,
-            loc.total_in_atoms,
-            loc.total_out_atoms,
-            loc.fee_atoms,
-            tx,
-        )
-    } else if let Some(entry) = state.mempool.get(&txid) {
-        let tree = if matches!(
-            entry.tx_kind,
-            TxKind::Ticket
-                | TxKind::Vote
-                | TxKind::Revocation
-                | TxKind::TreasuryBase
-                | TxKind::TreasuryAdd
-                | TxKind::TreasurySpend
-        ) {
-            "Stake"
+    let state_bg = state.clone();
+    let Ok(loaded) = tokio::task::spawn_blocking(move || {
+        let loaded_tx = if let Ok(Some((loc, tx))) = state_bg.store.read_tx(&txid) {
+            let bmeta = state_bg.store.get_block_meta(loc.height).ok().flatten();
+            let bhash = bmeta.as_ref().map(|m| Hash(m.hash).to_string());
+            let btime = bmeta.map_or_else(|| "—".into(), |m| fmt_utc(u64::from(m.time)));
+            (
+                !loc.disapproved,
+                Some(loc.height),
+                bhash,
+                btime,
+                if loc.tree == 0 { "Regular" } else { "Stake" },
+                loc.tx_kind,
+                loc.disapproved,
+                loc.total_in_atoms,
+                loc.total_out_atoms,
+                loc.fee_atoms,
+                tx,
+            )
         } else {
-            "Regular"
+            let entry = state_bg.mempool.get(&txid)?;
+            let tree = if matches!(
+                entry.tx_kind,
+                TxKind::Ticket
+                    | TxKind::Vote
+                    | TxKind::Revocation
+                    | TxKind::TreasuryBase
+                    | TxKind::TreasuryAdd
+                    | TxKind::TreasurySpend
+            ) {
+                "Stake"
+            } else {
+                "Regular"
+            };
+            (
+                false,
+                None,
+                None,
+                fmt_utc(entry.first_seen),
+                tree,
+                entry.tx_kind,
+                false,
+                entry.total_in_atoms,
+                entry.total_out_atoms,
+                entry.fee_atoms,
+                entry.tx.clone(),
+            )
         };
+
+        let tip = state_bg
+            .store
+            .chain_summary()
+            .ok()
+            .and_then(|s| s.indexed_height)
+            .unwrap_or(0);
+        let spent_outputs = if loaded_tx.0 {
+            state_bg
+                .store
+                .get_spent_by_outputs(&txid, loaded_tx.10.tx_out.len() as u32)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Some((loaded_tx, tip, spent_outputs))
+    })
+    .await
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "transaction load failed").into_response();
+    };
+
+    let Some((
         (
-            false,
-            None,
-            None,
-            fmt_utc(entry.first_seen),
-            tree,
-            entry.tx_kind,
-            false,
-            entry.total_in_atoms,
-            entry.total_out_atoms,
-            entry.fee_atoms,
-            entry.tx.clone(),
-        )
-    } else {
+            confirmed,
+            block_height,
+            block_hash,
+            block_time_utc,
+            tree_label,
+            kind,
+            disapproved,
+            total_in,
+            total_out,
+            fee,
+            tx,
+        ),
+        tip,
+        spent_outputs,
+    )) = loaded
+    else {
         return not_found(
             &state,
             "Transaction Not Found",
@@ -708,12 +739,6 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
         );
     };
 
-    let tip = state
-        .store
-        .chain_summary()
-        .ok()
-        .and_then(|s| s.indexed_height)
-        .unwrap_or(0);
     let confirmations = if confirmed {
         block_height.map_or(0, |h| tip.saturating_sub(h).saturating_add(1))
     } else {
@@ -750,15 +775,6 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
             }
         })
         .collect();
-
-    let spent_outputs = if confirmed {
-        state
-            .store
-            .get_spent_by_outputs(&txid, tx.tx_out.len() as u32)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
 
     let outputs: Vec<TxOutputRow> = tx
         .tx_out
@@ -911,50 +927,32 @@ pub async fn address_page(
             None
         };
 
-        // Group rows by height so each distinct block is decoded at most once and dropped
-        // immediately before moving to the next height.
-        let mut by_height: std::collections::BTreeMap<u32, Vec<(usize, u8, u32, i64)>> =
-            std::collections::BTreeMap::new();
-        for (orig_idx, (height, tree, tx_idx, delta)) in raw_rows.into_iter().enumerate() {
-            by_height
-                .entry(height)
-                .or_default()
-                .push((orig_idx, tree, tx_idx, delta));
-        }
+        let positions: Vec<(u32, u8, u32)> = raw_rows
+            .iter()
+            .map(|&(height, tree, tx_idx, _)| (height, tree, tx_idx))
+            .collect();
+        let resolved_ids = store_bg
+            .resolve_positioned_txids(&positions)
+            .unwrap_or_else(|_| vec![None; positions.len()]);
 
-        let mut ordered: Vec<(usize, AddrTxRow)> = Vec::new();
-        for (height, entries) in by_height {
-            let block_opt = store_bg.read_block(height).ok().flatten();
-            for (orig_idx, tree, tx_idx, delta) in entries {
-                let txid = block_opt
-                    .as_ref()
-                    .and_then(|b| {
-                        let slice = if tree == 0 {
-                            &b.transactions
-                        } else {
-                            &b.stransactions
-                        };
-                        slice.get(tx_idx as usize).map(MsgTx::tx_hash)
-                    })
-                    .map_or_else(
-                        || format!("block-{height}-{tree}-{tx_idx}"),
-                        |t| t.to_string(),
-                    );
-                ordered.push((
-                    orig_idx,
-                    AddrTxRow {
-                        height,
-                        tree_label: if tree == 0 { "Regular" } else { "Stake" },
-                        txid_short: short_hash(&txid),
-                        txid,
-                        delta_dcr: fmt_dcr_signed(delta),
-                        is_positive: delta >= 0,
-                    },
-                ));
-            }
-        }
-        ordered.sort_unstable_by_key(|(idx, _)| *idx);
-        let txs: Vec<AddrTxRow> = ordered.into_iter().map(|(_, row)| row).collect();
+        let txs: Vec<AddrTxRow> = raw_rows
+            .into_iter()
+            .zip(resolved_ids)
+            .map(|((height, tree, tx_idx, delta), txid_opt)| {
+                let txid = txid_opt.map_or_else(
+                    || format!("block-{height}-{tree}-{tx_idx}"),
+                    |t| t.to_string(),
+                );
+                AddrTxRow {
+                    height,
+                    tree_label: if tree == 0 { "Regular" } else { "Stake" },
+                    txid_short: short_hash(&txid),
+                    txid,
+                    delta_dcr: fmt_dcr_signed(delta),
+                    is_positive: delta >= 0,
+                }
+            })
+            .collect();
         (totals, utxos, txs, next_cursor)
     })
     .await
@@ -1016,25 +1014,17 @@ pub async fn address_csv(
         let rows = store
             .list_addr_txs(&addr_key, None, 10_000)
             .unwrap_or_default();
+        let positions: Vec<(u32, u8, u32)> = rows
+            .iter()
+            .map(|&(h, tree, idx, _)| (h, tree, idx))
+            .collect();
+        let resolved_ids = store
+            .resolve_positioned_txids(&positions)
+            .unwrap_or_else(|_| vec![None; positions.len()]);
 
         let mut csv = String::from("height,tree,tx_index,txid,delta_atoms,delta_dcr\n");
-        let mut cached_block: Option<(u32, Option<MsgBlock>)> = None;
-        for (h, tree, idx, delta) in rows {
-            if cached_block.as_ref().is_none_or(|(ch, _)| *ch != h) {
-                cached_block = Some((h, store.read_block(h).ok().flatten()));
-            }
-            let txid = cached_block
-                .as_ref()
-                .and_then(|(_, blk)| blk.as_ref())
-                .and_then(|b| {
-                    let slice = if tree == 0 {
-                        &b.transactions
-                    } else {
-                        &b.stransactions
-                    };
-                    slice.get(idx as usize).map(MsgTx::tx_hash)
-                })
-                .map_or_else(String::new, |t| t.to_string());
+        for ((h, tree, idx, delta), txid_opt) in rows.into_iter().zip(resolved_ids) {
+            let txid = txid_opt.map_or_else(String::new, |t| t.to_string());
             let tree_name = if tree == 0 { "regular" } else { "stake" };
             let sign = if delta >= 0 { '+' } else { '-' };
             let abs = delta.unsigned_abs();

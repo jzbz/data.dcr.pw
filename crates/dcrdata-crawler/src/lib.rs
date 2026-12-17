@@ -40,6 +40,10 @@ const MAX_NON_ADDR_FRAMES_PER_PROBE: usize = 32;
 const MAX_ENDPOINTS_PER_SUBNET: usize = 2;
 /// Maximum Tor `.onion` endpoints probed per crawl cycle to prevent gossip amplification stalls.
 const MAX_ONION_PROBES_PER_CYCLE: usize = 256;
+/// Maximum newly discovered gossiped candidates admitted during a single crawl cycle.
+const MAX_NEW_CANDIDATES_PER_CYCLE: usize = 8_192;
+/// Default ceiling on total probes per crawl cycle when `max_probes_per_cycle` is `None`.
+const DEFAULT_MAX_PROBES_PER_CYCLE: usize = 16_384;
 
 /// Configuration for [`NetworkCrawler`].
 #[derive(Debug, Clone)]
@@ -213,6 +217,15 @@ impl NetworkCrawler {
             .into_iter()
             .map(|n| (n.key.clone(), n))
             .collect();
+        let mut subnet_counts: HashMap<IpAddr, usize> = HashMap::with_capacity(nodes.len());
+        for node in nodes.values() {
+            if (node.net_type == "ipv4" || node.net_type == "ipv6")
+                && let Some(subnet) = clearnet_subnet_key(&node.host)
+            {
+                *subnet_counts.entry(subnet).or_insert(0) += 1;
+            }
+        }
+        let mut new_candidates_this_cycle = 0usize;
 
         // 1. Seed from official HTTPS `dcrseeder` endpoints.
         if !*shutdown.borrow() {
@@ -226,6 +239,7 @@ impl NetworkCrawler {
                 if is_routable_ip(sock.ip()) {
                     insert_candidate(
                         &mut nodes,
+                        &mut subnet_counts,
                         &DiscoveredAddr {
                             host: sock.ip().to_string(),
                             port: sock.port(),
@@ -256,6 +270,7 @@ impl NetworkCrawler {
                     if is_routable_ip(sock.ip()) {
                         insert_candidate(
                             &mut nodes,
+                            &mut subnet_counts,
                             &DiscoveredAddr {
                                 host: sock.ip().to_string(),
                                 port: sock.port(),
@@ -330,12 +345,23 @@ impl NetworkCrawler {
             if targets.is_empty() {
                 break;
             }
-            if let Some(cap) = self.cfg.max_probes_per_cycle {
-                let remaining_budget = cap.saturating_sub(probed_this_cycle.len());
-                if remaining_budget == 0 {
-                    break;
-                }
-                targets.sort_by_key(|n| u8::from(n.net_type == "onion"));
+            let probe_cap = self
+                .cfg
+                .max_probes_per_cycle
+                .unwrap_or(DEFAULT_MAX_PROBES_PER_CYCLE);
+            let remaining_budget = probe_cap.saturating_sub(probed_this_cycle.len());
+            if remaining_budget == 0 {
+                break;
+            }
+            if targets.len() > remaining_budget {
+                // Prioritize previously reachable nodes (and clearnet ahead of onion)
+                // so untried gossiped targets cannot crowd out known live nodes.
+                targets.sort_by_key(|n| {
+                    (
+                        u8::from(n.net_type == "onion"),
+                        u8::from(n.last_success == 0),
+                    )
+                });
                 targets.truncate(remaining_budget);
             }
 
@@ -350,9 +376,56 @@ impl NetworkCrawler {
                 v6_t,
                 onion_t,
             );
-            let mut handles = Vec::with_capacity(targets.len());
 
+            let mut pass_reachable = 0usize;
+            let mut pass_discovered = 0usize;
+            let probe_done_now = unix_now();
+            let mut newly_failed = Vec::new();
+            let mut newly_succeeded = Vec::new();
+            let mut join_set: tokio::task::JoinSet<Option<ProbeOutcome>> =
+                tokio::task::JoinSet::new();
+
+            let mut apply_outcome = |outcome: ProbeOutcome| {
+                if outcome.reachable {
+                    pass_reachable += 1;
+                    newly_succeeded.push(outcome.key.clone());
+                    if let Some(entry) = nodes.get_mut(&outcome.key) {
+                        entry.user_agent = outcome.user_agent;
+                        entry.protocol_version = outcome.protocol_version;
+                        entry.services = outcome.services;
+                        entry.has_node_network = outcome.has_node_network;
+                        entry.start_height = outcome.start_height;
+                        entry.latency_ms = outcome.latency_ms;
+                        entry.last_seen = probe_done_now;
+                        entry.last_success = probe_done_now;
+                    }
+                    for disc in outcome.discovered {
+                        if new_candidates_this_cycle >= MAX_NEW_CANDIDATES_PER_CYCLE {
+                            break;
+                        }
+                        if insert_candidate(
+                            &mut nodes,
+                            &mut subnet_counts,
+                            &disc,
+                            probe_done_now,
+                            self.cfg.max_nodes,
+                        ) {
+                            pass_discovered += 1;
+                            new_candidates_this_cycle += 1;
+                        }
+                    }
+                } else if nodes.get(&outcome.key).is_some_and(|n| n.last_success == 0) {
+                    newly_failed.push(outcome.key);
+                }
+            };
+
+            // Acquire each semaphore permit BEFORE spawning into the JoinSet so live
+            // task allocations stay strictly bounded by concurrency instead of O(targets).
+            let mut dispatch_shutdown = shutdown.clone();
             for node in targets {
+                if *dispatch_shutdown.borrow_and_update() {
+                    break;
+                }
                 probed_this_cycle.insert(node.key.clone());
                 if node.net_type == "onion" {
                     onion_probed_this_cycle += 1;
@@ -362,6 +435,23 @@ impl NetworkCrawler {
                 } else {
                     Arc::clone(&clearnet_sem)
                 };
+
+                let permit = loop {
+                    tokio::select! {
+                        biased;
+                        () = wait_for_shutdown(&mut dispatch_shutdown) => break None,
+                        res = Arc::clone(&sem).acquire_owned() => break res.ok(),
+                        Some(joined) = join_set.join_next(), if !join_set.is_empty() => {
+                            if let Ok(Some(outcome)) = joined {
+                                apply_outcome(outcome);
+                            }
+                        }
+                    }
+                };
+                let Some(permit) = permit else {
+                    break;
+                };
+
                 let network = self.cfg.network;
                 let probe_timeout = if node.net_type == "onion" {
                     self.cfg.onion_timeout
@@ -372,16 +462,9 @@ impl NetworkCrawler {
                 let onion = self.onion.clone();
                 let mut task_shutdown = shutdown.clone();
 
-                handles.push(tokio::spawn(async move {
+                join_set.spawn(async move {
                     if *task_shutdown.borrow_and_update() {
-                        return None;
-                    }
-                    let permit = tokio::select! {
-                        biased;
-                        () = wait_for_shutdown(&mut task_shutdown) => return None,
-                        res = sem.acquire_owned() => res.ok()?,
-                    };
-                    if *task_shutdown.borrow_and_update() {
+                        drop(permit);
                         return None;
                     }
                     let outcome = tokio::select! {
@@ -391,43 +474,12 @@ impl NetworkCrawler {
                     };
                     drop(permit);
                     outcome
-                }));
+                });
             }
 
-            let mut pass_reachable = 0usize;
-            let mut pass_discovered = 0usize;
-            let probe_done_now = unix_now();
-            let mut newly_failed = Vec::new();
-            let mut newly_succeeded = Vec::new();
-
-            for h in handles {
-                if let Ok(Some(outcome)) = h.await {
-                    if outcome.reachable {
-                        pass_reachable += 1;
-                        newly_succeeded.push(outcome.key.clone());
-                        if let Some(entry) = nodes.get_mut(&outcome.key) {
-                            entry.user_agent = outcome.user_agent;
-                            entry.protocol_version = outcome.protocol_version;
-                            entry.services = outcome.services;
-                            entry.has_node_network = outcome.has_node_network;
-                            entry.start_height = outcome.start_height;
-                            entry.latency_ms = outcome.latency_ms;
-                            entry.last_seen = probe_done_now;
-                            entry.last_success = probe_done_now;
-                        }
-                        for disc in outcome.discovered {
-                            if insert_candidate(
-                                &mut nodes,
-                                &disc,
-                                probe_done_now,
-                                self.cfg.max_nodes,
-                            ) {
-                                pass_discovered += 1;
-                            }
-                        }
-                    } else if nodes.get(&outcome.key).is_some_and(|n| n.last_success == 0) {
-                        newly_failed.push(outcome.key);
-                    }
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok(Some(outcome)) = joined {
+                    apply_outcome(outcome);
                 }
             }
 
@@ -736,6 +788,7 @@ fn clearnet_subnet_key(host: &str) -> Option<IpAddr> {
 
 fn insert_candidate(
     map: &mut HashMap<String, CrawledNode>,
+    subnet_counts: &mut HashMap<IpAddr, usize>,
     addr: &DiscoveredAddr,
     now: u64,
     max_nodes: usize,
@@ -748,16 +801,18 @@ fn insert_candidate(
     if map.len() >= max_nodes {
         return false;
     }
-    if (addr.net_type == "ipv4" || addr.net_type == "ipv6")
-        && let Some(subnet) = clearnet_subnet_key(&addr.host)
+    let subnet_opt = if addr.net_type == "ipv4" || addr.net_type == "ipv6" {
+        clearnet_subnet_key(&addr.host)
+    } else {
+        None
+    };
+    if let Some(subnet) = subnet_opt
+        && subnet_counts.get(&subnet).copied().unwrap_or(0) >= MAX_ENDPOINTS_PER_SUBNET
     {
-        let existing_in_subnet = map
-            .values()
-            .filter(|n| clearnet_subnet_key(&n.host) == Some(subnet))
-            .count();
-        if existing_in_subnet >= MAX_ENDPOINTS_PER_SUBNET {
-            return false;
-        }
+        return false;
+    }
+    if let Some(subnet) = subnet_opt {
+        *subnet_counts.entry(subnet).or_insert(0) += 1;
     }
     map.insert(
         key.clone(),
@@ -1011,10 +1066,12 @@ mod tests {
     #[test]
     fn insert_candidate_caps_clearnet_endpoints_per_subnet() {
         let mut nodes = HashMap::new();
+        let mut subnet_counts = HashMap::new();
         let now = 1_750_000_000;
         for port in 9108u16..9120u16 {
             insert_candidate(
                 &mut nodes,
+                &mut subnet_counts,
                 &DiscoveredAddr {
                     host: "95.179.153.189".into(),
                     port,
@@ -1028,9 +1085,11 @@ mod tests {
 
         // IPv6 addresses in the same /64 share the subnet cap.
         let mut v6_nodes = HashMap::new();
+        let mut v6_counts = HashMap::new();
         for host_suffix in 1u16..10u16 {
             insert_candidate(
                 &mut v6_nodes,
+                &mut v6_counts,
                 &DiscoveredAddr {
                     host: format!("2606:4700:4700::{host_suffix}"),
                     port: 9108,

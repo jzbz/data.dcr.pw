@@ -1,6 +1,6 @@
 //! Lightweight, bounded per-IP token-bucket rate limiter middleware for Axum.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -77,11 +77,42 @@ impl Default for RateLimitConfig {
 struct Bucket {
     tokens: f64,
     last_refill: Instant,
+    last_seq: u64,
 }
 
 struct BucketTable {
     buckets: HashMap<(IpAddr, u8), Bucket>,
+    by_lru: BTreeSet<(u64, (IpAddr, u8))>,
+    seq: u64,
     last_prune: Instant,
+}
+
+impl BucketTable {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn prune_stale(&mut self, now: Instant) {
+        let by_lru = &mut self.by_lru;
+        self.buckets.retain(|k, b| {
+            let keep = now.duration_since(b.last_refill).as_secs() < STALE_BUCKET_SECS;
+            if !keep {
+                by_lru.remove(&(b.last_seq, *k));
+            }
+            keep
+        });
+        self.last_prune = now;
+    }
+
+    fn evict_lru_until_capacity(&mut self) {
+        while self.buckets.len() >= MAX_TRACKED_IPS {
+            let Some((_, oldest_key)) = self.by_lru.pop_first() else {
+                break;
+            };
+            self.buckets.remove(&oldest_key);
+        }
+    }
 }
 
 /// Shared per-IP token-bucket limiter state.
@@ -98,6 +129,8 @@ impl RateLimiter {
             cfg,
             table: Arc::new(Mutex::new(BucketTable {
                 buckets: HashMap::new(),
+                by_lru: BTreeSet::new(),
+                seq: 0,
                 last_prune: Instant::now(),
             })),
         }
@@ -116,16 +149,23 @@ impl RateLimiter {
         if table.buckets.len() >= MAX_TRACKED_IPS
             && now.duration_since(table.last_prune).as_secs() >= PRUNE_INTERVAL_SECS
         {
-            table
-                .buckets
-                .retain(|_, b| now.duration_since(b.last_refill).as_secs() < STALE_BUCKET_SECS);
-            table.last_prune = now;
+            table.prune_stale(now);
         }
 
-        if let Some(entry) = table.buckets.get_mut(&key) {
-            let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
-            entry.tokens = (entry.tokens + elapsed * rps).min(burst);
-            entry.last_refill = now;
+        if table.buckets.contains_key(&key) {
+            let new_seq = table.next_seq();
+            let old_seq = {
+                let entry = table.buckets.get_mut(&key).expect("checked present");
+                let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
+                entry.tokens = (entry.tokens + elapsed * rps).min(burst);
+                entry.last_refill = now;
+                let prev = entry.last_seq;
+                entry.last_seq = new_seq;
+                prev
+            };
+            table.by_lru.remove(&(old_seq, key));
+            table.by_lru.insert((new_seq, key));
+            let entry = table.buckets.get_mut(&key).expect("checked present");
             if entry.tokens >= 1.0 {
                 entry.tokens -= 1.0;
                 return true;
@@ -134,12 +174,14 @@ impl RateLimiter {
         }
 
         if table.buckets.len() >= MAX_TRACKED_IPS {
-            return false;
+            table.evict_lru_until_capacity();
         }
 
+        let seq = table.next_seq();
         let mut bucket = Bucket {
             tokens: burst,
             last_refill: now,
+            last_seq: seq,
         };
         let allowed = if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
@@ -148,6 +190,7 @@ impl RateLimiter {
             false
         };
         table.buckets.insert(key, bucket);
+        table.by_lru.insert((seq, key));
         allowed
     }
 
@@ -247,12 +290,29 @@ mod tests {
             let ip = IpAddr::V4(Ipv4Addr::from((i as u32) + 1));
             assert!(limiter.allow(ip, 0, 25.0, 80.0));
         }
+        // Touch the first IP so it moves to the MRU end and survives eviction.
+        let hot_ip = IpAddr::V4(Ipv4Addr::from(1));
+        assert!(limiter.allow(hot_ip, 0, 25.0, 80.0));
+
+        // New distinct client IPs must be admitted via LRU eviction rather than locked out.
         for i in MAX_TRACKED_IPS..(MAX_TRACKED_IPS + 256) {
             let ip = IpAddr::V4(Ipv4Addr::from((i as u32) + 1));
-            assert!(!limiter.allow(ip, 0, 25.0, 80.0));
+            assert!(limiter.allow(ip, 0, 25.0, 80.0));
         }
-        let len = limiter.table.lock().unwrap().buckets.len();
-        assert!(len <= MAX_TRACKED_IPS);
+        let table = limiter.table.lock().unwrap();
+        assert_eq!(table.buckets.len(), MAX_TRACKED_IPS);
+        assert_eq!(table.by_lru.len(), MAX_TRACKED_IPS);
+        assert!(
+            table.buckets.contains_key(&(hot_ip, 0)),
+            "recently active IP must survive LRU eviction"
+        );
+        assert!(
+            !table
+                .buckets
+                .contains_key(&(IpAddr::V4(Ipv4Addr::from(2)), 0)),
+            "least-recently-used IP must be evicted first"
+        );
+        drop(table);
 
         let v6_limiter = RateLimiter::new(RateLimitConfig {
             web_rps: 0.0,

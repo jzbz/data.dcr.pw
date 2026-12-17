@@ -1,6 +1,6 @@
 //! Lock-free live unconfirmed Decred mempool tracking regular and stake transactions.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,6 +10,8 @@ use dcroxide_txscript::{Engine, ScriptFlags, is_unspendable};
 use dcroxide_wire::MsgTx;
 use serde::Serialize;
 
+/// Maximum possible Decred supply in atoms (21,000,000 DCR).
+const MAX_ATOMS: u64 = 21_000_000 * 100_000_000;
 /// Maximum unconfirmed transactions retained in memory.
 const MAX_MEMPOOL_TXS: usize = 5_000;
 /// Maximum aggregate serialized transaction bytes retained in memory (`64 MiB`).
@@ -18,6 +20,60 @@ pub const MAX_MEMPOOL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ORPHAN_TXS: usize = 128;
 /// Maximum aggregate bytes retained in the orphan buffer (`4 MiB`).
 const MAX_ORPHAN_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum concurrent unconfirmed `TreasurySpend` transactions retained in mempool.
+const MAX_MEMPOOL_TSPENDS: usize = 7;
+/// Maximum inputs accepted for a single unsolicited P2P mempool transaction.
+const MAX_P2P_MEMPOOL_TX_INPUTS: usize = 256;
+
+fn verify_relay_tspend(
+    tx: &MsgTx,
+    store: &ChainStore,
+    total_in_atoms: u64,
+    total_out_atoms: u64,
+) -> std::result::Result<(), String> {
+    let tip_height = store
+        .chain_summary()
+        .map_err(|e| e.to_string())?
+        .indexed_height
+        .unwrap_or(0);
+    let next_height = tip_height.saturating_add(1);
+    if !store.network().is_treasury_active(next_height) {
+        return Err("treasury agenda is not active".into());
+    }
+    if total_in_atoms > MAX_ATOMS || total_out_atoms > MAX_ATOMS {
+        return Err("tspend value exceeds max atoms".into());
+    }
+    if total_in_atoms < total_out_atoms {
+        return Err("tspend outputs exceed input".into());
+    }
+    let (sig_bytes, pub_key) =
+        dcroxide_stake::check_tspend(tx).map_err(|e| format!("invalid tspend: {e}"))?;
+    let params = store.network().params();
+    if !params.pi_key_exists(&pub_key) {
+        return Err("tspend uses unrecognized Pi key".into());
+    }
+    let (start, end) = dcroxide_standalone::calc_tspend_window(
+        tx.expiry,
+        params.treasury_vote_interval,
+        params.treasury_vote_interval_multiplier,
+    )
+    .map_err(|e| format!("invalid tspend expiry: {e}"))?;
+    let tvi = u32::try_from(params.treasury_vote_interval).unwrap_or(u32::MAX);
+    if next_height > end || next_height.saturating_add(tvi) < start {
+        return Err("tspend expiry outside active relay window".into());
+    }
+    let sig_hash =
+        dcroxide_txscript::calc_signature_hash_checked(&[], dcroxide_txscript::SIG_HASH_ALL, tx, 0)
+            .map_err(|e| format!("tspend sighash failed: {e}"))?;
+    let sig = dcroxide_dcrec::secp256k1::schnorr::parse_signature(&sig_bytes)
+        .map_err(|e| format!("tspend bad signature: {e}"))?;
+    let pk = dcroxide_dcrec::secp256k1::schnorr::parse_pub_key(&pub_key)
+        .map_err(|e| format!("tspend bad pubkey: {e}"))?;
+    if !sig.verify(&sig_hash, &pk) {
+        return Err("tspend Schnorr signature verification failed".into());
+    }
+    Ok(())
+}
 
 fn standard_verify_flags(kind: TxKind) -> ScriptFlags {
     let base = ScriptFlags::DISCOURAGE_UPGRADABLE_NOPS
@@ -85,17 +141,31 @@ pub fn validate_relay_tx(tx: &MsgTx, network: DcrNetwork) -> std::result::Result
     Ok(kind)
 }
 
-/// Validates a user-submitted HTTP broadcast transaction against active [`ChainStore`] and
-/// [`Mempool`] UTXOs, enforcing input existence, unspentness, coinbase/stake maturity, fee
-/// non-negativity, and full `dcroxide_txscript` input signature/script execution.
-///
-/// Prevents prefix-hash (`txid`) mempool pinning where an attacker submits a valid Decred
-/// transaction prefix with a bogus witness (`signature_script`).
-pub fn validate_broadcast_tx(
+struct ConfirmedInputRef {
+    vin_idx: usize,
+    prev_hash: Hash,
+    prev_vout: u32,
+    prev_val: u64,
+    tree: u8,
+    tx_index: u32,
+}
+
+struct ValidatedBroadcast {
+    txid: Hash,
+    tx_kind: TxKind,
+    size: usize,
+    total_in_atoms: u64,
+    total_out_atoms: u64,
+    fee_atoms: u64,
+    confirmed_outpoints: Vec<(Hash, u32)>,
+    mempool_parents: Vec<Hash>,
+}
+
+fn validate_broadcast_inputs(
     tx: &MsgTx,
     store: &ChainStore,
     mempool: &Mempool,
-) -> std::result::Result<TxKind, String> {
+) -> std::result::Result<ValidatedBroadcast, String> {
     let kind = validate_relay_tx(tx, store.network())?;
     if kind == TxKind::TreasurySpend {
         return Err("treasury spend transactions cannot be broadcast via HTTP relay".into());
@@ -117,30 +187,44 @@ pub fn validate_broadcast_tx(
             .ok_or_else(|| "transaction output value overflow".to_string())
     })?;
 
-    let mut total_in_atoms = 0u64;
-    let mut verified_inputs = 0usize;
-
+    let mut non_null_vins: Vec<(usize, Hash, u32, i8)> = Vec::with_capacity(tx.tx_in.len());
     for (vin_idx, inp) in tx.tx_in.iter().enumerate() {
         let op = &inp.previous_out_point;
         if vin_idx == 0 && kind == TxKind::Vote && op.hash == Hash::ZERO && op.index == u32::MAX {
             continue;
         }
-
         if mempool.is_outpoint_spent_by_other(&op.hash, op.index, &txid) {
             return Err(format!(
                 "input {}:{} is already spent in mempool",
                 op.hash, op.index
             ));
         }
+        non_null_vins.push((vin_idx, op.hash, op.index, op.tree));
+    }
 
-        let (prev_value, prev_version, prev_pk_script) = if let Some(utxo) = store
-            .get_utxo(&op.hash, op.index)
-            .map_err(|e| e.to_string())?
-        {
-            if i8::try_from(utxo.tree).ok() != Some(op.tree) {
+    if non_null_vins.is_empty() {
+        return Err("transaction has no verifiable inputs".into());
+    }
+
+    let query_ops: Vec<(Hash, u32)> = non_null_vins
+        .iter()
+        .map(|&(_, h, idx, _)| (h, idx))
+        .collect();
+    let utxos = store.get_utxos(&query_ops).map_err(|e| e.to_string())?;
+
+    let mut confirmed_items: Vec<(usize, Hash, u32, u64)> = Vec::new();
+    let mut confirmed_parent_hashes: Vec<Hash> = Vec::new();
+    let mut confirmed_outpoints: Vec<(Hash, u32)> = Vec::new();
+    let mut mempool_parents: Vec<Hash> = Vec::new();
+    let mut total_in_atoms = 0u64;
+    let mut verified_inputs = 0usize;
+
+    for (&(vin_idx, prev_hash, prev_vout, prev_tree), utxo_opt) in non_null_vins.iter().zip(utxos) {
+        if let Some(utxo) = utxo_opt {
+            if i8::try_from(utxo.tree).ok() != Some(prev_tree) {
                 return Err(format!(
-                    "input {}:{} tree mismatch (expected {}, got {})",
-                    op.hash, op.index, utxo.tree, op.tree
+                    "input {prev_hash}:{prev_vout} tree mismatch (expected {}, got {prev_tree})",
+                    utxo.tree
                 ));
             }
             if matches!(
@@ -150,59 +234,110 @@ pub fn validate_broadcast_tx(
                 let spend_height = tip_height.saturating_add(1);
                 if spend_height.saturating_sub(utxo.height) < coinbase_maturity {
                     return Err(format!(
-                        "input {}:{} has not reached required maturity ({coinbase_maturity})",
-                        op.hash, op.index
+                        "input {prev_hash}:{prev_vout} has not reached required maturity ({coinbase_maturity})"
                     ));
                 }
             }
-            let Some((loc, prev_tx)) = store.read_tx(&op.hash).map_err(|e| e.to_string())? else {
-                return Err(format!("missing parent transaction {}", op.hash));
-            };
-            if loc.disapproved {
+            confirmed_items.push((vin_idx, prev_hash, prev_vout, utxo.value_atoms));
+            confirmed_parent_hashes.push(prev_hash);
+            confirmed_outpoints.push((prev_hash, prev_vout));
+        } else if let Some(parent_mp) = mempool.get(&prev_hash) {
+            let Some(prev_out) = parent_mp.tx.tx_out.get(prev_vout as usize) else {
                 return Err(format!(
-                    "input {}:{} belongs to a disapproved transaction",
-                    op.hash, op.index
-                ));
-            }
-            let Some(prev_out) = prev_tx.tx_out.get(op.index as usize) else {
-                return Err(format!(
-                    "input {}:{} output index out of bounds",
-                    op.hash, op.index
-                ));
-            };
-            (
-                utxo.value_atoms,
-                prev_out.version,
-                prev_out.pk_script.clone(),
-            )
-        } else if let Some(parent_mp) = mempool.get(&op.hash) {
-            let Some(prev_out) = parent_mp.tx.tx_out.get(op.index as usize) else {
-                return Err(format!(
-                    "unconfirmed input {}:{} output index out of bounds",
-                    op.hash, op.index
+                    "unconfirmed input {prev_hash}:{prev_vout} output index out of bounds"
                 ));
             };
             if is_unspendable(prev_out.value, &prev_out.pk_script) {
                 return Err(format!(
-                    "unconfirmed input {}:{} is unspendable",
-                    op.hash, op.index
+                    "unconfirmed input {prev_hash}:{prev_vout} is unspendable"
                 ));
             }
             let val = u64::try_from(prev_out.value)
-                .map_err(|_| format!("negative output value on input {}:{}", op.hash, op.index))?;
-            (val, prev_out.version, prev_out.pk_script.clone())
+                .map_err(|_| format!("negative output value on input {prev_hash}:{prev_vout}"))?;
+            verify_input_script(
+                tx,
+                &txid,
+                vin_idx,
+                prev_out.version,
+                &prev_out.pk_script,
+                flags,
+            )?;
+            total_in_atoms = total_in_atoms
+                .checked_add(val)
+                .ok_or_else(|| "transaction input value overflow".to_string())?;
+            verified_inputs += 1;
+            if !mempool_parents.contains(&prev_hash) {
+                mempool_parents.push(prev_hash);
+            }
         } else {
             return Err(format!(
-                "input {}:{} is missing or already spent",
-                op.hash, op.index
+                "input {prev_hash}:{prev_vout} is missing or already spent"
             ));
-        };
+        }
+    }
 
-        verify_input_script(tx, &txid, vin_idx, prev_version, &prev_pk_script, flags)?;
-        total_in_atoms = total_in_atoms
-            .checked_add(prev_value)
-            .ok_or_else(|| "transaction input value overflow".to_string())?;
-        verified_inputs += 1;
+    if !confirmed_items.is_empty() {
+        let locs = store
+            .get_tx_locs(&confirmed_parent_hashes)
+            .map_err(|e| e.to_string())?;
+        let mut by_height: BTreeMap<u32, Vec<ConfirmedInputRef>> = BTreeMap::new();
+        for ((vin_idx, prev_hash, prev_vout, prev_val), loc_opt) in
+            confirmed_items.into_iter().zip(locs)
+        {
+            let Some(loc) = loc_opt else {
+                return Err(format!("missing parent transaction {prev_hash}"));
+            };
+            if loc.disapproved {
+                return Err(format!(
+                    "input {prev_hash}:{prev_vout} belongs to a disapproved transaction"
+                ));
+            }
+            by_height
+                .entry(loc.height)
+                .or_default()
+                .push(ConfirmedInputRef {
+                    vin_idx,
+                    prev_hash,
+                    prev_vout,
+                    prev_val,
+                    tree: loc.tree,
+                    tx_index: loc.tx_index,
+                });
+        }
+
+        for (height, items) in by_height {
+            let Some(blk) = store.read_block_arc(height).map_err(|e| e.to_string())? else {
+                return Err(format!("missing parent block at height {height}"));
+            };
+            for item in items {
+                let slice = if item.tree == 0 {
+                    &blk.transactions
+                } else {
+                    &blk.stransactions
+                };
+                let Some(prev_tx) = slice.get(item.tx_index as usize) else {
+                    return Err(format!("missing parent transaction {}", item.prev_hash));
+                };
+                let Some(prev_out) = prev_tx.tx_out.get(item.prev_vout as usize) else {
+                    return Err(format!(
+                        "input {}:{} output index out of bounds",
+                        item.prev_hash, item.prev_vout
+                    ));
+                };
+                verify_input_script(
+                    tx,
+                    &txid,
+                    item.vin_idx,
+                    prev_out.version,
+                    &prev_out.pk_script,
+                    flags,
+                )?;
+                total_in_atoms = total_in_atoms
+                    .checked_add(item.prev_val)
+                    .ok_or_else(|| "transaction input value overflow".to_string())?;
+                verified_inputs += 1;
+            }
+        }
     }
 
     if verified_inputs == 0 {
@@ -214,7 +349,36 @@ pub fn validate_broadcast_tx(
         ));
     }
 
-    Ok(kind)
+    let fee_atoms = if matches!(kind, TxKind::Coinbase | TxKind::TreasuryBase | TxKind::Vote) {
+        0
+    } else {
+        total_in_atoms.saturating_sub(total_out_atoms)
+    };
+
+    Ok(ValidatedBroadcast {
+        txid,
+        tx_kind: kind,
+        size: tx.serialize_size(),
+        total_in_atoms,
+        total_out_atoms,
+        fee_atoms,
+        confirmed_outpoints,
+        mempool_parents,
+    })
+}
+
+/// Validates a user-submitted HTTP broadcast transaction against active [`ChainStore`] and
+/// [`Mempool`] UTXOs, enforcing input existence, unspentness, coinbase/stake maturity, fee
+/// non-negativity, and full `dcroxide_txscript` input signature/script execution.
+///
+/// Prevents prefix-hash (`txid`) mempool pinning where an attacker submits a valid Decred
+/// transaction prefix with a bogus witness (`signature_script`).
+pub fn validate_broadcast_tx(
+    tx: &MsgTx,
+    store: &ChainStore,
+    mempool: &Mempool,
+) -> std::result::Result<TxKind, String> {
+    validate_broadcast_inputs(tx, store, mempool).map(|v| v.tx_kind)
 }
 
 /// Single live transaction held in the explorer mempool.
@@ -484,6 +648,89 @@ impl Mempool {
         accepted
     }
 
+    /// Single-pass atomic validation and insertion for user-submitted HTTP broadcast
+    /// transactions. Validates inputs, maturity, and scripts once, then atomically re-checks
+    /// mempool double-spend conflicts, unconfirmed parent presence, and confirmed UTXO
+    /// presence under the write lock before inserting.
+    pub fn accept_broadcast_tx(
+        &self,
+        tx: MsgTx,
+        store: &ChainStore,
+    ) -> std::result::Result<Arc<MempoolEntry>, String> {
+        let validated = validate_broadcast_inputs(&tx, store, self)?;
+        if validated.size > self.max_bytes {
+            return Err("transaction exceeds mempool byte capacity".into());
+        }
+
+        let first_seen = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+
+        let entry = Arc::new(MempoolEntry {
+            txid: validated.txid,
+            tx,
+            tx_kind: validated.tx_kind,
+            size: validated.size,
+            total_in_atoms: validated.total_in_atoms,
+            total_out_atoms: validated.total_out_atoms,
+            fee_atoms: validated.fee_atoms,
+            first_seen,
+        });
+
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| "mempool lock poisoned".to_string())?;
+
+        // Re-check for concurrent double-spend conflicts under the write lock.
+        for (vin_idx, inp) in entry.tx.tx_in.iter().enumerate() {
+            let op = &inp.previous_out_point;
+            let is_null = op.hash == Hash::ZERO && op.index == u32::MAX;
+            if is_null || (entry.tx_kind == TxKind::Vote && vin_idx == 0) {
+                continue;
+            }
+            if guard
+                .spent_outpoints
+                .get(&(op.hash, op.index))
+                .is_some_and(|spender| spender != &validated.txid)
+            {
+                return Err(format!(
+                    "input {}:{} is already spent in mempool",
+                    op.hash, op.index
+                ));
+            }
+        }
+        for parent in &validated.mempool_parents {
+            if !guard.entries.contains_key(parent) {
+                return Err(format!(
+                    "unconfirmed parent {parent} is no longer in mempool"
+                ));
+            }
+        }
+        if !validated.confirmed_outpoints.is_empty()
+            && !store
+                .all_utxos_present(&validated.confirmed_outpoints)
+                .map_err(|e| e.to_string())?
+        {
+            return Err("confirmed input was spent concurrently".into());
+        }
+
+        if guard.entries.contains_key(&validated.txid) {
+            guard.remove_entry(&validated.txid);
+        }
+        while !guard.entries.is_empty()
+            && (guard.entries.len() >= self.max_txs
+                || guard.total_bytes.saturating_add(validated.size) > self.max_bytes)
+        {
+            let Some(&(_, oldest_key)) = guard.by_age.first() else {
+                break;
+            };
+            guard.remove_entry(&oldest_key);
+        }
+        guard.insert_entry(Arc::clone(&entry));
+        Ok(entry)
+    }
+
     /// Inserts or replaces an already-validated unconfirmed transaction in the mempool.
     pub fn insert_or_replace(&self, tx: MsgTx, store: &ChainStore) -> Option<Arc<MempoolEntry>> {
         self.insert_inner(tx, store, true)
@@ -495,6 +742,9 @@ impl Mempool {
         store: &ChainStore,
         replace_existing: bool,
     ) -> Option<Arc<MempoolEntry>> {
+        if !replace_existing && tx.tx_in.len() > MAX_P2P_MEMPOOL_TX_INPUTS {
+            return None;
+        }
         let tx_kind = validate_relay_tx(&tx, store.network()).ok()?;
         let size = tx.serialize_size();
         if size > self.max_bytes {
@@ -513,51 +763,54 @@ impl Mempool {
         let total_out_atoms: u64 = tx
             .tx_out
             .iter()
-            .fold(0u64, |acc, o| acc.saturating_add(o.value.max(0) as u64));
+            .try_fold(0u64, |acc, o| u64::try_from(o.value).ok()?.checked_add(acc))?;
 
         let mut missing_parents: Vec<Hash> = Vec::new();
         let mut verified_inputs = 0usize;
         let total_in_atoms = match tx_kind {
             TxKind::Coinbase | TxKind::TreasuryBase => total_out_atoms,
-            TxKind::TreasurySpend => tx.tx_in.first().map_or(0, |i| i.value_in.max(0) as u64),
+            TxKind::TreasurySpend => {
+                let debit = u64::try_from(tx.tx_in.first()?.value_in).ok()?;
+                verify_relay_tspend(&tx, store, debit, total_out_atoms).ok()?;
+                debit
+            }
             _ => {
                 let mut sum = 0u64;
+                let mut non_null_vins: Vec<(usize, Hash, u32, i8)> =
+                    Vec::with_capacity(tx.tx_in.len());
                 for (vin_idx, inp) in tx.tx_in.iter().enumerate() {
                     if tx_kind == TxKind::Vote && vin_idx == 0 {
                         sum = sum.saturating_add(inp.value_in.max(0) as u64);
                         continue;
                     }
                     let op = &inp.previous_out_point;
-                    if !replace_existing
-                        && self.is_outpoint_spent_by_other(&op.hash, op.index, &txid)
-                    {
+                    if self.is_outpoint_spent_by_other(&op.hash, op.index, &txid) {
                         return None;
                     }
-                    if let Ok(Some(utxo)) = store.get_utxo(&op.hash, op.index) {
-                        let Ok(Some((loc, prev_tx))) = store.read_tx(&op.hash) else {
-                            return None;
-                        };
-                        if loc.disapproved {
+                    non_null_vins.push((vin_idx, op.hash, op.index, op.tree));
+                }
+
+                let query_ops: Vec<(Hash, u32)> = non_null_vins
+                    .iter()
+                    .map(|&(_, h, idx, _)| (h, idx))
+                    .collect();
+                let utxos = store.get_utxos(&query_ops).ok()?;
+
+                let mut confirmed_items: Vec<(usize, Hash, u32, u64)> = Vec::new();
+                let mut confirmed_parent_hashes: Vec<Hash> = Vec::new();
+                let mut missing_candidates: Vec<Hash> = Vec::new();
+
+                for (&(vin_idx, prev_hash, prev_vout, prev_tree), utxo_opt) in
+                    non_null_vins.iter().zip(utxos)
+                {
+                    if let Some(utxo) = utxo_opt {
+                        if i8::try_from(utxo.tree).ok() != Some(prev_tree) {
                             return None;
                         }
-                        let prev_out = prev_tx.tx_out.get(op.index as usize)?;
-                        if !replace_existing
-                            && verify_input_script(
-                                &tx,
-                                &txid,
-                                vin_idx,
-                                prev_out.version,
-                                &prev_out.pk_script,
-                                flags,
-                            )
-                            .is_err()
-                        {
-                            return None;
-                        }
-                        sum = sum.saturating_add(utxo.value_atoms);
-                        verified_inputs += 1;
-                    } else if let Some(parent_mp) = self.get(&op.hash) {
-                        let prev_out = parent_mp.tx.tx_out.get(op.index as usize)?;
+                        confirmed_items.push((vin_idx, prev_hash, prev_vout, utxo.value_atoms));
+                        confirmed_parent_hashes.push(prev_hash);
+                    } else if let Some(parent_mp) = self.get(&prev_hash) {
+                        let prev_out = parent_mp.tx.tx_out.get(prev_vout as usize)?;
                         if is_unspendable(prev_out.value, &prev_out.pk_script) {
                             return None;
                         }
@@ -574,18 +827,75 @@ impl Mempool {
                         {
                             return None;
                         }
-                        sum = sum.saturating_add(prev_out.value.max(0) as u64);
+                        sum = sum.checked_add(u64::try_from(prev_out.value).ok()?)?;
                         verified_inputs += 1;
-                    } else {
+                    } else if !missing_candidates.contains(&prev_hash) {
+                        missing_candidates.push(prev_hash);
+                    }
+                }
+
+                if !missing_candidates.is_empty() {
+                    let locs = store.get_tx_locs(&missing_candidates).ok()?;
+                    for (parent_hash, loc_opt) in missing_candidates.into_iter().zip(locs) {
                         // If the parent is already confirmed (and not disapproved) in `store`,
                         // this outpoint is already spent or invalid — reject instead of buffering.
-                        if let Ok(Some(loc)) = store.get_tx_loc(&op.hash)
+                        if let Some(loc) = loc_opt
                             && !loc.disapproved
                         {
                             return None;
                         }
-                        if !missing_parents.contains(&op.hash) {
-                            missing_parents.push(op.hash);
+                        missing_parents.push(parent_hash);
+                    }
+                }
+
+                if missing_parents.is_empty() && !confirmed_items.is_empty() {
+                    let locs = store.get_tx_locs(&confirmed_parent_hashes).ok()?;
+                    let mut by_height: BTreeMap<u32, Vec<ConfirmedInputRef>> = BTreeMap::new();
+                    for ((vin_idx, prev_hash, prev_vout, prev_val), loc_opt) in
+                        confirmed_items.into_iter().zip(locs)
+                    {
+                        let loc = loc_opt?;
+                        if loc.disapproved {
+                            return None;
+                        }
+                        by_height
+                            .entry(loc.height)
+                            .or_default()
+                            .push(ConfirmedInputRef {
+                                vin_idx,
+                                prev_hash,
+                                prev_vout,
+                                prev_val,
+                                tree: loc.tree,
+                                tx_index: loc.tx_index,
+                            });
+                    }
+
+                    for (height, items) in by_height {
+                        let blk = store.read_block_arc(height).ok()??;
+                        for item in items {
+                            let slice = if item.tree == 0 {
+                                &blk.transactions
+                            } else {
+                                &blk.stransactions
+                            };
+                            let prev_tx = slice.get(item.tx_index as usize)?;
+                            let prev_out = prev_tx.tx_out.get(item.prev_vout as usize)?;
+                            if !replace_existing
+                                && verify_input_script(
+                                    &tx,
+                                    &txid,
+                                    item.vin_idx,
+                                    prev_out.version,
+                                    &prev_out.pk_script,
+                                    flags,
+                                )
+                                .is_err()
+                            {
+                                return None;
+                            }
+                            sum = sum.checked_add(item.prev_val)?;
+                            verified_inputs += 1;
                         }
                     }
                 }
@@ -636,28 +946,36 @@ impl Mempool {
         let Ok(mut guard) = self.inner.write() else {
             return None;
         };
-        if guard.entries.contains_key(&txid) {
-            if !replace_existing {
+        if guard.entries.contains_key(&txid) && !replace_existing {
+            return None;
+        }
+        // Re-check for a concurrent double-spend under the write lock (including replacements).
+        for (vin_idx, inp) in entry.tx.tx_in.iter().enumerate() {
+            let op = &inp.previous_out_point;
+            let is_null = op.hash == Hash::ZERO && op.index == u32::MAX;
+            if is_null || (tx_kind == TxKind::Vote && vin_idx == 0) {
+                continue;
+            }
+            if guard
+                .spent_outpoints
+                .get(&(op.hash, op.index))
+                .is_some_and(|spender| spender != &txid)
+            {
                 return None;
             }
-            guard.remove_entry(&txid);
         }
-        // Re-check for a concurrent double-spend under the write lock.
-        if !replace_existing {
-            for (vin_idx, inp) in entry.tx.tx_in.iter().enumerate() {
-                let op = &inp.previous_out_point;
-                let is_null = op.hash == Hash::ZERO && op.index == u32::MAX;
-                if is_null || (tx_kind == TxKind::Vote && vin_idx == 0) {
-                    continue;
-                }
-                if guard
-                    .spent_outpoints
-                    .get(&(op.hash, op.index))
-                    .is_some_and(|spender| spender != &txid)
-                {
-                    return None;
-                }
+        if tx_kind == TxKind::TreasurySpend {
+            let active_tspends = guard
+                .entries
+                .values()
+                .filter(|e| e.tx_kind == TxKind::TreasurySpend && e.txid != txid)
+                .count();
+            if active_tspends >= MAX_MEMPOOL_TSPENDS {
+                return None;
             }
+        }
+        if guard.entries.contains_key(&txid) {
+            guard.remove_entry(&txid);
         }
         while !guard.entries.is_empty()
             && (guard.entries.len() >= self.max_txs

@@ -7,6 +7,10 @@ use dcroxide_txscript::stdaddr::{
     new_address_script_hash_v0_from_hash,
 };
 use dcroxide_txscript::stdscript::{ScriptType, extract_addrs};
+use dcroxide_txscript::{
+    OP_1, OP_2, OP_CHECKSIG, OP_CHECKSIGALT, OP_DATA_20, OP_DUP, OP_EQUAL, OP_EQUALVERIFY,
+    OP_HASH160, OP_SSGEN, OP_SSRTX, OP_SSTX, OP_SSTXCHANGE, OP_TGEN,
+};
 use dcroxide_wire::MsgTx;
 use serde::{Deserialize, Serialize};
 
@@ -197,7 +201,9 @@ pub struct HeaderMeta {
 }
 
 /// Pointer into an append-only compressed block segment file (`blocks/blkNNNNN.dat`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct BlockBlobPtr {
     /// Segment file number (`blk{file_id:05}.dat`).
     pub file_id: u32,
@@ -511,6 +517,113 @@ impl AddrKey {
     pub const fn as_bytes(&self) -> &[u8; 21] {
         &self.0
     }
+
+    /// Reconstructs the exact version-0 `pk_script` bytes for hash-based
+    /// standard and stake/treasury-tagged outputs without reading the block blob.
+    ///
+    /// Returns `None` for scripts whose raw bytes cannot be recovered from
+    /// `(script_kind, addr_key)` alone (e.g. bare `P2PK` or `MultiSig`).
+    pub fn reconstruct_v0_pk_script(self, kind: ScriptKind) -> Option<Vec<u8>> {
+        let h = &self.0[1..];
+        let addr_kind = self.0[0];
+        let build_p2pkh = |prefix: Option<u8>| {
+            let mut out = Vec::with_capacity(25 + usize::from(prefix.is_some()));
+            if let Some(op) = prefix {
+                out.push(op);
+            }
+            out.extend_from_slice(&[OP_DUP, OP_HASH160, OP_DATA_20]);
+            out.extend_from_slice(h);
+            out.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+            out
+        };
+        let build_p2sh = |prefix: Option<u8>| {
+            let mut out = Vec::with_capacity(23 + usize::from(prefix.is_some()));
+            if let Some(op) = prefix {
+                out.push(op);
+            }
+            out.extend_from_slice(&[OP_HASH160, OP_DATA_20]);
+            out.extend_from_slice(h);
+            out.push(OP_EQUAL);
+            out
+        };
+
+        match kind {
+            ScriptKind::P2pkhEcdsa if addr_kind == Self::KIND_P2PKH_ECDSA => {
+                Some(build_p2pkh(None))
+            }
+            ScriptKind::P2pkhEd25519 if addr_kind == Self::KIND_P2PKH_ED25519 => {
+                let mut out = Vec::with_capacity(26);
+                out.extend_from_slice(&[OP_DUP, OP_HASH160, OP_DATA_20]);
+                out.extend_from_slice(h);
+                out.extend_from_slice(&[OP_EQUALVERIFY, OP_1, OP_CHECKSIGALT]);
+                Some(out)
+            }
+            ScriptKind::P2pkhSchnorr if addr_kind == Self::KIND_P2PKH_SCHNORR => {
+                let mut out = Vec::with_capacity(26);
+                out.extend_from_slice(&[OP_DUP, OP_HASH160, OP_DATA_20]);
+                out.extend_from_slice(h);
+                out.extend_from_slice(&[OP_EQUALVERIFY, OP_2, OP_CHECKSIGALT]);
+                Some(out)
+            }
+            ScriptKind::P2sh if addr_kind == Self::KIND_P2SH => Some(build_p2sh(None)),
+            ScriptKind::TicketSubmission
+            | ScriptKind::TicketChange
+            | ScriptKind::VoteGen
+            | ScriptKind::RevocationGen
+            | ScriptKind::TreasuryGen => {
+                let prefix = match kind {
+                    ScriptKind::TicketSubmission => OP_SSTX,
+                    ScriptKind::TicketChange => OP_SSTXCHANGE,
+                    ScriptKind::VoteGen => OP_SSGEN,
+                    ScriptKind::RevocationGen => OP_SSRTX,
+                    ScriptKind::TreasuryGen => OP_TGEN,
+                    _ => unreachable!(),
+                };
+                match addr_kind {
+                    Self::KIND_P2PKH_ECDSA => Some(build_p2pkh(Some(prefix))),
+                    Self::KIND_P2SH => Some(build_p2sh(Some(prefix))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Fast-resolved address UTXO row returned from a single `redb` read transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAddrUtxo {
+    /// Creating transaction hash.
+    pub txid: dcroxide_chainhash::Hash,
+    /// Output index within the transaction.
+    pub vout: u32,
+    /// Output value in atoms.
+    pub value_atoms: u64,
+    /// Block height containing the UTXO.
+    pub height: u32,
+    /// Block Unix timestamp.
+    pub block_time: u32,
+    /// Block hash bytes.
+    pub block_hash: [u8; 32],
+    /// Transaction tree (`0` = regular, `1` = stake).
+    pub tree: u8,
+    /// Reconstructed version-0 `pk_script` if recoverable without reading the block blob.
+    pub pk_script: Option<Vec<u8>>,
+}
+
+/// Single-transaction block header bundle for fast header API responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockHeaderInfo {
+    /// Block metadata row.
+    pub meta: BlockMeta,
+    /// Current indexed tip height.
+    pub tip_height: u32,
+    /// Hash of the next block (`height + 1`), if present.
+    pub next_hash: Option<[u8; 32]>,
+    /// 11-block median time past.
+    pub median_time: u32,
+    /// 6-byte consensus lottery `final_state`.
+    pub final_state: [u8; 6],
 }
 
 /// Active unspent transaction output stored in `utxos`.

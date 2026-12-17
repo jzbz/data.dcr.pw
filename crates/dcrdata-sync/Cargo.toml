@@ -15,6 +15,7 @@ arc-swap.workspace = true
 dcrdata-db.workspace = true
 dcroxide-chaincfg.workspace = true
 dcroxide-chainhash.workspace = true
+dcroxide-dcrec.workspace = true
 dcroxide-stake.workspace = true
 dcroxide-standalone.workspace = true
 dcroxide-txscript.workspace = true

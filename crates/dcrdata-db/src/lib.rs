@@ -13,10 +13,10 @@ pub use crawler::CrawlerStore;
 pub use error::{DbError, Result};
 pub use network::DcrNetwork;
 pub use types::{
-    AddrKey, AddrTotals, AddrUndoDelta, AgendaChoiceTally, AgendaSummary, BlockBlobPtr, BlockMeta,
-    BlockUndo, ChainSummary, CrawledNode, DailyStats, GeoRecord, HeaderMeta, PowEra, ScriptKind,
-    TreasuryEvent, TreasuryEventKind, TreeUndo, TxKind, TxLoc, UtxoEntry, classify_standalone_tx,
-    classify_tx,
+    AddrKey, AddrTotals, AddrUndoDelta, AgendaChoiceTally, AgendaSummary, BlockBlobPtr,
+    BlockHeaderInfo, BlockMeta, BlockUndo, ChainSummary, CrawledNode, DailyStats, GeoRecord,
+    HeaderMeta, PowEra, ResolvedAddrUtxo, ScriptKind, TreasuryEvent, TreasuryEventKind, TreeUndo,
+    TxKind, TxLoc, UtxoEntry, classify_standalone_tx, classify_tx,
 };
 
 use std::path::Path;
@@ -1350,6 +1350,147 @@ mod tests {
         assert!(
             err.to_string().contains("spends missing UTXO"),
             "expected missing UTXO error for stake tx, got: {err}"
+        );
+    }
+
+    #[test]
+    fn fast_utxo_header_txid_and_lru_cache_avoid_redundant_block_decodes() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 16 * 1024 * 1024).unwrap();
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+        let alice = [0x41u8; 20];
+        let bob = [0x42u8; 20];
+
+        let cb1 = make_coinbase(1, p2pkh_script(alice), 50_0000_0000);
+        let cb1_hash = cb1.tx_hash();
+        let spend1 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1_hash,
+                    index: 1,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 50_0000_0000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 30_0000_0000,
+                    version: 0,
+                    pk_script: p2pkh_script(bob),
+                },
+                TxOut {
+                    value: 19_9900_0000,
+                    version: 0,
+                    pk_script: p2pkh_script(alice),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let spend1_hash = spend1.tx_hash();
+        let mut blk1 = make_block(
+            &genesis,
+            1,
+            1_700_000_000,
+            0x0001,
+            vec![cb1, spend1],
+            vec![],
+        );
+        blk1.header.final_state = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+
+        let (_, txids) = store
+            .connect_blocks_batch_with_txids(&[(0, &genesis), (1, &blk1)], true)
+            .unwrap();
+        assert!(txids.contains(&cb1_hash));
+        assert!(txids.contains(&spend1_hash));
+
+        // 1. Fast header lookup, txid lookup, positioned lookup, and fast UTXO resolution
+        //    must all complete with ZERO full-block blob decodes.
+        let misses_before = store.block_decode_misses();
+        let hdr = store.get_block_header_info(1).unwrap().unwrap();
+        assert_eq!(hdr.final_state, [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
+        let hdr_by_hash = store
+            .get_block_header_info_by_hash(&blk1.block_hash())
+            .unwrap()
+            .unwrap();
+        assert_eq!(hdr_by_hash.final_state, hdr.final_state);
+
+        let (reg_ids, stk_ids) = store.get_block_txids(1).unwrap().unwrap();
+        assert_eq!(reg_ids, vec![cb1_hash, spend1_hash]);
+        assert_eq!(stk_ids, [] as [Hash; 0]);
+
+        let positioned = store
+            .resolve_positioned_txids(&[(1, 0, 0), (1, 0, 1)])
+            .unwrap();
+        assert_eq!(positioned, vec![Some(cb1_hash), Some(spend1_hash)]);
+
+        let (_, bob_key) = AddrKey::from_script(0, &p2pkh_script(bob), DcrNetwork::Simnet);
+        let (tip, fast_utxos) = store
+            .resolve_addr_utxos_fast(&bob_key.unwrap(), 10)
+            .unwrap();
+        assert_eq!(tip, 1);
+        assert_eq!(fast_utxos.len(), 1);
+        assert_eq!(
+            fast_utxos[0].pk_script.as_deref(),
+            Some(p2pkh_script(bob).as_slice())
+        );
+        assert_eq!(
+            store.block_decode_misses(),
+            misses_before,
+            "fast header, txid, and UTXO queries must not decode block blobs"
+        );
+
+        // 2. Repeated `read_tx` lookups on the same block incur only 1 LRU decode miss.
+        let _ = store.read_tx(&cb1_hash).unwrap().unwrap();
+        let _ = store.read_tx(&spend1_hash).unwrap().unwrap();
+        let _ = store.read_tx(&cb1_hash).unwrap().unwrap();
+        assert_eq!(store.block_decode_misses(), misses_before + 1);
+
+        // 3. Value-inflating regular transaction must be rejected on connect.
+        let cb2 = make_coinbase(2, p2pkh_script(alice), 50_0000_0000);
+        let inflating = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: spend1_hash,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 30_0000_0000,
+                block_height: 1,
+                block_index: 1,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![TxOut {
+                value: 31_0000_0000,
+                version: 0,
+                pk_script: p2pkh_script(bob),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let blk_inflate = make_block(
+            &blk1,
+            2,
+            1_700_000_300,
+            0x0001,
+            vec![cb2, inflating],
+            vec![],
+        );
+        let err = store
+            .connect_blocks_batch(&[(2, &blk_inflate)])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceed inputs"),
+            "expected value conservation error, got: {err}"
         );
     }
 }

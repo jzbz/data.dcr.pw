@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use dcrdata_db::{ChainStore, ChainSummary, DcrNetwork};
+use dcrdata_db::{ChainStore, ChainSummary, DcrNetwork, TxKind, classify_tx};
 use dcroxide_chainhash::Hash;
 use dcroxide_wire::{InvType, InvVect, Message, MsgBlock, MsgGetData, MsgNotFound};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
@@ -16,9 +16,14 @@ use tracing::{debug, info, warn};
 
 use crate::SyncStatus;
 use crate::error::{Result, SyncError};
-use crate::live::LiveEvent;
+use crate::live::{LiveEvent, TxBroadcaster};
 use crate::mempool::Mempool;
 use crate::peer_pool::connect_peer;
+
+/// Maximum unrequested `Message::Block` frames tolerated from a peer during a single chunk fetch.
+const MAX_UNEXPECTED_BLOCKS_PER_CHUNK: usize = 2;
+/// Maximum non-block P2P frames tolerated from a peer during a single chunk fetch.
+const MAX_NON_BLOCK_FRAMES_PER_CHUNK: usize = 64;
 
 /// Tuning parameters for parallel block downloading and batch indexing.
 #[derive(Debug, Clone)]
@@ -47,9 +52,10 @@ impl Default for BlockSyncConfig {
     }
 }
 
-/// Validates a downloaded Decred [`MsgBlock`]'s hash, height, serialized size, and
+/// Validates a downloaded Decred [`MsgBlock`]'s hash, height, serialized size,
 /// transaction merkle roots (pre-DCP-0005 separate regular+stake roots or DCP-0005
-/// combined merkle root).
+/// combined merkle root), coinbase placement, per-tx sanity, stake tree types,
+/// TSpend Schnorr signature against sanctioned Pi keys, and header stake counters.
 pub fn verify_block_integrity(
     block: &MsgBlock,
     expected_height: u32,
@@ -102,6 +108,126 @@ pub fn verify_block_integrity(
             return Err(SyncError::Protocol(format!(
                 "stake merkle root mismatch at height {expected_height}: header {}, computed {stake_root}",
                 block.header.stake_root
+            )));
+        }
+    }
+
+    if expected_height > 0 {
+        let params = network.params();
+        let max_tx_size = params.max_tx_size as u64;
+        let treasury_active = network.is_treasury_active(expected_height);
+
+        if block.transactions.is_empty() {
+            return Err(SyncError::Protocol(format!(
+                "block {expected_height} has no regular transactions (missing coinbase)"
+            )));
+        }
+        if !dcroxide_standalone::is_coin_base_tx(&block.transactions[0], treasury_active) {
+            return Err(SyncError::Protocol(format!(
+                "block {expected_height} transactions[0] is not a valid coinbase"
+            )));
+        }
+        for (idx, tx) in block.transactions.iter().enumerate() {
+            dcroxide_standalone::check_transaction_sanity(tx, max_tx_size).map_err(|e| {
+                SyncError::Protocol(format!(
+                    "block {expected_height} regular tx[{idx}] failed sanity check: {e}"
+                ))
+            })?;
+            if idx > 0 && dcroxide_standalone::is_coin_base_tx(tx, treasury_active) {
+                return Err(SyncError::Protocol(format!(
+                    "block {expected_height} regular tx[{idx}] is an unexpected coinbase"
+                )));
+            }
+        }
+
+        let mut voters = 0u32;
+        let mut fresh_stake = 0u32;
+        let mut revocations = 0u32;
+        for (idx, stx) in block.stransactions.iter().enumerate() {
+            dcroxide_standalone::check_transaction_sanity(stx, max_tx_size).map_err(|e| {
+                SyncError::Protocol(format!(
+                    "block {expected_height} stake tx[{idx}] failed sanity check: {e}"
+                ))
+            })?;
+            match classify_tx(stx, 1, idx as u32, treasury_active) {
+                TxKind::Vote => voters = voters.saturating_add(1),
+                TxKind::Ticket => fresh_stake = fresh_stake.saturating_add(1),
+                TxKind::Revocation => revocations = revocations.saturating_add(1),
+                TxKind::TreasuryBase => {
+                    if !treasury_active || idx != 0 {
+                        return Err(SyncError::Protocol(format!(
+                            "block {expected_height} stake tx[{idx}] unexpected treasurybase"
+                        )));
+                    }
+                }
+                TxKind::TreasuryAdd => {
+                    if !treasury_active {
+                        return Err(SyncError::Protocol(format!(
+                            "block {expected_height} stake tx[{idx}] treasuryadd before activation"
+                        )));
+                    }
+                }
+                TxKind::TreasurySpend => {
+                    if !treasury_active {
+                        return Err(SyncError::Protocol(format!(
+                            "block {expected_height} stake tx[{idx}] tspend before activation"
+                        )));
+                    }
+                    let (sig_bytes, pub_key) = dcroxide_stake::check_tspend(stx).map_err(|e| {
+                        SyncError::Protocol(format!(
+                            "block {expected_height} stake tx[{idx}] invalid tspend: {e}"
+                        ))
+                    })?;
+                    if !params.pi_key_exists(&pub_key) {
+                        return Err(SyncError::Protocol(format!(
+                            "block {expected_height} stake tx[{idx}] tspend uses unrecognized Pi key"
+                        )));
+                    }
+                    let sig_hash = dcroxide_txscript::calc_signature_hash_checked(
+                        &[],
+                        dcroxide_txscript::SIG_HASH_ALL,
+                        stx,
+                        0,
+                    )
+                    .map_err(|e| {
+                        SyncError::Protocol(format!(
+                            "block {expected_height} stake tx[{idx}] tspend sighash error: {e}"
+                        ))
+                    })?;
+                    let sig = dcroxide_dcrec::secp256k1::schnorr::parse_signature(&sig_bytes)
+                        .map_err(|e| {
+                            SyncError::Protocol(format!(
+                                "block {expected_height} stake tx[{idx}] tspend bad signature: {e}"
+                            ))
+                        })?;
+                    let pk = dcroxide_dcrec::secp256k1::schnorr::parse_pub_key(&pub_key).map_err(
+                        |e| {
+                            SyncError::Protocol(format!(
+                                "block {expected_height} stake tx[{idx}] tspend bad pubkey: {e}"
+                            ))
+                        },
+                    )?;
+                    if !sig.verify(&sig_hash, &pk) {
+                        return Err(SyncError::Protocol(format!(
+                            "block {expected_height} stake tx[{idx}] tspend Schnorr signature failed"
+                        )));
+                    }
+                }
+                TxKind::Regular | TxKind::Coinbase => {
+                    return Err(SyncError::Protocol(format!(
+                        "block {expected_height} stake tx[{idx}] is not a valid stake transaction"
+                    )));
+                }
+            }
+        }
+
+        if voters != u32::from(block.header.voters)
+            || fresh_stake != u32::from(block.header.fresh_stake)
+            || revocations != u32::from(block.header.revocations)
+        {
+            return Err(SyncError::Protocol(format!(
+                "block {expected_height} stake counts mismatch: header ({},{},{}) != body ({voters},{fresh_stake},{revocations})",
+                block.header.voters, block.header.fresh_stake, block.header.revocations
             )));
         }
     }
@@ -289,22 +415,11 @@ fn run_indexer_thread(store: &ChainStore, rx: std::sync::mpsc::Receiver<IndexerC
             } => {
                 let res = {
                     let refs: Vec<(u32, &MsgBlock)> = blocks.iter().map(|(h, b)| (*h, b)).collect();
-                    store.connect_blocks_batch(&refs).map_err(SyncError::from)
+                    store
+                        .connect_blocks_batch_with_txids(&refs, collect_txids)
+                        .map_err(SyncError::from)
                 }
-                .map(|summary| {
-                    let confirmed_txids = if collect_txids {
-                        blocks
-                            .iter()
-                            .flat_map(|(_, b)| {
-                                b.transactions
-                                    .iter()
-                                    .chain(&b.stransactions)
-                                    .map(dcroxide_wire::MsgTx::tx_hash)
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                .map(|(summary, confirmed_txids)| {
                     let live_events = if collect_events {
                         build_live_events(&blocks)
                     } else {
@@ -342,6 +457,7 @@ pub async fn sync_blocks_to_height(
         cfg,
         status,
         shutdown,
+        None,
         None,
         None,
     )
@@ -464,6 +580,7 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
     status: Arc<ArcSwap<SyncStatus>>,
     shutdown: watch::Receiver<bool>,
     mempool: Option<Arc<Mempool>>,
+    broadcaster: Option<Arc<TxBroadcaster>>,
     events_tx: Option<broadcast::Sender<LiveEvent>>,
 ) -> Result<u32> {
     indexer.prepare_sync().await?;
@@ -581,11 +698,18 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
             }
             let batch_len = ready.len();
             let outcome = indexer
-                .connect_batch(ready, mempool.is_some(), events_tx.is_some())
+                .connect_batch(
+                    ready,
+                    mempool.is_some() || broadcaster.is_some(),
+                    events_tx.is_some(),
+                )
                 .await?;
             let new_summary = outcome.summary;
             if let Some(mp) = &mempool {
                 mp.evict_confirmed(&outcome.confirmed_txids);
+            }
+            if let Some(bc) = &broadcaster {
+                bc.evict_confirmed(&outcome.confirmed_txids);
             }
             if let Some(ev_tx) = &events_tx {
                 for ev in outcome.live_events {
@@ -629,11 +753,18 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
         if !tail.is_empty() {
             let tail_len = tail.len() as u32;
             let outcome = indexer
-                .connect_batch(tail, mempool.is_some(), events_tx.is_some())
+                .connect_batch(
+                    tail,
+                    mempool.is_some() || broadcaster.is_some(),
+                    events_tx.is_some(),
+                )
                 .await?;
             let new_summary = outcome.summary;
             if let Some(mp) = &mempool {
                 mp.evict_confirmed(&outcome.confirmed_txids);
+            }
+            if let Some(bc) = &broadcaster {
+                bc.evict_confirmed(&outcome.confirmed_txids);
             }
             if let Some(ev_tx) = &events_tx {
                 for ev in outcome.live_events {
@@ -865,6 +996,7 @@ async fn fetch_chunk(
     let mut out = Vec::with_capacity(chunk.len());
     let deadline = Instant::now() + peer_timeout.saturating_mul(chunk.len().min(8) as u32);
     let mut non_matching = 0usize;
+    let mut unexpected_blocks = 0usize;
     let mut stop_rx = shutdown.clone();
 
     while !expected.is_empty() {
@@ -890,6 +1022,13 @@ async fn fetch_chunk(
                 if let Some(height) = expected.remove(&hash) {
                     verify_block_integrity(&blk, height, hash, network)?;
                     out.push((height, blk));
+                } else {
+                    unexpected_blocks += 1;
+                    if unexpected_blocks > MAX_UNEXPECTED_BLOCKS_PER_CHUNK {
+                        return Err(SyncError::Protocol(
+                            "too many unexpected block frames while waiting for chunk".into(),
+                        ));
+                    }
                 }
             }
             Message::NotFound(nf) => {
@@ -913,7 +1052,7 @@ async fn fetch_chunk(
             other => {
                 if !conn.answer_peer_query(&other).await? {
                     non_matching += 1;
-                    if non_matching > 512 {
+                    if non_matching > MAX_NON_BLOCK_FRAMES_PER_CHUNK {
                         return Err(SyncError::Protocol(
                             "too many non-block frames while waiting for chunk".into(),
                         ));

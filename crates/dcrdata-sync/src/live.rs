@@ -41,6 +41,10 @@ pub enum LiveEvent {
 }
 
 const MAX_PENDING_BROADCASTS: usize = 256;
+/// Time-to-live for queued raw broadcasts before automatic expiration.
+const BROADCAST_TTL: Duration = Duration::from_mins(30);
+/// Maximum raw `inv` entries scanned per frame before dropping excess items.
+const MAX_RAW_INV_SCAN_PER_MSG: usize = 4_096;
 /// Maximum unique `InvType::TX` hashes checked against `ChainStore` per `inv` frame.
 const MAX_INV_TX_CHECKS_PER_MSG: usize = 512;
 /// Maximum `InvType::BLOCK` hashes checked per `inv` frame before notifying sync.
@@ -48,10 +52,84 @@ const MAX_INV_BLOCK_CHECKS_PER_MSG: usize = 64;
 /// Maximum unique broadcast transactions served in response to a single `getdata` frame.
 const MAX_GETDATA_TX_REPLIES_PER_MSG: usize = 64;
 
+/// Per-connection token bucket limiting unsolicited P2P `inv` and `tx` work offloaded
+/// to the blocking thread pool.
+struct PeerWorkBudget {
+    inv_tokens: f64,
+    tx_in_tokens: f64,
+    last_refill: Instant,
+}
+
+impl PeerWorkBudget {
+    const INV_CAP: f64 = 2_048.0;
+    const INV_REFILL_PER_SEC: f64 = 256.0;
+    const TX_IN_CAP: f64 = 512.0;
+    const TX_IN_REFILL_PER_SEC: f64 = 128.0;
+
+    fn new() -> Self {
+        Self {
+            inv_tokens: Self::INV_CAP,
+            tx_in_tokens: Self::TX_IN_CAP,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            self.inv_tokens =
+                (self.inv_tokens + elapsed * Self::INV_REFILL_PER_SEC).min(Self::INV_CAP);
+            self.tx_in_tokens =
+                (self.tx_in_tokens + elapsed * Self::TX_IN_REFILL_PER_SEC).min(Self::TX_IN_CAP);
+            self.last_refill = now;
+        }
+    }
+
+    fn take_inv(&mut self, count: usize) -> bool {
+        let cost = f64::from(u32::try_from(count.max(1)).unwrap_or(u32::MAX));
+        self.refill(Instant::now());
+        if self.inv_tokens >= cost {
+            self.inv_tokens -= cost;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_tx_inputs(&mut self, input_count: usize) -> bool {
+        let cost = f64::from(u32::try_from(input_count.max(1)).unwrap_or(u32::MAX));
+        self.refill(Instant::now());
+        if self.tx_in_tokens >= cost {
+            self.tx_in_tokens -= cost;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Default)]
 struct PendingBroadcasts {
-    txs: HashMap<Hash, MsgTx>,
+    txs: HashMap<Hash, (MsgTx, Instant)>,
     order: VecDeque<Hash>,
+}
+
+impl PendingBroadcasts {
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(front) = self.order.front().copied() {
+            let expired = self.txs.get(&front).is_none_or(|(_, queued_at)| {
+                now.saturating_duration_since(*queued_at) >= BROADCAST_TTL
+            });
+            if expired {
+                self.order.pop_front();
+                self.txs.remove(&front);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 /// Coordinates user-submitted raw transaction broadcasts across connected live P2P peers.
@@ -79,7 +157,9 @@ impl TxBroadcaster {
     /// Queues `tx` for P2P announcement (`inv`) to all connected live peers and returns its txid.
     pub fn queue_broadcast(&self, tx: MsgTx) -> Hash {
         let txid = tx.tx_hash();
+        let now = Instant::now();
         if let Ok(mut guard) = self.pending.write() {
+            guard.prune_expired(now);
             if !guard.txs.contains_key(&txid) {
                 while guard.order.len() >= MAX_PENDING_BROADCASTS {
                     if let Some(oldest) = guard.order.pop_front() {
@@ -88,7 +168,7 @@ impl TxBroadcaster {
                 }
                 guard.order.push_back(txid);
             }
-            guard.txs.insert(txid, tx);
+            guard.txs.insert(txid, (tx, now));
         }
         let _ = self.announce_tx.send(txid);
         txid
@@ -96,14 +176,15 @@ impl TxBroadcaster {
 
     /// Looks up a queued broadcast transaction when a peer responds with `getdata`.
     pub fn get_queued(&self, txid: &Hash) -> Option<MsgTx> {
-        self.pending
-            .read()
-            .ok()
-            .and_then(|g| g.txs.get(txid).cloned())
+        let now = Instant::now();
+        self.pending.read().ok().and_then(|g| {
+            g.txs.get(txid).and_then(|(tx, queued_at)| {
+                (now.saturating_duration_since(*queued_at) < BROADCAST_TTL).then(|| tx.clone())
+            })
+        })
     }
 
-    /// Removes a queued broadcast transaction (for example after a peer `reject`), returning
-    /// `true` if `txid` was queued in this broadcaster.
+    /// Removes a queued broadcast transaction, returning `true` if `txid` was queued.
     pub fn remove(&self, txid: &Hash) -> bool {
         if let Ok(mut guard) = self.pending.write()
             && guard.txs.remove(txid).is_some()
@@ -112,6 +193,34 @@ impl TxBroadcaster {
             return true;
         }
         false
+    }
+
+    /// Evicts confirmed broadcast transactions after a block batch commits.
+    pub fn evict_confirmed(&self, txids: &[Hash]) -> usize {
+        if txids.is_empty() {
+            return 0;
+        }
+        let Ok(mut guard) = self.pending.write() else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for id in txids {
+            if guard.txs.remove(id).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let PendingBroadcasts { txs, order } = &mut *guard;
+            order.retain(|h| txs.contains_key(h));
+        }
+        removed
+    }
+
+    /// Removes queued broadcast entries older than `BROADCAST_TTL`.
+    pub fn prune_expired(&self) {
+        if let Ok(mut guard) = self.pending.write() {
+            guard.prune_expired(Instant::now());
+        }
     }
 
     /// Subscribes a live peer task to broadcast announcements.
@@ -410,6 +519,7 @@ async fn run_live_peer_worker(
         }
 
         peer.set_timeout(Duration::from_secs(10));
+        let mut work_budget = PeerWorkBudget::new();
         let mut ping_nonce: u64 = 1;
         let ping_period = Duration::from_secs(60);
         let mut ping_interval =
@@ -466,7 +576,8 @@ async fn run_live_peer_worker(
                                     let mut tx_hashes = Vec::new();
                                     let mut seen_blocks = HashSet::new();
                                     let mut block_hashes = Vec::new();
-                                    for item in inv.inv_list {
+                                    for item in inv.inv_list.into_iter().take(MAX_RAW_INV_SCAN_PER_MSG)
+                                    {
                                         match item.inv_type {
                                             InvType::TX => {
                                                 if tx_hashes.len() < MAX_INV_TX_CHECKS_PER_MSG
@@ -487,7 +598,8 @@ async fn run_live_peer_worker(
                                             _ => {}
                                         }
                                     }
-                                    if !block_hashes.is_empty() || !tx_hashes.is_empty() {
+                                    let check_cost = block_hashes.len() + tx_hashes.len();
+                                    if check_cost > 0 && work_budget.take_inv(check_cost) {
                                         let store_bg = Arc::clone(&store);
                                         let lookup = tokio::task::spawn_blocking(move || {
                                             let has_unknown_block = block_hashes.iter().any(|bh| {
@@ -556,13 +668,20 @@ async fn run_live_peer_worker(
                                     // a new chain tip; actual tips wake sync via `Inv(BLOCK)` or `Headers`.
                                 }
                                 Message::Tx(tx) => {
-                                    let mempool_bg = Arc::clone(&mempool);
-                                    let store_bg = Arc::clone(&store);
-                                    let events_bg = events_tx.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        record_mempool_tx(&mempool_bg, &store_bg, &events_bg, tx);
-                                    })
-                                    .await;
+                                    if work_budget.take_tx_inputs(tx.tx_in.len()) {
+                                        let mempool_bg = Arc::clone(&mempool);
+                                        let store_bg = Arc::clone(&store);
+                                        let events_bg = events_tx.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            record_mempool_tx(
+                                                &mempool_bg,
+                                                &store_bg,
+                                                &events_bg,
+                                                tx,
+                                            );
+                                        })
+                                        .await;
+                                    }
                                 }
                                 Message::GetData(gd) => {
                                     let mut send_err = false;
@@ -615,20 +734,15 @@ async fn run_live_peer_worker(
                                     }
                                 }
                                 Message::Reject(r) => {
-                                    const REJECT_DUPLICATE: u8 = 0x12;
-                                    warn!(
+                                    // Never evict local mempool or queued broadcast entries on
+                                    // unauthenticated remote `reject` frames; broadcasts expire
+                                    // naturally via `BROADCAST_TTL` or block-commit eviction.
+                                    debug!(
                                         "live peer {addr} sent reject for {} (0x{:02x}): {}",
                                         crate::sanitize_peer_str(&r.cmd, 32),
                                         r.code,
                                         crate::sanitize_peer_str(&r.reason, 128)
                                     );
-                                    if r.cmd.eq_ignore_ascii_case("tx")
-                                        && r.hash != Hash::ZERO
-                                        && r.code != REJECT_DUPLICATE
-                                        && broadcaster.remove(&r.hash)
-                                    {
-                                        mempool.evict_confirmed(&[r.hash]);
-                                    }
                                 }
                                 other => {
                                     if peer.answer_peer_query(&other).await.is_err() {

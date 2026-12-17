@@ -17,12 +17,14 @@ use dcroxide_dcrec::secp256k1::ecdsa;
 use dcroxide_txscript::stdaddr::{
     decode_address_v0, hash160, new_address_pub_key_hash_ecdsa_secp256k1_v0,
 };
-use dcroxide_wire::{MsgTx, TxSerializeType, write_var_int};
+use dcroxide_wire::write_var_int;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::state::{AppState, difficulty_from_bits, fmt_dcr, parse_exact_hash};
+use crate::state::{
+    AppState, RawTxDecodeError, decode_raw_tx_hex, difficulty_from_bits, fmt_dcr, parse_exact_hash,
+};
 
 /// Prefix written before every signed Decred message (`wallet/wallet.go`).
 const SIGNED_MESSAGE_MAGIC: &str = "Decred Signed Message:\n";
@@ -210,23 +212,22 @@ pub async fn api_block(State(state): State<AppState>, Path(id): Path<String>) ->
         )
             .into_response();
     };
-    let (regular_txids, stake_txids): (Vec<String>, Vec<String>) = state
-        .store
-        .read_block(m.height)
-        .ok()
-        .flatten()
-        .map_or_else(Default::default, |b| {
-            (
-                b.transactions
-                    .iter()
-                    .map(|t| t.tx_hash().to_string())
-                    .collect(),
-                b.stransactions
-                    .iter()
-                    .map(|t| t.tx_hash().to_string())
-                    .collect(),
+    let store_bg = Arc::clone(&state.store);
+    let height = m.height;
+    let (regular_txids, stake_txids): (Vec<String>, Vec<String>) =
+        tokio::task::spawn_blocking(move || {
+            store_bg.get_block_txids(height).ok().flatten().map_or_else(
+                Default::default,
+                |(reg, stk)| {
+                    (
+                        reg.into_iter().map(|h| h.to_string()).collect(),
+                        stk.into_iter().map(|h| h.to_string()).collect(),
+                    )
+                },
             )
-        });
+        })
+        .await
+        .unwrap_or_default();
 
     Json(json!({
         "height": m.height,
@@ -274,7 +275,10 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
             .into_response();
     };
 
-    if let Ok(Some((loc, tx))) = state.store.read_tx(&txid) {
+    let store_bg = Arc::clone(&state.store);
+    if let Ok(Ok(Some((loc, tx)))) =
+        tokio::task::spawn_blocking(move || store_bg.read_tx(&txid)).await
+    {
         let vote_meta = (loc.tx_kind == TxKind::Vote).then(|| {
             json!({
                 "vote_version": dcroxide_stake::ssgen_version(&tx),
@@ -475,39 +479,23 @@ pub async fn api_tool_decode(
     State(state): State<AppState>,
     Json(body): Json<HexPayload>,
 ) -> Response {
-    let Ok(bytes) = hex::decode(body.hex.trim()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid hex string" })),
-        )
-            .into_response();
-    };
-    if bytes.len() > 4 * 1024 * 1024 {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(json!({ "error": "transaction exceeds 4 MiB safety limit" })),
-        )
-            .into_response();
-    }
-    let (tx, consumed) = match MsgTx::from_bytes(&bytes) {
+    let (tx, bytes) = match decode_raw_tx_hex(&body.hex, false) {
         Ok(pair) => pair,
+        Err(RawTxDecodeError::TooLarge) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "transaction exceeds 4 MiB safety limit" })),
+            )
+                .into_response();
+        }
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("failed decoding Decred transaction: {e}") })),
+                Json(json!({ "error": e.to_string() })),
             )
                 .into_response();
         }
     };
-    if consumed != bytes.len() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!("trailing bytes after transaction ({consumed} of {} bytes consumed)", bytes.len())
-            })),
-        )
-            .into_response();
-    }
 
     let kind = classify_standalone_tx(&tx);
     let outputs: Vec<_> = tx
@@ -559,56 +547,48 @@ pub async fn api_tool_broadcast(
     State(state): State<AppState>,
     Json(body): Json<HexPayload>,
 ) -> Response {
-    let Ok(bytes) = hex::decode(body.hex.trim()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid hex string" })),
-        )
-            .into_response();
-    };
-    if bytes.len() > 4 * 1024 * 1024 {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(json!({ "error": "transaction exceeds 4 MiB safety limit" })),
-        )
-            .into_response();
-    }
-    let (tx, consumed) = match MsgTx::from_bytes(&bytes) {
+    let (tx, _) = match decode_raw_tx_hex(&body.hex, true) {
         Ok(pair) => pair,
+        Err(RawTxDecodeError::TooLarge) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "transaction exceeds 4 MiB safety limit" })),
+            )
+                .into_response();
+        }
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("invalid transaction: {e}") })),
+                Json(json!({ "error": e.to_string() })),
             )
                 .into_response();
         }
     };
-    if consumed != bytes.len() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "trailing bytes after transaction" })),
-        )
-            .into_response();
-    }
-    if tx.ser_type != TxSerializeType::Full {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "transaction must use full serialization (prefix + witness)" })),
-        )
-            .into_response();
-    }
-    if let Err(reason) = dcrdata_sync::validate_broadcast_tx(&tx, &state.store, &state.mempool) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("transaction rejected: {reason}") })),
-        )
-            .into_response();
-    }
-    if let Some(entry) = state.mempool.insert_or_replace(tx.clone(), &state.store) {
-        let _ = state
-            .events_tx
-            .send(dcrdata_sync::LiveEvent::MempoolTx(entry.summary()));
-    }
+    let store_bg = Arc::clone(&state.store);
+    let mempool_bg = Arc::clone(&state.mempool);
+    let tx_bg = tx.clone();
+    let accept_res =
+        tokio::task::spawn_blocking(move || mempool_bg.accept_broadcast_tx(tx_bg, &store_bg)).await;
+    let entry = match accept_res {
+        Ok(Ok(entry)) => entry,
+        Ok(Err(reason)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("transaction rejected: {reason}") })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "broadcast validation failed" })),
+            )
+                .into_response();
+        }
+    };
+    let _ = state
+        .events_tx
+        .send(dcrdata_sync::LiveEvent::MempoolTx(entry.summary()));
     let txid = state.broadcaster.queue_broadcast(tx);
     Json(json!({
         "status": "announced",

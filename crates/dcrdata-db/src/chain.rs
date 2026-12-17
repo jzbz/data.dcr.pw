@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use dcroxide_chainhash::Hash;
 use dcroxide_wire::{MsgBlock, MsgTx};
@@ -14,10 +15,13 @@ use crate::blobs::BlockBlobStore;
 use crate::error::{DbError, Result};
 use crate::network::DcrNetwork;
 use crate::types::{
-    AddrKey, AddrTotals, AddrUndoDelta, AgendaChoiceTally, AgendaSummary, BlockMeta, BlockUndo,
-    ChainSummary, DailyStats, HeaderMeta, PowEra, TreasuryEvent, TreasuryEventKind, TreeUndo,
-    TxKind, TxLoc, UtxoEntry, classify_tx,
+    AddrKey, AddrTotals, AddrUndoDelta, AgendaChoiceTally, AgendaSummary, BlockHeaderInfo,
+    BlockMeta, BlockUndo, ChainSummary, DailyStats, HeaderMeta, PowEra, ResolvedAddrUtxo,
+    TreasuryEvent, TreasuryEventKind, TreeUndo, TxKind, TxLoc, UtxoEntry, classify_tx,
 };
+
+/// Maximum possible Decred supply in atoms (21,000,000 DCR).
+const MAX_ATOMS: u64 = 21_000_000 * 100_000_000;
 
 /// Rolling number of recent blocks retained in `undo_log` for instant reorg rollback.
 pub const MAX_UNDO_DEPTH: u32 = 200;
@@ -168,6 +172,72 @@ const TREASURY_EVENTS: TableDefinition<(u32, u32), &[u8]> = TableDefinition::new
 const VOTE_TALLIES: TableDefinition<(u32, u16), u64> = TableDefinition::new("vote_tallies");
 const CHART_DAILY: TableDefinition<u32, &[u8]> = TableDefinition::new("chart_daily");
 const UNDO_LOG: TableDefinition<u32, &[u8]> = TableDefinition::new("undo_log");
+/// Additive per-height packed txid table: `[reg_count: u32 LE, reg_txids.., stake_txids..]`.
+const BLOCK_TXIDS: TableDefinition<u32, &[u8]> = TableDefinition::new("block_txids");
+/// Additive per-height 6-byte consensus lottery `final_state` table.
+const BLOCK_FINAL_STATE: TableDefinition<u32, &[u8]> = TableDefinition::new("block_final_state");
+
+fn pack_block_txids(reg: &[[u8; 32]], stk: &[[u8; 32]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + (reg.len() + stk.len()) * 32);
+    out.extend_from_slice(&(reg.len() as u32).to_le_bytes());
+    for id in reg {
+        out.extend_from_slice(id);
+    }
+    for id in stk {
+        out.extend_from_slice(id);
+    }
+    out
+}
+
+fn unpack_block_txids(raw: &[u8]) -> Option<(Vec<Hash>, Vec<Hash>)> {
+    if raw.len() < 4 || !(raw.len() - 4).is_multiple_of(32) {
+        return None;
+    }
+    let reg_count = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let total = (raw.len() - 4) / 32;
+    if reg_count > total {
+        return None;
+    }
+    let stk_count = total - reg_count;
+    let mut reg = Vec::with_capacity(reg_count);
+    let mut stk = Vec::with_capacity(stk_count);
+    let payload = &raw[4..];
+    for &chunk in payload[..reg_count * 32].as_chunks::<32>().0 {
+        reg.push(Hash(chunk));
+    }
+    for &chunk in payload[reg_count * 32..].as_chunks::<32>().0 {
+        stk.push(Hash(chunk));
+    }
+    Some((reg, stk))
+}
+
+fn txid_at_position(raw: &[u8], tree: u8, tx_index: u32) -> Option<Hash> {
+    if raw.len() < 4 || !(raw.len() - 4).is_multiple_of(32) {
+        return None;
+    }
+    let reg_count = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let total = (raw.len() - 4) / 32;
+    if reg_count > total {
+        return None;
+    }
+    let idx = tx_index as usize;
+    let slot = if tree == 0 {
+        if idx >= reg_count {
+            return None;
+        }
+        idx
+    } else {
+        let stk_count = total - reg_count;
+        if idx >= stk_count {
+            return None;
+        }
+        reg_count + idx
+    };
+    let start = 4 + slot * 32;
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&raw[start..start + 32]);
+    Some(Hash(arr))
+}
 
 fn encode<T: serde::Serialize>(val: &T) -> Result<Vec<u8>> {
     Ok(postcard::to_allocvec(val)?)
@@ -238,6 +308,8 @@ impl ChainStore {
             let _ = txn.open_table(VOTE_TALLIES)?;
             let _ = txn.open_table(CHART_DAILY)?;
             let _ = txn.open_table(UNDO_LOG)?;
+            let _ = txn.open_table(BLOCK_TXIDS)?;
+            let _ = txn.open_table(BLOCK_FINAL_STATE)?;
 
             let existing_ver = meta
                 .get(META_KEY_SCHEMA)?
@@ -457,8 +529,20 @@ impl ChainStore {
     /// Connects and indexes a contiguous batch of validated blocks starting at
     /// `summary.indexed_height.map_or(0, |h| h + 1)` inside a single atomic `redb` transaction.
     pub fn connect_blocks_batch(&self, blocks: &[(u32, &MsgBlock)]) -> Result<ChainSummary> {
+        self.connect_blocks_batch_with_txids(blocks, false)
+            .map(|(summary, _)| summary)
+    }
+
+    /// Connects and indexes a contiguous batch of validated blocks and, when
+    /// `collect_txids` is `true`, returns all indexed regular and stake
+    /// transaction hashes computed during the batch without re-hashing.
+    pub fn connect_blocks_batch_with_txids(
+        &self,
+        blocks: &[(u32, &MsgBlock)],
+        collect_txids: bool,
+    ) -> Result<(ChainSummary, Vec<Hash>)> {
         if blocks.is_empty() {
-            return self.chain_summary();
+            return Ok((self.chain_summary()?, Vec::new()));
         }
 
         let mut blob_ptrs = Vec::with_capacity(blocks.len());
@@ -468,7 +552,7 @@ impl ChainStore {
         self.blobs.sync()?;
 
         let txn = self.db.begin_write()?;
-        let final_summary = {
+        let (final_summary, confirmed_txids) = {
             let mut meta_tbl = txn.open_table(META)?;
             let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
             let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH)?;
@@ -482,6 +566,8 @@ impl ChainStore {
             let mut vote_tallies_tbl = txn.open_table(VOTE_TALLIES)?;
             let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
             let mut undo_tbl = txn.open_table(UNDO_LOG)?;
+            let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS)?;
+            let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE)?;
 
             let mut summary: ChainSummary = meta_tbl
                 .get(META_KEY_SUMMARY)?
@@ -715,6 +801,12 @@ impl ChainStore {
                 overlay
                     .height_by_hash
                     .insert_fresh(block_hash_bytes, *height);
+                overlay
+                    .block_txids
+                    .insert_fresh(*height, pack_block_txids(reg_txids, stake_txids));
+                overlay
+                    .block_final_state
+                    .insert_fresh(*height, block.header.final_state);
 
                 // 4. Update UTC daily chart aggregates.
                 let day = block.header.timestamp / 86_400;
@@ -829,12 +921,23 @@ impl ChainStore {
                 &mut vote_tallies_tbl,
                 &mut chart_daily_tbl,
                 &mut undo_tbl,
+                &mut block_txids_tbl,
+                &mut block_final_state_tbl,
             )?;
             meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
-            summary
+            let confirmed_txids = if collect_txids {
+                block_txids
+                    .into_iter()
+                    .flat_map(|(reg, stk)| reg.into_iter().chain(stk))
+                    .map(Hash)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (summary, confirmed_txids)
         };
         txn.commit()?;
-        Ok(final_summary)
+        Ok((final_summary, confirmed_txids))
     }
 
     /// Atomically rolls back indexed blocks above `target_height` using `undo_log`.
@@ -854,6 +957,8 @@ impl ChainStore {
             let mut vote_tallies_tbl = txn.open_table(VOTE_TALLIES)?;
             let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
             let mut undo_tbl = txn.open_table(UNDO_LOG)?;
+            let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS)?;
+            let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE)?;
 
             let mut summary: ChainSummary = meta_tbl
                 .get(META_KEY_SUMMARY)?
@@ -882,6 +987,8 @@ impl ChainStore {
 
                 overlay.blocks.remove_blind(h);
                 overlay.height_by_hash.remove_blind(undo.block_hash);
+                overlay.block_txids.remove_blind(h);
+                overlay.block_final_state.remove_blind(h);
 
                 // Reverse regular tree first, then stake tree second (inverse of connect order).
                 undo_tree_changes(h, &undo.regular_undo, false, &tx_loc_tbl, &mut overlay)?;
@@ -1079,6 +1186,8 @@ impl ChainStore {
                 &mut vote_tallies_tbl,
                 &mut chart_daily_tbl,
                 &mut undo_tbl,
+                &mut block_txids_tbl,
+                &mut block_final_state_tbl,
             )?;
             summary.indexed_height = Some(target_height);
             summary.indexed_hash = new_tip_meta.hash;
@@ -1135,12 +1244,254 @@ impl ChainStore {
         Ok(out)
     }
 
-    /// Reads and decodes a full consensus [`MsgBlock`] from the LZ4 segment store.
-    pub fn read_block(&self, height: u32) -> Result<Option<MsgBlock>> {
+    /// Reads and decodes a full consensus [`MsgBlock`] from the LZ4 segment store,
+    /// reusing the bounded in-memory LRU decoded-block cache.
+    pub fn read_block_arc(&self, height: u32) -> Result<Option<Arc<MsgBlock>>> {
         let Some(meta) = self.get_block_meta(height)? else {
             return Ok(None);
         };
-        Ok(Some(self.blobs.read_block(meta.blob)?))
+        Ok(Some(self.blobs.read_block_arc(meta.blob)?))
+    }
+
+    /// Reads and decodes a full consensus [`MsgBlock`] from the LZ4 segment store.
+    pub fn read_block(&self, height: u32) -> Result<Option<MsgBlock>> {
+        Ok(self.read_block_arc(height)?.map(|arc| (*arc).clone()))
+    }
+
+    /// Returns the number of full-block decode cache misses (test helper).
+    #[cfg(test)]
+    pub fn block_decode_misses(&self) -> usize {
+        self.blobs.decode_misses()
+    }
+
+    /// Returns `(reg_txids, stake_txids)` for block `height` from `block_txids`,
+    /// falling back to the cached block blob only on pre-existing un-backfilled heights.
+    pub fn get_block_txids(&self, height: u32) -> Result<Option<(Vec<Hash>, Vec<Hash>)>> {
+        let blob_ptr = {
+            let txn = self.db.begin_read()?;
+            let tbl = txn.open_table(BLOCK_TXIDS)?;
+            if let Some(raw) = tbl.get(height)?
+                && let Some(parsed) = unpack_block_txids(raw.value())
+            {
+                return Ok(Some(parsed));
+            }
+            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let Some(meta) = blocks_tbl
+                .get(height)?
+                .map(|v| decode::<BlockMeta>(v.value()))
+                .transpose()?
+            else {
+                return Ok(None);
+            };
+            meta.blob
+        };
+        let blk = self.blobs.read_block_arc(blob_ptr)?;
+        let reg = blk.transactions.iter().map(MsgTx::tx_hash).collect();
+        let stk = blk.stransactions.iter().map(MsgTx::tx_hash).collect();
+        Ok(Some((reg, stk)))
+    }
+
+    /// Resolves `(height, tree, tx_index)` positions into txids using a single `redb`
+    /// read transaction over `block_txids`, falling back to `read_block_arc` only for
+    /// legacy heights missing a `block_txids` row.
+    pub fn resolve_positioned_txids(
+        &self,
+        positions: &[(u32, u8, u32)],
+    ) -> Result<Vec<Option<Hash>>> {
+        if positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![None; positions.len()];
+        let mut missing_by_height: BTreeMap<u32, Vec<(usize, u8, u32)>> = BTreeMap::new();
+        {
+            let txn = self.db.begin_read()?;
+            let tbl = txn.open_table(BLOCK_TXIDS)?;
+            for (idx, &(height, tree, tx_index)) in positions.iter().enumerate() {
+                if let Some(raw) = tbl.get(height)?
+                    && let Some(txid) = txid_at_position(raw.value(), tree, tx_index)
+                {
+                    out[idx] = Some(txid);
+                } else {
+                    missing_by_height
+                        .entry(height)
+                        .or_default()
+                        .push((idx, tree, tx_index));
+                }
+            }
+        }
+        for (height, entries) in missing_by_height {
+            let Some(blk) = self.read_block_arc(height)? else {
+                continue;
+            };
+            for (orig_idx, tree, tx_index) in entries {
+                let slice = if tree == 0 {
+                    &blk.transactions
+                } else {
+                    &blk.stransactions
+                };
+                if let Some(tx) = slice.get(tx_index as usize) {
+                    out[orig_idx] = Some(tx.tx_hash());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads block header metadata, indexed tip height, next block hash, 11-block
+    /// median time past, and 6-byte `final_state` in a single `redb` read transaction.
+    pub fn get_block_header_info(&self, height: u32) -> Result<Option<BlockHeaderInfo>> {
+        self.read_block_header_info_inner(Some(height), None)
+    }
+
+    /// Hash-addressed variant of [`Self::get_block_header_info`].
+    pub fn get_block_header_info_by_hash(&self, hash: &Hash) -> Result<Option<BlockHeaderInfo>> {
+        self.read_block_header_info_inner(None, Some(hash))
+    }
+
+    fn read_block_header_info_inner(
+        &self,
+        height_opt: Option<u32>,
+        hash_opt: Option<&Hash>,
+    ) -> Result<Option<BlockHeaderInfo>> {
+        let (meta, tip_height, next_hash, median_time, final_state_opt) = {
+            let txn = self.db.begin_read()?;
+            let height = match (height_opt, hash_opt) {
+                (Some(h), _) => h,
+                (None, Some(hash)) => {
+                    let hash_tbl = txn.open_table(HEIGHT_BY_HASH)?;
+                    let Some(h) = hash_tbl.get(hash.as_bytes().as_slice())?.map(|v| v.value())
+                    else {
+                        return Ok(None);
+                    };
+                    h
+                }
+                (None, None) => return Ok(None),
+            };
+            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let Some(meta) = blocks_tbl
+                .get(height)?
+                .map(|v| decode::<BlockMeta>(v.value()))
+                .transpose()?
+            else {
+                return Ok(None);
+            };
+            let meta_tbl = txn.open_table(META)?;
+            let tip_height = meta_tbl
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode::<ChainSummary>(v.value()))
+                .transpose()?
+                .and_then(|s| s.indexed_height)
+                .unwrap_or(height);
+            let next_hash = height
+                .checked_add(1)
+                .and_then(|next_h| blocks_tbl.get(next_h).ok().flatten())
+                .and_then(|v| decode::<BlockMeta>(v.value()).ok())
+                .map(|m| m.hash);
+
+            let start = height.saturating_sub(10);
+            let mut times = Vec::with_capacity(11);
+            for item in blocks_tbl.range(start..=height)? {
+                let (_, v) = item?;
+                let bm: BlockMeta = decode(v.value())?;
+                times.push(bm.time);
+            }
+            let median_time = if times.is_empty() {
+                meta.time
+            } else {
+                times.sort_unstable();
+                times[times.len() / 2]
+            };
+
+            let fs_tbl = txn.open_table(BLOCK_FINAL_STATE)?;
+            let final_state_opt = fs_tbl
+                .get(height)?
+                .and_then(|v| <[u8; 6]>::try_from(v.value()).ok());
+            (meta, tip_height, next_hash, median_time, final_state_opt)
+        };
+
+        let final_state = match final_state_opt {
+            Some(fs) => fs,
+            None => self.blobs.read_block_header(meta.blob)?.final_state,
+        };
+        Ok(Some(BlockHeaderInfo {
+            meta,
+            tip_height,
+            next_hash,
+            median_time,
+            final_state,
+        }))
+    }
+
+    /// Resolves up to `limit` live UTXOs for `addr_key` in a single `redb` read
+    /// transaction, reconstructing standard v0 `pk_script`s without reading block blobs.
+    pub fn resolve_addr_utxos_fast(
+        &self,
+        addr_key: &AddrKey,
+        limit: usize,
+    ) -> Result<(u32, Vec<ResolvedAddrUtxo>)> {
+        let txn = self.db.begin_read()?;
+        let meta_tbl = txn.open_table(META)?;
+        let tip_height = meta_tbl
+            .get(META_KEY_SUMMARY)?
+            .map(|v| decode::<ChainSummary>(v.value()))
+            .transpose()?
+            .and_then(|s| s.indexed_height)
+            .unwrap_or(0);
+
+        let addr_utxos_tbl = txn.open_table(ADDR_UTXOS)?;
+        let utxos_tbl = txn.open_table(UTXOS)?;
+        let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+
+        let ak_bytes = addr_key.as_bytes().as_slice();
+        let min_txid = [0u8; 32];
+        let max_txid = [0xffu8; 32];
+        let mut block_cache: HashMap<u32, (u32, [u8; 32])> = HashMap::new();
+        let mut out = Vec::new();
+
+        for item in addr_utxos_tbl.range(
+            (ak_bytes, min_txid.as_slice(), 0u32)..=(ak_bytes, max_txid.as_slice(), u32::MAX),
+        )? {
+            if out.len() >= limit {
+                break;
+            }
+            let (k, v) = item?;
+            let (_, txid_slice, vout) = k.value();
+            let Ok(txid_arr) = <[u8; 32]>::try_from(txid_slice) else {
+                continue;
+            };
+            let Some(utxo) = utxos_tbl
+                .get((txid_arr.as_slice(), vout))?
+                .map(|raw| decode::<UtxoEntry>(raw.value()))
+                .transpose()?
+            else {
+                continue;
+            };
+            let (block_time, block_hash) = if let Some(&cached) = block_cache.get(&utxo.height) {
+                cached
+            } else {
+                let info = blocks_tbl
+                    .get(utxo.height)?
+                    .map(|raw| decode::<BlockMeta>(raw.value()))
+                    .transpose()?
+                    .map_or((0, [0u8; 32]), |m| (m.time, m.hash));
+                block_cache.insert(utxo.height, info);
+                info
+            };
+            let pk_script = utxo
+                .addr_key
+                .and_then(|ak| ak.reconstruct_v0_pk_script(utxo.script_kind));
+            out.push(ResolvedAddrUtxo {
+                txid: Hash(txid_arr),
+                vout,
+                value_atoms: v.value(),
+                height: utxo.height,
+                block_time,
+                block_hash,
+                tree: utxo.tree,
+                pk_script,
+            });
+        }
+        Ok((tip_height, out))
     }
 
     /// Reads a transaction's index location (`TxLoc`) by txid.
@@ -1216,7 +1567,7 @@ impl ChainStore {
             };
             (loc, meta.blob)
         };
-        let block = self.blobs.read_block(blob_ptr)?;
+        let block = self.blobs.read_block_arc(blob_ptr)?;
         let slice = if loc.tree == 0 {
             &block.transactions
         } else {
@@ -1237,6 +1588,40 @@ impl ChainStore {
             .get((txid.as_bytes().as_slice(), vout))?
             .map(|v| decode(v.value()))
             .transpose()
+    }
+
+    /// Batch-reads active UTXOs for `outpoints` inside a single `redb` read transaction.
+    pub fn get_utxos(&self, outpoints: &[(Hash, u32)]) -> Result<Vec<Option<UtxoEntry>>> {
+        if outpoints.is_empty() {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(UTXOS)?;
+        let mut out = Vec::with_capacity(outpoints.len());
+        for &(ref txid, vout) in outpoints {
+            let entry = table
+                .get((txid.as_bytes().as_slice(), vout))?
+                .map(|v| decode(v.value()))
+                .transpose()?;
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
+    /// Checks whether every `(txid, vout)` outpoint in `outpoints` is still present in `utxos`
+    /// within a single `redb` read transaction.
+    pub fn all_utxos_present(&self, outpoints: &[(Hash, u32)]) -> Result<bool> {
+        if outpoints.is_empty() {
+            return Ok(true);
+        }
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(UTXOS)?;
+        for &(ref txid, vout) in outpoints {
+            if table.get((txid.as_bytes().as_slice(), vout))?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Returns `(spending_txid, vin_index)` if `(txid, vout)` has been spent.
@@ -1666,6 +2051,24 @@ impl ChainStore {
             }
             out.insert("undo_log", rows);
         }
+        {
+            let tbl = txn.open_table(BLOCK_TXIDS)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_be_bytes().to_vec(), v.value().to_vec()));
+            }
+            out.insert("block_txids", rows);
+        }
+        {
+            let tbl = txn.open_table(BLOCK_FINAL_STATE)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_be_bytes().to_vec(), v.value().to_vec()));
+            }
+            out.insert("block_final_state", rows);
+        }
 
         Ok(out)
     }
@@ -1892,6 +2295,8 @@ struct BatchOverlay {
     vote_tallies_deltas: BTreeMap<(u32, u16), i64>,
     chart_daily: StagedTable<u32, DailyStats>,
     undo_log: StagedTable<u32, BlockUndo>,
+    block_txids: StagedTable<u32, Vec<u8>>,
+    block_final_state: StagedTable<u32, [u8; 6]>,
 }
 
 impl BatchOverlay {
@@ -1932,6 +2337,8 @@ impl BatchOverlay {
         vote_tallies_tbl: &mut Table<(u32, u16), u64>,
         chart_daily_tbl: &mut Table<u32, &[u8]>,
         undo_tbl: &mut Table<u32, &[u8]>,
+        block_txids_tbl: &mut Table<u32, &[u8]>,
+        block_final_state_tbl: &mut Table<u32, &[u8]>,
     ) -> Result<()> {
         for (h, state) in self.blocks.entries {
             match state {
@@ -2083,6 +2490,28 @@ impl BatchOverlay {
                 EntryState::Absent | EntryState::Clean(_) => {}
             }
         }
+        for (h, state) in self.block_txids.entries {
+            match state {
+                EntryState::FreshInsert(raw) | EntryState::DirtyUpdate(raw) => {
+                    block_txids_tbl.insert(h, raw.as_slice())?;
+                }
+                EntryState::DirtyDelete => {
+                    block_txids_tbl.remove(h)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (h, state) in self.block_final_state.entries {
+            match state {
+                EntryState::FreshInsert(fs) | EntryState::DirtyUpdate(fs) => {
+                    block_final_state_tbl.insert(h, fs.as_slice())?;
+                }
+                EntryState::DirtyDelete => {
+                    block_final_state_tbl.remove(h)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
         Ok(())
     }
 }
@@ -2153,7 +2582,20 @@ fn connect_regular_tree(
                             .transpose()
                     })?
                 {
-                    tx_in_atoms = tx_in_atoms.saturating_add(utxo.value_atoms);
+                    if i8::try_from(utxo.tree).ok() != Some(inp.previous_out_point.tree) {
+                        return Err(DbError::Invariant(format!(
+                            "block {height} regular tx {} input {vin_usize} tree mismatch: expected {}, got {}",
+                            Hash(txid_bytes),
+                            utxo.tree,
+                            inp.previous_out_point.tree
+                        )));
+                    }
+                    tx_in_atoms = tx_in_atoms.checked_add(utxo.value_atoms).ok_or_else(|| {
+                        DbError::Invariant(format!(
+                            "block {height} regular tx {} input sum overflow",
+                            Hash(txid_bytes)
+                        ))
+                    })?;
 
                     overlay
                         .spent_by
@@ -2180,8 +2622,28 @@ fn connect_regular_tree(
 
         for (vout_usize, out) in tx.tx_out.iter().enumerate() {
             let vout = vout_usize as u32;
-            let val_atoms = out.value.max(0) as u64;
-            tx_out_atoms = tx_out_atoms.saturating_add(val_atoms);
+            let val_atoms = u64::try_from(out.value).map_err(|_| {
+                DbError::Invariant(format!(
+                    "block {height} regular tx {} output {vout} has negative value {}",
+                    Hash(txid_bytes),
+                    out.value
+                ))
+            })?;
+            if val_atoms > MAX_ATOMS {
+                return Err(DbError::Invariant(format!(
+                    "block {height} regular tx {} output {vout} exceeds max atoms",
+                    Hash(txid_bytes)
+                )));
+            }
+            tx_out_atoms = tx_out_atoms
+                .checked_add(val_atoms)
+                .filter(|&sum| sum <= MAX_ATOMS)
+                .ok_or_else(|| {
+                    DbError::Invariant(format!(
+                        "block {height} regular tx {} output sum exceeds max atoms",
+                        Hash(txid_bytes)
+                    ))
+                })?;
 
             // Genesis block outputs are unspendable and never enter the UTXO set.
             if height == 0 {
@@ -2238,8 +2700,14 @@ fn connect_regular_tree(
             coinbase_out_atoms = coinbase_out_atoms.saturating_add(tx_out_atoms);
             0
         } else {
+            if tx_out_atoms > tx_in_atoms {
+                return Err(DbError::Invariant(format!(
+                    "block {height} regular tx {} outputs ({tx_out_atoms}) exceed inputs ({tx_in_atoms})",
+                    Hash(txid_bytes)
+                )));
+            }
             non_cb_out_atoms = non_cb_out_atoms.saturating_add(tx_out_atoms);
-            let fee = tx_in_atoms.saturating_sub(tx_out_atoms);
+            let fee = tx_in_atoms - tx_out_atoms;
             regular_fees_atoms = regular_fees_atoms.saturating_add(fee);
             fee
         };
@@ -2361,7 +2829,24 @@ fn connect_stake_tree(
 
         // 1. Spend inputs (skipping SSGen stakebase input 0 and TSpend treasury input 0).
         if tx_kind == TxKind::TreasurySpend {
-            let debit = tx.tx_in.first().map_or(0, |i| i.value_in.max(0) as u64);
+            let debit = tx
+                .tx_in
+                .first()
+                .map(|i| u64::try_from(i.value_in))
+                .transpose()
+                .map_err(|_| {
+                    DbError::Invariant(format!(
+                        "block {height} tspend {} has negative input value",
+                        Hash(txid_bytes)
+                    ))
+                })?
+                .unwrap_or(0);
+            if debit > MAX_ATOMS {
+                return Err(DbError::Invariant(format!(
+                    "block {height} tspend {} input exceeds max atoms",
+                    Hash(txid_bytes)
+                )));
+            }
             tx_in_atoms = debit;
             tspend_debited_atoms = tspend_debited_atoms.saturating_add(debit);
         } else {
@@ -2380,7 +2865,20 @@ fn connect_stake_tree(
                             .transpose()
                     })?
                 {
-                    tx_in_atoms = tx_in_atoms.saturating_add(utxo.value_atoms);
+                    if i8::try_from(utxo.tree).ok() != Some(inp.previous_out_point.tree) {
+                        return Err(DbError::Invariant(format!(
+                            "block {height} stake tx {} input {vin_usize} tree mismatch: expected {}, got {}",
+                            Hash(txid_bytes),
+                            utxo.tree,
+                            inp.previous_out_point.tree
+                        )));
+                    }
+                    tx_in_atoms = tx_in_atoms.checked_add(utxo.value_atoms).ok_or_else(|| {
+                        DbError::Invariant(format!(
+                            "block {height} stake tx {} input sum overflow",
+                            Hash(txid_bytes)
+                        ))
+                    })?;
 
                     overlay
                         .spent_by
@@ -2409,8 +2907,28 @@ fn connect_stake_tree(
         let mut tx_tadd_amount = 0u64;
         for (vout_usize, out) in tx.tx_out.iter().enumerate() {
             let vout = vout_usize as u32;
-            let val_atoms = out.value.max(0) as u64;
-            tx_out_atoms = tx_out_atoms.saturating_add(val_atoms);
+            let val_atoms = u64::try_from(out.value).map_err(|_| {
+                DbError::Invariant(format!(
+                    "block {height} stake tx {} output {vout} has negative value {}",
+                    Hash(txid_bytes),
+                    out.value
+                ))
+            })?;
+            if val_atoms > MAX_ATOMS {
+                return Err(DbError::Invariant(format!(
+                    "block {height} stake tx {} output {vout} exceeds max atoms",
+                    Hash(txid_bytes)
+                )));
+            }
+            tx_out_atoms = tx_out_atoms
+                .checked_add(val_atoms)
+                .filter(|&sum| sum <= MAX_ATOMS)
+                .ok_or_else(|| {
+                    DbError::Invariant(format!(
+                        "block {height} stake tx {} output sum exceeds max atoms",
+                        Hash(txid_bytes)
+                    ))
+                })?;
 
             if tx_kind == TxKind::TreasuryAdd && vout == 0 {
                 tx_tadd_amount = val_atoms;
@@ -2462,6 +2980,12 @@ fn connect_stake_tree(
         }
 
         // 3. Per-kind accounting (Vote rewards/agendas, TAdd, TSpend, Ticket/Revocation fees).
+        if !matches!(tx_kind, TxKind::TreasuryBase | TxKind::Vote) && tx_out_atoms > tx_in_atoms {
+            return Err(DbError::Invariant(format!(
+                "block {height} stake tx {} outputs ({tx_out_atoms}) exceed inputs ({tx_in_atoms})",
+                Hash(txid_bytes)
+            )));
+        }
         let (final_in_atoms, fee_atoms) = match tx_kind {
             TxKind::Vote => {
                 let reward = tx_out_atoms.saturating_sub(tx_in_atoms);

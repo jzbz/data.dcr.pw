@@ -290,6 +290,7 @@ async fn main() {
 
             let sync_engine = sync_engine
                 .with_mempool(Arc::clone(&mempool))
+                .with_broadcaster(Arc::clone(&broadcaster))
                 .with_events(events_tx.clone())
                 .with_tip_notify(tip_notify_rx);
 

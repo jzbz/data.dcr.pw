@@ -2,6 +2,7 @@
 //! compatibility endpoints plus API CORS middleware for `data.dcr.pw`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::body::{Body, Bytes};
@@ -9,21 +10,28 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
-use dcrdata_db::{AddrKey, BlockMeta, ScriptKind, TxKind, TxLoc};
+use dcrdata_db::{AddrKey, BlockHeaderInfo, BlockMeta, ScriptKind, TxKind, TxLoc};
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::decode_address_v0;
 use dcroxide_txscript::stdscript::{ScriptType, extract_addrs};
-use dcroxide_wire::{MsgTx, TxSerializeType};
+use dcroxide_wire::MsgTx;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::state::{AppState, difficulty_from_bits, parse_exact_hash};
+use crate::state::{
+    AppState, RawTxDecodeError, decode_raw_tx_hex, difficulty_from_bits, parse_exact_hash,
+};
 
 /// Maximum UTXOs returned by `/insight/api/addr/{address}/utxo`.
 const MAX_INSIGHT_UTXOS: usize = 50_000;
 
-/// Maximum accepted raw transaction size in bytes (4 MiB).
-const MAX_RAW_TX_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum distinct historical blocks decoded as a fallback for non-reconstructible
+/// UTXO scripts (e.g. bare P2PK) on `/insight/api/addr/{address}/utxo`.
+const MAX_UTXO_FALLBACK_BLOCK_READS: usize = 64;
+
+/// Maximum distinct historical parent blocks decoded to enrich spent-input addresses
+/// on `/insight/api/tx/{txid}` (unspent inputs resolve from `UTXOS` with zero block reads).
+const MAX_INSIGHT_TX_PARENT_BLOCK_READS: usize = 32;
 
 /// Standard Decred minimum relay fee rate (0.0001 DCR / kB = 10,000 atoms / kB).
 const STANDARD_FEE_DCR_PER_KB: f64 = 0.0001;
@@ -105,58 +113,32 @@ fn indexed_tip(state: &AppState) -> Option<u32> {
         .and_then(|s| s.indexed_height)
 }
 
-fn resolve_block_meta(state: &AppState, id: &str) -> Option<BlockMeta> {
+fn resolve_block_height(state: &AppState, id: &str) -> Option<u32> {
     if id == "best" {
-        indexed_tip(state).and_then(|h| state.store.get_block_meta(h).ok().flatten())
+        indexed_tip(state)
     } else if let Ok(h) = id.parse::<u32>() {
-        state.store.get_block_meta(h).ok().flatten()
+        Some(h)
     } else if let Some(hash) = parse_exact_hash(id) {
-        state.store.get_block_by_hash(&hash).ok().flatten()
+        state
+            .store
+            .get_block_by_hash(&hash)
+            .ok()
+            .flatten()
+            .map(|m| m.height)
     } else {
         None
     }
 }
 
-fn compute_median_time(state: &AppState, height: u32, fallback: u32) -> u32 {
-    let start = height.saturating_sub(10);
-    let Ok(metas) = state.store.list_block_metas_desc(start, height) else {
-        return fallback;
-    };
-    if metas.is_empty() {
-        return fallback;
-    }
-    let mut times: Vec<u32> = metas.into_iter().map(|m| m.time).collect();
-    times.sort_unstable();
-    times[times.len() / 2]
-}
-
-fn build_header_json(state: &AppState, meta: &BlockMeta, tip: u32) -> Map<String, Value> {
-    let block = state.store.read_block(meta.height).ok().flatten();
-    build_header_json_with_block(state, meta, tip, block.as_ref())
-}
-
-fn build_header_json_with_block(
-    state: &AppState,
-    meta: &BlockMeta,
-    tip: u32,
-    block: Option<&dcroxide_wire::MsgBlock>,
-) -> Map<String, Value> {
-    let confirmations = if tip >= meta.height {
-        i64::from(tip - meta.height) + 1
+fn build_header_json_from_info(info: &BlockHeaderInfo) -> Map<String, Value> {
+    let meta = &info.meta;
+    let confirmations = if info.tip_height >= meta.height {
+        i64::from(info.tip_height - meta.height) + 1
     } else {
         0
     };
-    let next_hash = state
-        .store
-        .get_block_meta(meta.height.saturating_add(1))
-        .ok()
-        .flatten()
-        .map(|m| Hash(m.hash).to_string());
-    let final_state = block.map_or_else(
-        || "000000000000".to_string(),
-        |b| hex::encode(b.header.final_state),
-    );
-    let median_time = compute_median_time(state, meta.height, meta.time);
+    let next_hash = info.next_hash.map(|h| Hash(h).to_string());
+    let final_state = hex::encode(info.final_state);
 
     let mut obj = Map::new();
     obj.insert("hash".into(), json!(Hash(meta.hash).to_string()));
@@ -178,7 +160,7 @@ fn build_header_json_with_block(
     obj.insert("height".into(), json!(meta.height));
     obj.insert("size".into(), json!(meta.size));
     obj.insert("time".into(), json!(meta.time));
-    obj.insert("mediantime".into(), json!(median_time));
+    obj.insert("mediantime".into(), json!(info.median_time));
     obj.insert("nonce".into(), json!(meta.nonce));
     obj.insert("stakeversion".into(), json!(meta.stake_version));
     obj.insert("difficulty".into(), json!(difficulty_from_bits(meta.bits)));
@@ -403,11 +385,18 @@ pub async fn dcrdata_block_header(
     State(state): State<AppState>,
     Path(idx): Path<String>,
 ) -> axum::response::Response {
-    let Some(meta) = resolve_block_meta(&state, &idx) else {
+    let Ok(info_opt) = tokio::task::spawn_blocking(move || {
+        let h = resolve_block_height(&state, &idx)?;
+        state.store.get_block_header_info(h).ok().flatten()
+    })
+    .await
+    else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let Some(info) = info_opt else {
         return json_error(StatusCode::NOT_FOUND, "block not found");
     };
-    let tip = indexed_tip(&state).unwrap_or(meta.height);
-    Json(Value::Object(build_header_json(&state, &meta, tip))).into_response()
+    Json(Value::Object(build_header_json_from_info(&info))).into_response()
 }
 
 /// `GET /api/block/hash/{blockhash}/header` — Go `dcrdata` block header by hash.
@@ -418,33 +407,36 @@ pub async fn dcrdata_block_header_by_hash(
     let Some(hash) = parse_exact_hash(&blockhash) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid block hash");
     };
-    let Some(meta) = state.store.get_block_by_hash(&hash).ok().flatten() else {
+    let store_bg = Arc::clone(&state.store);
+    let Ok(info_opt) = tokio::task::spawn_blocking(move || {
+        store_bg.get_block_header_info_by_hash(&hash).ok().flatten()
+    })
+    .await
+    else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let Some(info) = info_opt else {
         return json_error(StatusCode::NOT_FOUND, "block not found");
     };
-    let tip = indexed_tip(&state).unwrap_or(meta.height);
-    Json(Value::Object(build_header_json(&state, &meta, tip))).into_response()
+    Json(Value::Object(build_header_json_from_info(&info))).into_response()
 }
 
-fn build_block_verbose_response(state: &AppState, meta: &BlockMeta) -> axum::response::Response {
-    let tip = indexed_tip(state).unwrap_or(meta.height);
-    let block = state.store.read_block(meta.height).ok().flatten();
-    let mut obj = build_header_json_with_block(state, meta, tip, block.as_ref());
-    let (txs, stxs): (Vec<String>, Vec<String>) =
-        block.as_ref().map_or_else(Default::default, |b| {
+fn build_block_verbose_value(state: &AppState, info: &BlockHeaderInfo) -> Value {
+    let mut obj = build_header_json_from_info(info);
+    let (txs, stxs): (Vec<String>, Vec<String>) = state
+        .store
+        .get_block_txids(info.meta.height)
+        .ok()
+        .flatten()
+        .map_or_else(Default::default, |(reg, stk)| {
             (
-                b.transactions
-                    .iter()
-                    .map(|t| t.tx_hash().to_string())
-                    .collect(),
-                b.stransactions
-                    .iter()
-                    .map(|t| t.tx_hash().to_string())
-                    .collect(),
+                reg.into_iter().map(|h| h.to_string()).collect(),
+                stk.into_iter().map(|h| h.to_string()).collect(),
             )
         });
     obj.insert("tx".into(), json!(txs));
     obj.insert("stx".into(), json!(stxs));
-    Json(Value::Object(obj)).into_response()
+    Value::Object(obj)
 }
 
 /// `GET /api/block/{idx}/verbose` — Go `dcrdata` verbose block JSON.
@@ -452,10 +444,19 @@ pub async fn dcrdata_block_verbose(
     State(state): State<AppState>,
     Path(idx): Path<String>,
 ) -> axum::response::Response {
-    let Some(meta) = resolve_block_meta(&state, &idx) else {
+    let Ok(val_opt) = tokio::task::spawn_blocking(move || {
+        let h = resolve_block_height(&state, &idx)?;
+        let info = state.store.get_block_header_info(h).ok().flatten()?;
+        Some(build_block_verbose_value(&state, &info))
+    })
+    .await
+    else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let Some(val) = val_opt else {
         return json_error(StatusCode::NOT_FOUND, "block not found");
     };
-    build_block_verbose_response(&state, &meta)
+    Json(val).into_response()
 }
 
 /// `GET /api/block/hash/{blockhash}/verbose` — Go `dcrdata` verbose block JSON by hash.
@@ -466,31 +467,37 @@ pub async fn dcrdata_block_verbose_by_hash(
     let Some(hash) = parse_exact_hash(&blockhash) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid block hash");
     };
-    let Some(meta) = state.store.get_block_by_hash(&hash).ok().flatten() else {
+    let Ok(val_opt) = tokio::task::spawn_blocking(move || {
+        let info = state
+            .store
+            .get_block_header_info_by_hash(&hash)
+            .ok()
+            .flatten()?;
+        Some(build_block_verbose_value(&state, &info))
+    })
+    .await
+    else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let Some(val) = val_opt else {
         return json_error(StatusCode::NOT_FOUND, "block not found");
     };
-    build_block_verbose_response(&state, &meta)
+    Json(val).into_response()
 }
 
-fn build_block_tx_response(state: &AppState, meta: &BlockMeta) -> axum::response::Response {
+fn build_block_tx_value(state: &AppState, height: u32) -> Value {
     let (txs, stxs): (Vec<String>, Vec<String>) = state
         .store
-        .read_block(meta.height)
+        .get_block_txids(height)
         .ok()
         .flatten()
-        .map_or_else(Default::default, |b| {
+        .map_or_else(Default::default, |(reg, stk)| {
             (
-                b.transactions
-                    .iter()
-                    .map(|t| t.tx_hash().to_string())
-                    .collect(),
-                b.stransactions
-                    .iter()
-                    .map(|t| t.tx_hash().to_string())
-                    .collect(),
+                reg.into_iter().map(|h| h.to_string()).collect(),
+                stk.into_iter().map(|h| h.to_string()).collect(),
             )
         });
-    Json(json!({ "tx": txs, "stx": stxs })).into_response()
+    json!({ "tx": txs, "stx": stxs })
 }
 
 /// `GET /api/block/{idx}/tx` — Go `dcrdata` block regular & stake txids.
@@ -498,10 +505,19 @@ pub async fn dcrdata_block_tx(
     State(state): State<AppState>,
     Path(idx): Path<String>,
 ) -> axum::response::Response {
-    let Some(meta) = resolve_block_meta(&state, &idx) else {
+    let Ok(val_opt) = tokio::task::spawn_blocking(move || {
+        let h = resolve_block_height(&state, &idx)?;
+        let _ = state.store.get_block_meta(h).ok().flatten()?;
+        Some(build_block_tx_value(&state, h))
+    })
+    .await
+    else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let Some(val) = val_opt else {
         return json_error(StatusCode::NOT_FOUND, "block not found");
     };
-    build_block_tx_response(&state, &meta)
+    Json(val).into_response()
 }
 
 /// `GET /api/block/hash/{blockhash}/tx` — Go `dcrdata` block regular & stake txids by hash.
@@ -512,10 +528,18 @@ pub async fn dcrdata_block_tx_by_hash(
     let Some(hash) = parse_exact_hash(&blockhash) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid block hash");
     };
-    let Some(meta) = state.store.get_block_by_hash(&hash).ok().flatten() else {
+    let Ok(val_opt) = tokio::task::spawn_blocking(move || {
+        let meta = state.store.get_block_by_hash(&hash).ok().flatten()?;
+        Some(build_block_tx_value(&state, meta.height))
+    })
+    .await
+    else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let Some(val) = val_opt else {
         return json_error(StatusCode::NOT_FOUND, "block not found");
     };
-    build_block_tx_response(&state, &meta)
+    Json(val).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -532,162 +556,171 @@ pub async fn dcrdata_tx(
     let Some(txid) = parse_exact_hash(&txid_str) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid txid");
     };
-    let Some(resolved) = resolve_tx(&state, &txid) else {
-        return json_error(StatusCode::NOT_FOUND, "transaction not found");
-    };
+    let include_spends = q.spends == Some(true);
+    let Ok(out_opt) = tokio::task::spawn_blocking(move || {
+        let resolved = resolve_tx(&state, &txid)?;
 
-    let (tx, is_confirmed, tree, kind, confirmations, block_obj) = match resolved {
-        ResolvedTx::Confirmed {
-            loc,
-            tx,
-            block_meta,
-            confirmations,
-        } => {
-            let block_info = block_meta.map(|bm| {
-                json!({
-                    "blockhash": Hash(bm.hash).to_string(),
-                    "blockheight": bm.height,
-                    "blockindex": loc.tx_index,
-                    "time": bm.time,
-                    "blocktime": bm.time,
-                })
-            });
-            (
+        let (tx, is_confirmed, tree, kind, confirmations, block_obj) = match resolved {
+            ResolvedTx::Confirmed {
+                loc,
                 tx,
-                true,
-                loc.tree as i8,
-                loc.tx_kind,
+                block_meta,
                 confirmations,
-                block_info,
-            )
-        }
-        ResolvedTx::Unconfirmed {
-            tx,
-            kind,
-            confirmations,
-            block_meta,
-            tx_index,
-            ..
-        } => {
-            let block_info = block_meta.map(|bm| {
-                json!({
-                    "blockhash": Hash(bm.hash).to_string(),
-                    "blockheight": bm.height,
-                    "blockindex": tx_index.unwrap_or(0),
-                    "time": bm.time,
-                    "blocktime": bm.time,
-                })
-            });
-            (
+            } => {
+                let block_info = block_meta.map(|bm| {
+                    json!({
+                        "blockhash": Hash(bm.hash).to_string(),
+                        "blockheight": bm.height,
+                        "blockindex": loc.tx_index,
+                        "time": bm.time,
+                        "blocktime": bm.time,
+                    })
+                });
+                (
+                    tx,
+                    true,
+                    loc.tree as i8,
+                    loc.tx_kind,
+                    confirmations,
+                    block_info,
+                )
+            }
+            ResolvedTx::Unconfirmed {
                 tx,
-                false,
-                tx_tree_for_kind(kind),
                 kind,
                 confirmations,
-                block_info,
-            )
-        }
-    };
+                block_meta,
+                tx_index,
+                ..
+            } => {
+                let block_info = block_meta.map(|bm| {
+                    json!({
+                        "blockhash": Hash(bm.hash).to_string(),
+                        "blockheight": bm.height,
+                        "blockindex": tx_index.unwrap_or(0),
+                        "time": bm.time,
+                        "blocktime": bm.time,
+                    })
+                });
+                (
+                    tx,
+                    false,
+                    tx_tree_for_kind(kind),
+                    kind,
+                    confirmations,
+                    block_info,
+                )
+            }
+        };
 
-    let spends_map: Vec<Option<(Hash, u32)>> = if q.spends == Some(true) && is_confirmed {
-        let raw_spends = state
-            .store
-            .get_spent_by_outputs(&txid, tx.tx_out.len() as u32)
-            .unwrap_or_default();
-        let spend_txids: Vec<Hash> = raw_spends
-            .iter()
-            .filter_map(|opt| opt.map(|(h, _)| h))
-            .collect();
-        let valid_spends: HashMap<Hash, bool> = spend_txids
-            .iter()
-            .copied()
-            .zip(state.store.get_tx_locs(&spend_txids).unwrap_or_default())
-            .map(|(h, loc_opt)| (h, loc_opt.is_some_and(|l| !l.disapproved)))
-            .collect();
-        raw_spends
-            .into_iter()
-            .map(|opt| opt.filter(|(h, _)| valid_spends.get(h).copied().unwrap_or(false)))
-            .collect()
-    } else {
-        Vec::new()
-    };
+        let spends_map: Vec<Option<(Hash, u32)>> = if include_spends && is_confirmed {
+            let raw_spends = state
+                .store
+                .get_spent_by_outputs(&txid, tx.tx_out.len() as u32)
+                .unwrap_or_default();
+            let spend_txids: Vec<Hash> = raw_spends
+                .iter()
+                .filter_map(|opt| opt.map(|(h, _)| h))
+                .collect();
+            let valid_spends: HashMap<Hash, bool> = spend_txids
+                .iter()
+                .copied()
+                .zip(state.store.get_tx_locs(&spend_txids).unwrap_or_default())
+                .map(|(h, loc_opt)| (h, loc_opt.is_some_and(|l| !l.disapproved)))
+                .collect();
+            raw_spends
+                .into_iter()
+                .map(|opt| opt.filter(|(h, _)| valid_spends.get(h).copied().unwrap_or(false)))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-    let vins: Vec<Value> = tx
-        .tx_in
-        .iter()
-        .map(|inp| {
-            let op = &inp.previous_out_point;
-            let is_null = op.hash == Hash::ZERO && op.index == u32::MAX;
-            let mut v = Map::new();
-            if is_null {
-                let sig_hex = hex::encode(&inp.signature_script);
-                if tree == 0 {
-                    v.insert("coinbase".into(), json!(sig_hex));
+        let vins: Vec<Value> = tx
+            .tx_in
+            .iter()
+            .map(|inp| {
+                let op = &inp.previous_out_point;
+                let is_null = op.hash == Hash::ZERO && op.index == u32::MAX;
+                let mut v = Map::new();
+                if is_null {
+                    let sig_hex = hex::encode(&inp.signature_script);
+                    if tree == 0 {
+                        v.insert("coinbase".into(), json!(sig_hex));
+                    } else {
+                        v.insert("stakebase".into(), json!(sig_hex));
+                    }
                 } else {
-                    v.insert("stakebase".into(), json!(sig_hex));
+                    v.insert("txid".into(), json!(op.hash.to_string()));
+                    v.insert("vout".into(), json!(op.index));
+                    v.insert("tree".into(), json!(op.tree));
+                    v.insert(
+                        "scriptSig".into(),
+                        json!({
+                            "asm": hex::encode(&inp.signature_script),
+                            "hex": hex::encode(&inp.signature_script),
+                        }),
+                    );
                 }
-            } else {
-                v.insert("txid".into(), json!(op.hash.to_string()));
-                v.insert("vout".into(), json!(op.index));
-                v.insert("tree".into(), json!(op.tree));
-                v.insert(
-                    "scriptSig".into(),
-                    json!({
-                        "asm": hex::encode(&inp.signature_script),
-                        "hex": hex::encode(&inp.signature_script),
-                    }),
-                );
-            }
-            v.insert("sequence".into(), json!(inp.sequence));
-            v.insert("amountin".into(), json!(atoms_to_dcr(inp.value_in)));
-            v.insert("blockheight".into(), json!(inp.block_height));
-            v.insert("blockindex".into(), json!(inp.block_index));
-            Value::Object(v)
-        })
-        .collect();
+                v.insert("sequence".into(), json!(inp.sequence));
+                v.insert("amountin".into(), json!(atoms_to_dcr(inp.value_in)));
+                v.insert("blockheight".into(), json!(inp.block_height));
+                v.insert("blockindex".into(), json!(inp.block_index));
+                Value::Object(v)
+            })
+            .collect();
 
-    let vouts: Vec<Value> = tx
-        .tx_out
-        .iter()
-        .enumerate()
-        .map(|(n, o)| {
-            let mut vout_obj = Map::new();
-            vout_obj.insert("value".into(), json!(atoms_to_dcr(o.value)));
-            vout_obj.insert("n".into(), json!(n));
-            vout_obj.insert("version".into(), json!(o.version));
-            vout_obj.insert(
-                "scriptPubKey".into(),
-                build_script_pub_key_json(&state, o.version, &o.pk_script),
-            );
-            if let Some(Some((sh, vin_idx))) = spends_map.get(n) {
+        let vouts: Vec<Value> = tx
+            .tx_out
+            .iter()
+            .enumerate()
+            .map(|(n, o)| {
+                let mut vout_obj = Map::new();
+                vout_obj.insert("value".into(), json!(atoms_to_dcr(o.value)));
+                vout_obj.insert("n".into(), json!(n));
+                vout_obj.insert("version".into(), json!(o.version));
                 vout_obj.insert(
-                    "spend".into(),
-                    json!({
-                        "hash": sh.to_string(),
-                        "vin_index": vin_idx,
-                    }),
+                    "scriptPubKey".into(),
+                    build_script_pub_key_json(&state, o.version, &o.pk_script),
                 );
-            }
-            Value::Object(vout_obj)
-        })
-        .collect();
+                if let Some(Some((sh, vin_idx))) = spends_map.get(n) {
+                    vout_obj.insert(
+                        "spend".into(),
+                        json!({
+                            "hash": sh.to_string(),
+                            "vin_index": vin_idx,
+                        }),
+                    );
+                }
+                Value::Object(vout_obj)
+            })
+            .collect();
 
-    let mut out = Map::new();
-    out.insert("txid".into(), json!(txid.to_string()));
-    out.insert("size".into(), json!(tx.serialize_size()));
-    out.insert("version".into(), json!(tx.version));
-    out.insert("locktime".into(), json!(tx.lock_time));
-    out.insert("expiry".into(), json!(tx.expiry));
-    out.insert("tree".into(), json!(tree));
-    out.insert("type".into(), json!(dcrdata_tx_type_name(kind)));
-    out.insert("confirmations".into(), json!(confirmations));
-    if let Some(blk) = block_obj {
-        out.insert("block".into(), blk);
-    }
-    out.insert("vin".into(), Value::Array(vins));
-    out.insert("vout".into(), Value::Array(vouts));
+        let mut out = Map::new();
+        out.insert("txid".into(), json!(txid.to_string()));
+        out.insert("size".into(), json!(tx.serialize_size()));
+        out.insert("version".into(), json!(tx.version));
+        out.insert("locktime".into(), json!(tx.lock_time));
+        out.insert("expiry".into(), json!(tx.expiry));
+        out.insert("tree".into(), json!(tree));
+        out.insert("type".into(), json!(dcrdata_tx_type_name(kind)));
+        out.insert("confirmations".into(), json!(confirmations));
+        if let Some(blk) = block_obj {
+            out.insert("block".into(), blk);
+        }
+        out.insert("vin".into(), Value::Array(vins));
+        out.insert("vout".into(), Value::Array(vouts));
 
-    Json(Value::Object(out)).into_response()
+        Some(Value::Object(out))
+    })
+    .await
+    else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let Some(out) = out_opt else {
+        return json_error(StatusCode::NOT_FOUND, "transaction not found");
+    };
+    Json(out).into_response()
 }
 
 // ── BitPay Insight `/insight/api/*` Compatibility Handlers ───────────────────
@@ -770,87 +803,110 @@ pub async fn insight_addr_command(
             let store = state.store.clone();
             let canonical_addr_bg = canonical_addr.clone();
             let items = tokio::task::spawn_blocking(move || {
-                let raw_utxos = store
-                    .list_addr_utxos(&key, MAX_INSIGHT_UTXOS)
-                    .unwrap_or_default();
-                let tip = store
-                    .chain_summary()
-                    .ok()
-                    .and_then(|s| s.indexed_height)
-                    .unwrap_or(0);
-                let txids: Vec<Hash> = raw_utxos.iter().map(|(h, _, _)| *h).collect();
-                let locs = store.get_tx_locs(&txids).unwrap_or_default();
+                let Ok((tip, fast_rows)) = store.resolve_addr_utxos_fast(&key, MAX_INSIGHT_UTXOS)
+                else {
+                    return Vec::new();
+                };
 
-                // Group valid UTXOs by block height so each block is decoded at most once
-                // and dropped immediately before moving to the next height (O(1) block RAM).
-                let mut by_height: BTreeMap<u32, Vec<_>> = BTreeMap::new();
-                for (orig_idx, ((txid, vout, value_atoms), loc_opt)) in
-                    raw_utxos.into_iter().zip(locs).enumerate()
-                {
-                    let Some(loc) = loc_opt else {
-                        continue;
-                    };
-                    if loc.disapproved {
-                        continue;
-                    }
-                    by_height.entry(loc.height).or_default().push((
-                        orig_idx,
-                        txid,
-                        vout,
-                        value_atoms,
-                        loc,
-                    ));
-                }
+                let mut ordered: Vec<(usize, Value)> = Vec::with_capacity(fast_rows.len());
+                let mut fallback_rows: Vec<(usize, dcrdata_db::ResolvedAddrUtxo)> = Vec::new();
 
-                let mut ordered: Vec<(usize, Value)> = Vec::new();
-                for (height, entries) in by_height {
-                    let bm_opt = store.get_block_meta(height).ok().flatten();
-                    let Some(blk) = store.read_block(height).ok().flatten() else {
-                        continue;
-                    };
-                    let (ts, block_hash) = bm_opt.as_ref().map_or_else(
-                        || (0_u32, String::new()),
-                        |m| (m.time, Hash(m.hash).to_string()),
-                    );
-                    let confirmations = if tip >= height {
-                        i64::from(tip - height) + 1
-                    } else {
-                        0
-                    };
-                    for (orig_idx, txid, vout, value_atoms, loc) in entries {
-                        let tree_slice = if loc.tree == 0 {
-                            &blk.transactions
+                for (orig_idx, row) in fast_rows.into_iter().enumerate() {
+                    if let Some(pk_script) = row.pk_script {
+                        let confirmations = if tip >= row.height {
+                            i64::from(tip - row.height) + 1
                         } else {
-                            &blk.stransactions
+                            0
                         };
-                        let Some(tx) = tree_slice.get(loc.tx_index as usize) else {
-                            continue;
-                        };
-                        let Some(tx_out) = tx.tx_out.get(vout as usize) else {
-                            continue;
-                        };
-                        if tx_out.version != 0 {
-                            continue;
-                        }
                         ordered.push((
                             orig_idx,
                             json!({
                                 "address": canonical_addr_bg,
-                                "txid": txid.to_string(),
-                                "vout": vout,
-                                "ts": ts,
-                                "scriptPubKey": hex::encode(&tx_out.pk_script),
-                                "height": loc.height,
-                                "block_hash": block_hash,
-                                "amount": u64_atoms_to_dcr(value_atoms),
-                                "atoms": value_atoms,
-                                "satoshis": value_atoms,
+                                "txid": row.txid.to_string(),
+                                "vout": row.vout,
+                                "ts": row.block_time,
+                                "scriptPubKey": hex::encode(&pk_script),
+                                "height": row.height,
+                                "block_hash": Hash(row.block_hash).to_string(),
+                                "amount": u64_atoms_to_dcr(row.value_atoms),
+                                "atoms": row.value_atoms,
+                                "satoshis": row.value_atoms,
                                 "confirmations": confirmations,
                             }),
                         ));
+                    } else {
+                        fallback_rows.push((orig_idx, row));
                     }
-                    // `blk` drops here before the next height is decoded.
                 }
+
+                // Only bare-pubkey / non-hash-reconstructible UTXOs need block blob reads,
+                // grouped by height and bounded to prevent CPU/disk amplification.
+                if !fallback_rows.is_empty() {
+                    let fb_txids: Vec<Hash> = fallback_rows.iter().map(|(_, r)| r.txid).collect();
+                    let fb_locs = store.get_tx_locs(&fb_txids).unwrap_or_default();
+                    let mut by_height: BTreeMap<
+                        u32,
+                        Vec<(usize, dcrdata_db::ResolvedAddrUtxo, TxLoc)>,
+                    > = BTreeMap::new();
+                    for ((orig_idx, row), loc_opt) in fallback_rows.into_iter().zip(fb_locs) {
+                        let Some(loc) = loc_opt else {
+                            continue;
+                        };
+                        if loc.disapproved {
+                            continue;
+                        }
+                        by_height
+                            .entry(loc.height)
+                            .or_default()
+                            .push((orig_idx, row, loc));
+                    }
+
+                    for (height, entries) in
+                        by_height.into_iter().take(MAX_UTXO_FALLBACK_BLOCK_READS)
+                    {
+                        let Some(blk) = store.read_block_arc(height).ok().flatten() else {
+                            continue;
+                        };
+                        let confirmations = if tip >= height {
+                            i64::from(tip - height) + 1
+                        } else {
+                            0
+                        };
+                        for (orig_idx, row, loc) in entries {
+                            let tree_slice = if loc.tree == 0 {
+                                &blk.transactions
+                            } else {
+                                &blk.stransactions
+                            };
+                            let Some(tx) = tree_slice.get(loc.tx_index as usize) else {
+                                continue;
+                            };
+                            let Some(tx_out) = tx.tx_out.get(row.vout as usize) else {
+                                continue;
+                            };
+                            if tx_out.version != 0 {
+                                continue;
+                            }
+                            ordered.push((
+                                orig_idx,
+                                json!({
+                                    "address": canonical_addr_bg,
+                                    "txid": row.txid.to_string(),
+                                    "vout": row.vout,
+                                    "ts": row.block_time,
+                                    "scriptPubKey": hex::encode(&tx_out.pk_script),
+                                    "height": row.height,
+                                    "block_hash": Hash(row.block_hash).to_string(),
+                                    "amount": u64_atoms_to_dcr(row.value_atoms),
+                                    "atoms": row.value_atoms,
+                                    "satoshis": row.value_atoms,
+                                    "confirmations": confirmations,
+                                }),
+                            ));
+                        }
+                    }
+                }
+
                 ordered.sort_unstable_by_key(|(idx, _)| *idx);
                 ordered.into_iter().map(|(_, v)| v).collect::<Vec<Value>>()
             })
@@ -969,73 +1025,92 @@ pub async fn insight_tx(
             })
             .collect();
 
-        // Batch-resolve previous output addresses/values by grouping parent txs by block height
-        // so each distinct parent block is decompressed and decoded at most once per request.
+        // Batch-resolve previous output addresses/values:
+        // 1. Check active `UTXOS` first (resolves unspent/mempool-tx inputs with zero block reads).
+        // 2. Fall back to cached height-grouped `read_block_arc` for remaining spent inputs,
+        //    capped at `MAX_INSIGHT_TX_PARENT_BLOCK_READS` distinct blocks per request.
+        let mut unique_outpoints: Vec<(Hash, u32)> = Vec::new();
+        let mut seen_outpoints: HashSet<(Hash, u32)> = HashSet::new();
+        for inp in &tx.tx_in {
+            let op = &inp.previous_out_point;
+            if !(op.hash == Hash::ZERO && op.index == u32::MAX)
+                && seen_outpoints.insert((op.hash, op.index))
+            {
+                unique_outpoints.push((op.hash, op.index));
+            }
+        }
+        let utxo_hits = state.store.get_utxos(&unique_outpoints).unwrap_or_default();
+        let mut resolved_prevouts: HashMap<(Hash, u32), (Option<String>, i64)> = HashMap::new();
+        let mut needed_outpoints: HashMap<Hash, Vec<u32>> = HashMap::new();
         let mut unique_parents = Vec::new();
         let mut seen_parents = HashSet::new();
-        for inp in &tx.tx_in {
-            let op = &inp.previous_out_point;
-            if !(op.hash == Hash::ZERO && op.index == u32::MAX) && seen_parents.insert(op.hash) {
-                unique_parents.push(op.hash);
-            }
-        }
-        let parent_locs = state.store.get_tx_locs(&unique_parents).unwrap_or_default();
-        let mut parents_by_height: BTreeMap<u32, Vec<(Hash, TxLoc)>> = BTreeMap::new();
-        let mut needed_outpoints: HashMap<Hash, Vec<u32>> = HashMap::new();
-        for inp in &tx.tx_in {
-            let op = &inp.previous_out_point;
-            if !(op.hash == Hash::ZERO && op.index == u32::MAX) {
-                needed_outpoints.entry(op.hash).or_default().push(op.index);
-            }
-        }
-        let mut resolved_prevouts: HashMap<(Hash, u32), (Option<String>, i64)> = HashMap::new();
-        for (p_hash, loc_opt) in unique_parents.into_iter().zip(parent_locs) {
-            if let Some(loc) = loc_opt {
-                parents_by_height
-                    .entry(loc.height)
-                    .or_default()
-                    .push((p_hash, loc));
-            } else if let Some(mp_entry) = state.mempool.get(&p_hash)
-                && let Some(vouts) = needed_outpoints.get(&p_hash)
-            {
-                for &vout in vouts {
-                    if let Some(prev_out) = mp_entry.tx.tx_out.get(vout as usize) {
-                        let (_, key) = AddrKey::from_script(
-                            prev_out.version,
-                            &prev_out.pk_script,
-                            state.network,
-                        );
-                        let addr = key.and_then(|k| k.to_address_string(state.network));
-                        resolved_prevouts.insert((p_hash, vout), (addr, prev_out.value));
-                    }
+        for (&(p_hash, vout), utxo_opt) in unique_outpoints.iter().zip(utxo_hits) {
+            if let Some(utxo) = utxo_opt {
+                let addr = utxo
+                    .addr_key
+                    .and_then(|k| k.to_address_string(state.network));
+                resolved_prevouts.insert((p_hash, vout), (addr, utxo.value_atoms as i64));
+            } else {
+                needed_outpoints.entry(p_hash).or_default().push(vout);
+                if seen_parents.insert(p_hash) {
+                    unique_parents.push(p_hash);
                 }
             }
         }
-        for (height, parent_entries) in parents_by_height {
-            let Some(blk) = state.store.read_block(height).ok().flatten() else {
-                continue;
-            };
-            for (p_hash, loc) in parent_entries {
-                let slice = if loc.tree == 0 {
-                    &blk.transactions
-                } else {
-                    &blk.stransactions
-                };
-                let Some(prev_tx) = slice.get(loc.tx_index as usize) else {
+        if !unique_parents.is_empty() {
+            let parent_locs = state.store.get_tx_locs(&unique_parents).unwrap_or_default();
+            let mut parents_by_height: BTreeMap<u32, Vec<(Hash, TxLoc)>> = BTreeMap::new();
+            for (p_hash, loc_opt) in unique_parents.into_iter().zip(parent_locs) {
+                if let Some(loc) = loc_opt {
+                    parents_by_height
+                        .entry(loc.height)
+                        .or_default()
+                        .push((p_hash, loc));
+                } else if let Some(mp_entry) = state.mempool.get(&p_hash)
+                    && let Some(vouts) = needed_outpoints.get(&p_hash)
+                {
+                    for &vout in vouts {
+                        if let Some(prev_out) = mp_entry.tx.tx_out.get(vout as usize) {
+                            let (_, key) = AddrKey::from_script(
+                                prev_out.version,
+                                &prev_out.pk_script,
+                                state.network,
+                            );
+                            let addr = key.and_then(|k| k.to_address_string(state.network));
+                            resolved_prevouts.insert((p_hash, vout), (addr, prev_out.value));
+                        }
+                    }
+                }
+            }
+            for (height, parent_entries) in parents_by_height
+                .into_iter()
+                .take(MAX_INSIGHT_TX_PARENT_BLOCK_READS)
+            {
+                let Some(blk) = state.store.read_block_arc(height).ok().flatten() else {
                     continue;
                 };
-                let Some(vouts) = needed_outpoints.get(&p_hash) else {
-                    continue;
-                };
-                for &vout in vouts {
-                    if let Some(prev_out) = prev_tx.tx_out.get(vout as usize) {
-                        let (_, key) = AddrKey::from_script(
-                            prev_out.version,
-                            &prev_out.pk_script,
-                            state.network,
-                        );
-                        let addr = key.and_then(|k| k.to_address_string(state.network));
-                        resolved_prevouts.insert((p_hash, vout), (addr, prev_out.value));
+                for (p_hash, loc) in parent_entries {
+                    let slice = if loc.tree == 0 {
+                        &blk.transactions
+                    } else {
+                        &blk.stransactions
+                    };
+                    let Some(prev_tx) = slice.get(loc.tx_index as usize) else {
+                        continue;
+                    };
+                    let Some(vouts) = needed_outpoints.get(&p_hash) else {
+                        continue;
+                    };
+                    for &vout in vouts {
+                        if let Some(prev_out) = prev_tx.tx_out.get(vout as usize) {
+                            let (_, key) = AddrKey::from_script(
+                                prev_out.version,
+                                &prev_out.pk_script,
+                                state.network,
+                            );
+                            let addr = key.and_then(|k| k.to_address_string(state.network));
+                            resolved_prevouts.insert((p_hash, vout), (addr, prev_out.value));
+                        }
                     }
                 }
             }
@@ -1152,11 +1227,20 @@ pub async fn insight_rawtx(
     let Some(txid) = parse_exact_hash(&txid_str) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid txid");
     };
-    let tx = if let Ok(Some((_, tx))) = state.store.read_tx(&txid) {
-        tx
-    } else if let Some(entry) = state.mempool.get(&txid) {
-        entry.tx.clone()
-    } else {
+    let store_bg = Arc::clone(&state.store);
+    let mempool_bg = Arc::clone(&state.mempool);
+    let Ok(tx_opt) = tokio::task::spawn_blocking(move || {
+        if let Ok(Some((_, tx))) = store_bg.read_tx(&txid) {
+            Some(tx)
+        } else {
+            mempool_bg.get(&txid).map(|entry| entry.tx.clone())
+        }
+    })
+    .await
+    else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let Some(tx) = tx_opt else {
         return json_error(StatusCode::NOT_FOUND, "transaction not found");
     };
     Json(json!({ "rawtx": hex::encode(tx.serialize()) })).into_response()
@@ -1216,41 +1300,39 @@ pub async fn insight_tx_send(
         Ok(_) => return json_error(StatusCode::BAD_REQUEST, "empty rawtx"),
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
-    let Ok(bytes) = hex::decode(raw_hex.trim()) else {
-        return json_error(StatusCode::BAD_REQUEST, "invalid hex string");
-    };
-    if bytes.len() > MAX_RAW_TX_BYTES {
-        return json_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "transaction exceeds 4 MiB safety limit",
-        );
-    }
-    let (tx, consumed) = match MsgTx::from_bytes(&bytes) {
+    let (tx, _) = match decode_raw_tx_hex(&raw_hex, true) {
         Ok(pair) => pair,
-        Err(e) => {
-            return json_error(StatusCode::BAD_REQUEST, format!("invalid transaction: {e}"));
+        Err(RawTxDecodeError::TooLarge) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "transaction exceeds 4 MiB safety limit",
+            );
+        }
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let store_bg = Arc::clone(&state.store);
+    let mempool_bg = Arc::clone(&state.mempool);
+    let tx_bg = tx.clone();
+    let accept_res =
+        tokio::task::spawn_blocking(move || mempool_bg.accept_broadcast_tx(tx_bg, &store_bg)).await;
+    let entry = match accept_res {
+        Ok(Ok(entry)) => entry,
+        Ok(Err(reason)) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("transaction rejected: {reason}"),
+            );
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "broadcast validation failed",
+            );
         }
     };
-    if consumed != bytes.len() {
-        return json_error(StatusCode::BAD_REQUEST, "trailing bytes after transaction");
-    }
-    if tx.ser_type != TxSerializeType::Full {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "transaction must use full serialization (prefix + witness)",
-        );
-    }
-    if let Err(reason) = dcrdata_sync::validate_broadcast_tx(&tx, &state.store, &state.mempool) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            format!("transaction rejected: {reason}"),
-        );
-    }
-    if let Some(entry) = state.mempool.insert_or_replace(tx.clone(), &state.store) {
-        let _ = state
-            .events_tx
-            .send(dcrdata_sync::LiveEvent::MempoolTx(entry.summary()));
-    }
+    let _ = state
+        .events_tx
+        .send(dcrdata_sync::LiveEvent::MempoolTx(entry.summary()));
     let txid = state.broadcaster.queue_broadcast(tx);
     Json(json!({ "txid": txid.to_string() })).into_response()
 }

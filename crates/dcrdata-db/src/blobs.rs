@@ -4,18 +4,30 @@
 //! bloat during IBD and keeps the indexed B-trees hot in RAM while still
 //! providing sub-millisecond random access to any historical block or tx.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use dcroxide_wire::MsgBlock;
+use dcroxide_wire::{BlockHeader, MsgBlock};
 
 use crate::error::{DbError, Result};
 use crate::types::BlockBlobPtr;
 
 /// Target maximum byte size per segment file (128 MiB).
 const MAX_SEGMENT_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum number of decoded [`MsgBlock`]s retained in the in-memory LRU cache.
+const DEFAULT_BLOCK_CACHE_ENTRIES: usize = 64;
+
+/// Maximum cumulative uncompressed block bytes retained in the in-memory LRU cache (32 MiB).
+const DEFAULT_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Decred serialized block header length in bytes.
+const BLOCK_HEADER_BYTES: usize = 180;
 
 /// Framing codec tag for uncompressed bytes.
 const CODEC_RAW: u8 = 0;
@@ -32,10 +44,71 @@ struct WriterState {
     offset: u64,
 }
 
+#[derive(Default)]
+struct DecodedBlockCache {
+    entries: HashMap<BlockBlobPtr, (u64, Arc<MsgBlock>)>,
+    lru: BTreeSet<(u64, BlockBlobPtr)>,
+    next_seq: u64,
+    total_raw_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl DecodedBlockCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru: BTreeSet::new(),
+            next_seq: 0,
+            total_raw_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, ptr: BlockBlobPtr) -> Option<Arc<MsgBlock>> {
+        let entry = self.entries.get_mut(&ptr)?;
+        self.lru.remove(&(entry.0, ptr));
+        self.next_seq = self.next_seq.wrapping_add(1);
+        entry.0 = self.next_seq;
+        self.lru.insert((entry.0, ptr));
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert(&mut self, ptr: BlockBlobPtr, block: Arc<MsgBlock>) {
+        let raw_len = ptr.raw_len as usize;
+        if self.max_entries == 0 || raw_len > self.max_bytes {
+            return;
+        }
+        if let Some((old_seq, _)) = self.entries.remove(&ptr) {
+            self.lru.remove(&(old_seq, ptr));
+            self.total_raw_bytes = self.total_raw_bytes.saturating_sub(raw_len);
+        }
+        while self.entries.len() >= self.max_entries
+            || self.total_raw_bytes.saturating_add(raw_len) > self.max_bytes
+        {
+            let Some((_, oldest)) = self.lru.pop_first() else {
+                break;
+            };
+            if self.entries.remove(&oldest).is_some() {
+                self.total_raw_bytes = self.total_raw_bytes.saturating_sub(oldest.raw_len as usize);
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(ptr, (seq, block));
+        self.lru.insert((seq, ptr));
+        self.total_raw_bytes = self.total_raw_bytes.saturating_add(raw_len);
+    }
+}
+
 /// Append-only LZ4-compressed raw block storage directory.
 pub struct BlockBlobStore {
     dir: PathBuf,
     writer: Mutex<WriterState>,
+    cache: Mutex<DecodedBlockCache>,
+    #[cfg(test)]
+    decode_misses: AtomicUsize,
 }
 
 impl BlockBlobStore {
@@ -73,6 +146,12 @@ impl BlockBlobStore {
                 file,
                 offset,
             }),
+            cache: Mutex::new(DecodedBlockCache::new(
+                DEFAULT_BLOCK_CACHE_ENTRIES,
+                DEFAULT_BLOCK_CACHE_BYTES,
+            )),
+            #[cfg(test)]
+            decode_misses: AtomicUsize::new(0),
         })
     }
 
@@ -182,8 +261,35 @@ impl BlockBlobStore {
         }
     }
 
-    /// Reads and decodes a full consensus [`MsgBlock`] at `ptr`.
-    pub fn read_block(&self, ptr: BlockBlobPtr) -> Result<MsgBlock> {
+    /// Reads and decodes only the fixed 180-byte [`BlockHeader`] at `ptr`
+    /// without parsing or allocating any transactions.
+    pub fn read_block_header(&self, ptr: BlockBlobPtr) -> Result<BlockHeader> {
+        if let Ok(mut cache) = self.cache.lock()
+            && let Some(blk) = cache.get(ptr)
+        {
+            return Ok(blk.header);
+        }
+        let raw = self.read_raw_bytes(ptr)?;
+        if raw.len() < BLOCK_HEADER_BYTES {
+            return Err(DbError::Invariant(format!(
+                "stored block blob shorter than 180-byte header: {} bytes",
+                raw.len()
+            )));
+        }
+        let (header, _) = BlockHeader::from_bytes(&raw[..BLOCK_HEADER_BYTES])?;
+        Ok(header)
+    }
+
+    /// Reads and decodes a full consensus [`MsgBlock`] at `ptr`, reusing a
+    /// bounded LRU cache keyed by the immutable [`BlockBlobPtr`].
+    pub fn read_block_arc(&self, ptr: BlockBlobPtr) -> Result<Arc<MsgBlock>> {
+        if let Ok(mut cache) = self.cache.lock()
+            && let Some(blk) = cache.get(ptr)
+        {
+            return Ok(blk);
+        }
+        #[cfg(test)]
+        self.decode_misses.fetch_add(1, Ordering::Relaxed);
         let raw = self.read_raw_bytes(ptr)?;
         let (block, consumed) = MsgBlock::from_bytes(&raw)?;
         if consumed != raw.len() {
@@ -192,7 +298,22 @@ impl BlockBlobStore {
                 raw.len()
             )));
         }
-        Ok(block)
+        let arc = Arc::new(block);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.insert(ptr, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
+    /// Reads and decodes a full consensus [`MsgBlock`] at `ptr`.
+    pub fn read_block(&self, ptr: BlockBlobPtr) -> Result<MsgBlock> {
+        Ok((*self.read_block_arc(ptr)?).clone())
+    }
+
+    /// Returns the number of full-block decode cache misses (test helper).
+    #[cfg(test)]
+    pub(crate) fn decode_misses(&self) -> usize {
+        self.decode_misses.load(Ordering::Relaxed)
     }
 }
 

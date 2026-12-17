@@ -2346,4 +2346,206 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(1), server_handle).await;
     }
+
+    #[tokio::test]
+    async fn raw_tx_decode_and_broadcast_enforce_pre_decode_size_cap_and_reject_double_spends() {
+        use dcroxide_txscript::SIG_HASH_ALL;
+        use dcroxide_txscript::sign::{SignatureType, signature_script};
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let genesis = &DcrNetwork::Mainnet.params().genesis_block;
+
+        let priv_bytes = [0x44u8; 32];
+        let pub_compressed = dcroxide_dcrec::secp256k1::PrivateKey::from_bytes(&priv_bytes)
+            .unwrap()
+            .public_key()
+            .serialize_compressed();
+        let hash20 = hash160(&pub_compressed);
+        let mut p2pkh = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+        p2pkh.extend_from_slice(&hash20);
+        p2pkh.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+
+        let cb1 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: dcroxide_stake::TX_VERSION_TREASURY,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![0x01, 0x01, 0x02, 0x03],
+            }],
+            tx_out: vec![TxOut {
+                value: 3_000_000_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let fund_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1.tx_hash(),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 3_000_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 200_000_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let blk1 = MsgBlock {
+            header: BlockHeader {
+                version: 1,
+                prev_block: genesis.block_hash(),
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits: 0x0001,
+                final_state: [0; 6],
+                voters: 5,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 40_960,
+                bits: 0x1d00_ffff,
+                sbits: 200_000_000,
+                height: 1,
+                size: 0,
+                timestamp: genesis.header.timestamp + 300,
+                nonce: 1,
+                extra_data: [0; 32],
+                stake_version: 0,
+            },
+            transactions: vec![cb1, fund_tx.clone()],
+            stransactions: Vec::new(),
+        };
+        store
+            .connect_blocks_batch(&[(0, genesis), (1, &blk1)])
+            .unwrap();
+
+        // 1. Pre-decode hex size guard catches > 8 MiB non-hex payload as TooLarge before hex::decode.
+        let oversized = "z".repeat(crate::state::MAX_RAW_TX_BYTES * 2 + 2);
+        assert_eq!(
+            crate::state::decode_raw_tx_hex(&oversized, false),
+            Err(crate::state::RawTxDecodeError::TooLarge)
+        );
+
+        // 2. Conflicting double-spend submitted via `/api/v1/tools/broadcast` and `/insight/api/tx/send`
+        //    must be rejected with 400 and must NOT be queued in `broadcaster`.
+        let state = test_state(store, DcrNetwork::Mainnet, NetworkSnapshot::default());
+        let broadcaster = Arc::clone(&state.broadcaster);
+        let app = build_router_with_config(
+            state,
+            RateLimitConfig {
+                broadcast_burst: 10.0,
+                ..RateLimitConfig::default()
+            },
+        );
+
+        let mut tx_a = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: fund_tx.tx_hash(),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 200_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 199_990_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        tx_a.tx_in[0].signature_script = signature_script(
+            &tx_a,
+            0,
+            &p2pkh,
+            SIG_HASH_ALL,
+            &priv_bytes,
+            SignatureType::EcdsaSecp256k1,
+            true,
+        )
+        .unwrap();
+
+        let mut tx_b = MsgTx {
+            tx_out: vec![TxOut {
+                value: 199_980_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            ..tx_a.clone()
+        };
+        tx_b.tx_in[0].signature_script = signature_script(
+            &tx_b,
+            0,
+            &p2pkh,
+            SIG_HASH_ALL,
+            &priv_bytes,
+            SignatureType::EcdsaSecp256k1,
+            true,
+        )
+        .unwrap();
+
+        let resp_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/broadcast")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "hex": hex::encode(tx_a.serialize()) }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        assert!(broadcaster.get_queued(&tx_a.tx_hash()).is_some());
+
+        let resp_b = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/insight/api/tx/send")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "rawtx": hex::encode(tx_b.serialize()) }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_b.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            broadcaster.get_queued(&tx_b.tx_hash()).is_none(),
+            "conflicting double-spend must not be queued in broadcaster"
+        );
+    }
 }

@@ -8,7 +8,74 @@ use dcrdata_crawler::NetworkSnapshot;
 use dcrdata_db::{ChainStore, DcrNetwork, ScriptKind, TxKind};
 use dcrdata_sync::{LiveEvent, Mempool, SyncStatus, TxBroadcaster};
 use dcroxide_chainhash::Hash;
+use dcroxide_wire::{MsgTx, TxSerializeType};
 use tokio::sync::{broadcast, watch};
+
+/// Maximum accepted raw transaction size in bytes (4 MiB).
+pub const MAX_RAW_TX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Validation error returned when decoding user-supplied raw transaction hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawTxDecodeError {
+    /// Hex payload is empty or whitespace-only.
+    Empty,
+    /// Hex payload exceeds `MAX_RAW_TX_BYTES` (checked before decoding).
+    TooLarge,
+    /// Input is not valid hexadecimal.
+    InvalidHex(String),
+    /// Decoded bytes are not a valid Decred transaction.
+    InvalidTx(String),
+    /// Extra trailing bytes follow the decoded transaction.
+    TrailingBytes,
+    /// Transaction did not use full serialization (`prefix + witness`).
+    NotFullSerialization,
+}
+
+impl std::fmt::Display for RawTxDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "empty rawtx hex"),
+            Self::TooLarge => write!(f, "raw transaction exceeds 4 MiB limit"),
+            Self::InvalidHex(e) => write!(f, "invalid hex: {e}"),
+            Self::InvalidTx(e) => write!(f, "invalid Decred transaction: {e}"),
+            Self::TrailingBytes => write!(f, "trailing bytes after transaction"),
+            Self::NotFullSerialization => {
+                write!(
+                    f,
+                    "transaction must use full serialization (prefix + witness)"
+                )
+            }
+        }
+    }
+}
+
+/// Validates hex length pre-allocation, decodes a raw Decred transaction, and rejects
+/// trailing bytes (and non-`Full` serializations when `require_full` is `true`).
+pub fn decode_raw_tx_hex(
+    raw_hex: &str,
+    require_full: bool,
+) -> Result<(MsgTx, Vec<u8>), RawTxDecodeError> {
+    let trimmed = raw_hex.trim();
+    if trimmed.is_empty() {
+        return Err(RawTxDecodeError::Empty);
+    }
+    if trimmed.len() > MAX_RAW_TX_BYTES * 2 {
+        return Err(RawTxDecodeError::TooLarge);
+    }
+    let bytes = hex::decode(trimmed).map_err(|e| RawTxDecodeError::InvalidHex(e.to_string()))?;
+    if bytes.len() > MAX_RAW_TX_BYTES {
+        return Err(RawTxDecodeError::TooLarge);
+    }
+    let (tx, consumed) =
+        MsgTx::from_bytes(&bytes).map_err(|e| RawTxDecodeError::InvalidTx(e.to_string()))?;
+    if consumed != bytes.len() {
+        return Err(RawTxDecodeError::TrailingBytes);
+    }
+    if require_full && tx.ser_type != TxSerializeType::Full {
+        return Err(RawTxDecodeError::NotFullSerialization);
+    }
+    Ok((tx, bytes))
+}
 
 /// Shared state injected into all Axum route handlers.
 #[derive(Clone)]

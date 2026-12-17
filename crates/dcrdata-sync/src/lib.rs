@@ -106,6 +106,7 @@ pub struct SyncEngine {
     cfg: SyncConfig,
     status: Arc<ArcSwap<SyncStatus>>,
     mempool: Option<Arc<Mempool>>,
+    broadcaster: Option<Arc<TxBroadcaster>>,
     events_tx: Option<broadcast::Sender<LiveEvent>>,
     tip_notify: Option<watch::Receiver<u64>>,
 }
@@ -131,6 +132,7 @@ impl SyncEngine {
             cfg,
             status: Arc::clone(&status),
             mempool: None,
+            broadcaster: None,
             events_tx: None,
             tip_notify: None,
         };
@@ -141,6 +143,13 @@ impl SyncEngine {
     /// and stale entries are pruned on each sync cycle.
     pub fn with_mempool(mut self, mempool: Arc<Mempool>) -> Self {
         self.mempool = Some(mempool);
+        self
+    }
+
+    /// Attaches a [`TxBroadcaster`] so confirmed broadcasts are evicted on block commit
+    /// and expired broadcasts are pruned on each sync cycle.
+    pub fn with_broadcaster(mut self, broadcaster: Arc<TxBroadcaster>) -> Self {
+        self.broadcaster = Some(broadcaster);
         self
     }
 
@@ -216,6 +225,7 @@ impl SyncEngine {
                 Arc::clone(&self.status),
                 shutdown.clone(),
                 self.mempool.clone(),
+                self.broadcaster.clone(),
                 self.events_tx.clone(),
             )
             .await?;
@@ -223,6 +233,9 @@ impl SyncEngine {
 
         if let Some(mp) = &self.mempool {
             mp.prune_older_than(6 * 3600);
+        }
+        if let Some(bc) = &self.broadcaster {
+            bc.prune_expired();
         }
 
         let summary = self.store.chain_summary()?;
@@ -1558,11 +1571,34 @@ mod tests {
         let mut blk3_hash = Hash::ZERO;
 
         for h in 1..=12u32 {
+            let cb = MsgTx {
+                ser_type: dcroxide_wire::TxSerializeType::Full,
+                version: dcroxide_stake::TX_VERSION_TREASURY,
+                tx_in: vec![TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash::ZERO,
+                        index: u32::MAX,
+                        tree: 0,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 3_000_000_000,
+                    block_height: 0,
+                    block_index: u32::MAX,
+                    signature_script: vec![0x01, h as u8, 0x02, 0x03],
+                }],
+                tx_out: vec![TxOut {
+                    value: 3_000_000_000,
+                    version: 0,
+                    pk_script: vec![0x51],
+                }],
+                lock_time: 0,
+                expiry: 0,
+            };
             let blk = mine_simnet_block(
                 prev_hash,
                 h,
                 genesis.header.timestamp + h * 60,
-                Vec::new(),
+                vec![cb],
                 Vec::new(),
             );
             let bhash = blk.block_hash();
@@ -1792,6 +1828,342 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "sync_blocks_to_height took {:?} instead of cancelling promptly on shutdown",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn accept_broadcast_and_replace_reject_double_spend_and_verify_block_integrity_checks_body() {
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let store = ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap();
+        let (cb1_txid, mut prev_blk) = seed_confirmed_utxos(&store, &[100_000_000]);
+
+        // Advance past Simnet coinbase maturity (16 blocks) so `accept_broadcast_tx` accepts spends.
+        let mut h = 2u32;
+        let mut batch = Vec::new();
+        while h <= 17 {
+            let cb = MsgTx {
+                ser_type: dcroxide_wire::TxSerializeType::Full,
+                version: dcroxide_stake::TX_VERSION_TREASURY,
+                tx_in: vec![TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash::ZERO,
+                        index: u32::MAX,
+                        tree: 0,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 3_000_000_000,
+                    block_height: 0,
+                    block_index: u32::MAX,
+                    signature_script: vec![0x01, h as u8, 0x02, 0x03],
+                }],
+                tx_out: vec![TxOut {
+                    value: 3_000_000_000,
+                    version: 0,
+                    pk_script: vec![0x51],
+                }],
+                lock_time: 0,
+                expiry: 0,
+            };
+            let blk = mine_simnet_block(
+                prev_blk.block_hash(),
+                h,
+                prev_blk.header.timestamp + 60,
+                vec![cb],
+                Vec::new(),
+            );
+            prev_blk = blk.clone();
+            batch.push((h, blk));
+            h += 1;
+        }
+        let refs: Vec<(u32, &MsgBlock)> = batch.iter().map(|(ht, b)| (*ht, b)).collect();
+        store.connect_blocks_batch(&refs).unwrap();
+
+        let tx_a = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1_txid,
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 99_990_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let tx_b = MsgTx {
+            tx_out: vec![TxOut {
+                value: 99_980_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            ..tx_a.clone()
+        };
+        assert_ne!(tx_a.tx_hash(), tx_b.tx_hash());
+
+        let mp = Mempool::new();
+        let entry_a = mp.accept_broadcast_tx(tx_a.clone(), &store).unwrap();
+        assert_eq!(entry_a.txid, tx_a.tx_hash());
+
+        // Conflicting double-spend must be rejected by both `accept_broadcast_tx` and `insert_or_replace`.
+        let err = mp.accept_broadcast_tx(tx_b.clone(), &store).unwrap_err();
+        assert!(err.contains("already spent in mempool"), "got: {err}");
+        assert!(mp.insert_or_replace(tx_b.clone(), &store).is_none());
+        assert!(mp.contains(&tx_a.tx_hash()));
+        assert!(!mp.contains(&tx_b.tx_hash()));
+        assert!(mp.is_outpoint_spent_by_other(&cb1_txid, 0, &tx_b.tx_hash()));
+
+        // `verify_block_integrity` must reject blocks with empty regular tree or stake count mismatch.
+        let empty_blk = mine_simnet_block(
+            prev_blk.block_hash(),
+            18,
+            prev_blk.header.timestamp + 60,
+            Vec::new(),
+            Vec::new(),
+        );
+        let err =
+            verify_block_integrity(&empty_blk, 18, empty_blk.block_hash(), network).unwrap_err();
+        assert!(err.to_string().contains("no regular transactions"));
+
+        let mut bad_voters = prev_blk.clone();
+        bad_voters.header.voters = 3;
+        let err =
+            verify_block_integrity(&bad_voters, 17, bad_voters.block_hash(), network).unwrap_err();
+        assert!(err.to_string().contains("stake counts mismatch"));
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_peer_reject_preserves_broadcast_and_fetch_chunk_caps_unexpected_blocks()
+     {
+        use dcroxide_wire::{MsgReject, MsgVersion, NetAddress, PROTOCOL_VERSION, ServiceFlag};
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let net = network.currency_net();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap());
+        let (cb1_txid, blk1) = seed_confirmed_utxos(&store, &[100_000_000]);
+
+        let user_tx = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1_txid,
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 99_990_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let user_txid = user_tx.tx_hash();
+        let mempool = Arc::new(Mempool::new());
+        assert!(mempool.insert(user_tx.clone(), &store).is_some());
+        let broadcaster = Arc::new(TxBroadcaster::new());
+        broadcaster.queue_broadcast(user_tx);
+
+        // Mock live peer sends an unauthenticated `Reject` for `user_txid` followed by a `Ping`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            write_wire_msg(
+                &mut sock,
+                &Message::Version(MsgVersion {
+                    protocol_version: 7,
+                    services: ServiceFlag::NODE_NETWORK,
+                    timestamp: v.timestamp,
+                    addr_you: NetAddress::default(),
+                    addr_me: NetAddress::default(),
+                    nonce: v.nonce.wrapping_add(1),
+                    user_agent: "/mock-dcrd:1.7.0/".into(),
+                    last_block: 1,
+                    disable_relay_tx: false,
+                }),
+                net,
+            )
+            .await;
+            write_wire_msg(&mut sock, &Message::VerAck, net).await;
+            while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                if matches!(msg, Message::MemPool) {
+                    break;
+                }
+            }
+
+            let reject_bytes = write_message(
+                &Message::Reject(MsgReject {
+                    cmd: "tx".into(),
+                    code: 0x10,
+                    reason: "spoofed reject".into(),
+                    hash: user_txid,
+                }),
+                7,
+                net,
+            )
+            .unwrap();
+            let _ = sock.write_all(&reject_bytes).await;
+            let _ = sock.flush().await;
+            // Wait for the client to process the frame (either disconnecting on obsolete
+            // `reject` or ignoring it and answering the follow-up `Ping`).
+            write_wire_msg(
+                &mut sock,
+                &Message::Ping(dcroxide_wire::MsgPing { nonce: 0x4242 }),
+                net,
+            )
+            .await;
+            let _ = read_wire_msg(&mut sock, net).await;
+            let _ = done_tx.send(true);
+        });
+
+        let (events_tx, _) = broadcast::channel(16);
+        let (tip_tx, _) = watch::channel(0u64);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let pool_task = tokio::spawn(crate::run_live_peer_pool(
+            crate::LivePeerPoolConfig {
+                peer_count: 1,
+                explicit_peers: vec![peer_addr],
+                discover_seeds: false,
+                connect_timeout: Duration::from_secs(3),
+            },
+            Arc::clone(&store),
+            Arc::clone(&mempool),
+            Arc::clone(&broadcaster),
+            events_tx,
+            tip_tx,
+            stop_rx,
+        ));
+
+        let pong_ok = tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pong_ok);
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pool_task).await;
+
+        assert!(
+            broadcaster.get_queued(&user_txid).is_some(),
+            "unauthenticated peer Reject must not evict queued broadcast"
+        );
+        assert!(
+            mempool.contains(&user_txid),
+            "unauthenticated peer Reject must not evict mempool entry"
+        );
+        assert_eq!(broadcaster.evict_confirmed(&[user_txid]), 1);
+        assert!(broadcaster.get_queued(&user_txid).is_none());
+
+        // Verify `sync_blocks_to_height` drops a peer that floods unexpected `Message::Block` frames.
+        let hdr2 = mine_simnet_block(
+            blk1.block_hash(),
+            2,
+            blk1.header.timestamp + 60,
+            vec![blk1.transactions[0].clone()],
+            Vec::new(),
+        );
+        let work1 = store.get_header(1).unwrap().unwrap().chain_work;
+        let work2 = crate::add_u256_be(work1, crate::block_work_from_bits(hdr2.header.bits));
+        store
+            .put_headers_batch(&[(
+                2,
+                crate::header_meta_from_wire(&hdr2.header, network, work2),
+            )])
+            .unwrap();
+
+        let flood_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let flood_addr = flood_listener.local_addr().unwrap();
+        let unexpected_blk = blk1.clone();
+        let flood_srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = flood_listener.accept().await else {
+                    break;
+                };
+                let blk_send = unexpected_blk.clone();
+                tokio::spawn(async move {
+                    let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                        return;
+                    };
+                    write_wire_msg(
+                        &mut sock,
+                        &Message::Version(MsgVersion {
+                            protocol_version: PROTOCOL_VERSION as i32,
+                            services: ServiceFlag::NODE_NETWORK,
+                            timestamp: v.timestamp,
+                            addr_you: NetAddress::default(),
+                            addr_me: NetAddress::default(),
+                            nonce: v.nonce.wrapping_add(1),
+                            user_agent: "/flooder:1.0/".into(),
+                            last_block: 2,
+                            disable_relay_tx: false,
+                        }),
+                        net,
+                    )
+                    .await;
+                    write_wire_msg(&mut sock, &Message::VerAck, net).await;
+                    while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                        if matches!(msg, Message::GetData(_)) {
+                            for _ in 0..5 {
+                                write_wire_msg(&mut sock, &Message::Block(blk_send.clone()), net)
+                                    .await;
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let status = Arc::new(ArcSwap::from_pointee(SyncStatus {
+            network: network.to_string(),
+            ..SyncStatus::default()
+        }));
+        let (_stop2_tx, stop2_rx) = watch::channel(false);
+        let cfg = crate::BlockSyncConfig {
+            workers: 1,
+            chunk_size: 1,
+            ibd_batch_size: 1,
+            max_buffered_blocks: 4,
+            peer_timeout: Duration::from_secs(5),
+        };
+        let err = crate::sync_blocks_to_height(
+            Arc::clone(&store),
+            vec![flood_addr],
+            2,
+            &cfg,
+            status,
+            stop2_rx,
+        )
+        .await
+        .unwrap_err();
+        flood_srv.abort();
+        assert!(
+            matches!(err, SyncError::Protocol(_)),
+            "expected protocol failure on unexpected block flood, got: {err}"
         );
     }
 }
