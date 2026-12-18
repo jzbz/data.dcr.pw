@@ -108,6 +108,14 @@ fn sbss_violation_txid(network: DcrNetwork, height: u32) -> Option<[u8; 32]> {
         .find_map(|&(h, txid)| (h == height).then_some(txid))
 }
 
+#[derive(Clone, Copy)]
+struct PreseededSbss {
+    txid: [u8; 32],
+    vout: u32,
+    value_atoms: u64,
+    addr_key: Option<AddrKey>,
+}
+
 fn preseed_sbss_output(
     height: u32,
     block: &MsgBlock,
@@ -115,11 +123,34 @@ fn preseed_sbss_output(
     treasury_active: bool,
     network: DcrNetwork,
     overlay: &mut BatchOverlay,
-) -> Option<([u8; 32], u32)> {
+) -> Option<PreseededSbss> {
     if height == 0 {
         return None;
     }
     let sbss_txid = sbss_violation_txid(network, height)?;
+    preseed_sbss_output_for_txid(
+        height,
+        sbss_txid,
+        block,
+        reg_txids,
+        treasury_active,
+        network,
+        overlay,
+    )
+}
+
+fn preseed_sbss_output_for_txid(
+    height: u32,
+    sbss_txid: [u8; 32],
+    block: &MsgBlock,
+    reg_txids: &[[u8; 32]],
+    treasury_active: bool,
+    network: DcrNetwork,
+    overlay: &mut BatchOverlay,
+) -> Option<PreseededSbss> {
+    if height == 0 {
+        return None;
+    }
     let (tx_idx_usize, tx) = block
         .transactions
         .iter()
@@ -130,8 +161,8 @@ fn preseed_sbss_output(
     if dcroxide_txscript::is_unspendable(out.value, &out.pk_script) {
         return None;
     }
+    let val_atoms = u64::try_from(out.value).ok().filter(|&v| v <= MAX_ATOMS)?;
     let tx_kind = classify_tx(tx, 0, tx_idx_usize as u32, treasury_active);
-    let val_atoms = out.value.max(0) as u64;
     let (script_kind, addr_key) = AddrKey::from_script(out.version, &out.pk_script, network);
     let utxo = UtxoEntry {
         value_atoms: val_atoms,
@@ -147,7 +178,12 @@ fn preseed_sbss_output(
             .addr_utxos
             .insert_fresh((ak, sbss_txid, 0), val_atoms);
     }
-    Some((sbss_txid, 0))
+    Some(PreseededSbss {
+        txid: sbss_txid,
+        vout: 0,
+        value_atoms: val_atoms,
+        addr_key,
+    })
 }
 
 /// Schema version stored in `meta["schema_version"]`.
@@ -299,7 +335,41 @@ impl ChainStore {
             network,
         };
         store.init_tables()?;
+        store.reconcile_blob_tail()?;
         Ok(store)
+    }
+
+    /// Rewinds `blocks/blkNNNNN.dat` to the exact end offset of the highest committed block
+    /// in `blocks_by_height`, reclaiming any unreferenced tail bytes or segments left behind
+    /// by an aborted batch commit, crash, or rollback.
+    fn reconcile_blob_tail(&self) -> Result<u64> {
+        let target = {
+            let txn = self.db.begin_read()?;
+            let meta_tbl = txn.open_table(META)?;
+            let summary: ChainSummary = meta_tbl
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            if let Some(tip_h) = summary.indexed_height {
+                let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+                let Some(tip_raw) = blocks_tbl.get(tip_h)? else {
+                    return Ok(0);
+                };
+                let tip_meta: BlockMeta = decode(tip_raw.value())?;
+                (
+                    tip_meta.blob.file_id,
+                    crate::blobs::record_end_offset(tip_meta.blob),
+                )
+            } else {
+                (0u32, 0u64)
+            }
+        };
+        let reclaimed = self.blobs.truncate_to(target.0, target.1)?;
+        if reclaimed > 0 {
+            tracing::info!("reclaimed {reclaimed} orphaned bytes from block segment store");
+        }
+        Ok(reclaimed)
     }
 
     /// Returns the Decred network this store is configured for.
@@ -564,71 +634,92 @@ impl ChainStore {
             return Ok((self.chain_summary()?, Vec::new()));
         }
 
-        let mut blob_ptrs = Vec::with_capacity(blocks.len());
-        for (_, block) in blocks {
-            blob_ptrs.push(self.blobs.append_block(block)?);
-        }
-        self.blobs.sync()?;
-
-        let txn = self.db.begin_write()?;
-        let (final_summary, confirmed_txids) = {
-            let mut meta_tbl = txn.open_table(META)?;
-            let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
-            let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH)?;
-            let mut tx_loc_tbl = txn.open_table(TX_LOC)?;
-            let mut utxos_tbl = txn.open_table(UTXOS)?;
-            let mut spent_by_tbl = txn.open_table(SPENT_BY)?;
-            let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY)?;
-            let mut addr_txs_tbl = txn.open_table(ADDR_TXS)?;
-            let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS)?;
-            let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS)?;
-            let mut vote_tallies_tbl = txn.open_table(VOTE_TALLIES)?;
-            let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
-            let mut undo_tbl = txn.open_table(UNDO_LOG)?;
-            let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS)?;
-            let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE)?;
-
-            let mut summary: ChainSummary = meta_tbl
-                .get(META_KEY_SUMMARY)?
-                .map(|v| decode(v.value()))
-                .transpose()?
-                .unwrap_or_default();
-
-            let mut overlay = BatchOverlay::default();
-
-            let mut batch_txids: HashSet<[u8; 32]> = HashSet::new();
-            let mut block_txids = Vec::with_capacity(blocks.len());
+        let (prev_blob_file, prev_blob_offset) = self.blobs.cursor()?;
+        let commit_res = (|| -> Result<(ChainSummary, Vec<Hash>)> {
+            let mut blob_ptrs = Vec::with_capacity(blocks.len());
             for (_, block) in blocks {
-                let reg: Vec<[u8; 32]> = block
-                    .transactions
-                    .iter()
-                    .map(|tx| {
-                        let id = *tx.tx_hash().as_bytes();
-                        batch_txids.insert(id);
-                        id
-                    })
-                    .collect();
-                let stk: Vec<[u8; 32]> = block
-                    .stransactions
-                    .iter()
-                    .map(|tx| {
-                        let id = *tx.tx_hash().as_bytes();
-                        batch_txids.insert(id);
-                        id
-                    })
-                    .collect();
-                block_txids.push((reg, stk));
+                blob_ptrs.push(self.blobs.append_block(block)?);
             }
+            self.blobs.sync()?;
 
-            let mut external_outpoints: Vec<([u8; 32], u32)> = Vec::new();
-            for &(height, block) in blocks {
-                let treasury_active = self.network.is_treasury_active(height);
-                for (tx_idx_usize, tx) in block.transactions.iter().enumerate() {
-                    let tx_index = tx_idx_usize as u32;
-                    let tx_kind = classify_tx(tx, 0, tx_index, treasury_active);
-                    let is_coinbase = tx_kind == TxKind::Coinbase || (height == 0 && tx_index == 0);
-                    if !is_coinbase {
-                        for inp in &tx.tx_in {
+            let txn = self.db.begin_write()?;
+            let (final_summary, confirmed_txids) = {
+                let mut meta_tbl = txn.open_table(META)?;
+                let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+                let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH)?;
+                let mut tx_loc_tbl = txn.open_table(TX_LOC)?;
+                let mut utxos_tbl = txn.open_table(UTXOS)?;
+                let mut spent_by_tbl = txn.open_table(SPENT_BY)?;
+                let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY)?;
+                let mut addr_txs_tbl = txn.open_table(ADDR_TXS)?;
+                let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS)?;
+                let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS)?;
+                let mut vote_tallies_tbl = txn.open_table(VOTE_TALLIES)?;
+                let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
+                let mut undo_tbl = txn.open_table(UNDO_LOG)?;
+                let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS)?;
+                let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE)?;
+
+                let mut summary: ChainSummary = meta_tbl
+                    .get(META_KEY_SUMMARY)?
+                    .map(|v| decode(v.value()))
+                    .transpose()?
+                    .unwrap_or_default();
+
+                let mut overlay = BatchOverlay::default();
+
+                let mut batch_txids: HashSet<[u8; 32]> = HashSet::new();
+                let mut block_txids = Vec::with_capacity(blocks.len());
+                for (_, block) in blocks {
+                    let reg: Vec<[u8; 32]> = block
+                        .transactions
+                        .iter()
+                        .map(|tx| {
+                            let id = *tx.tx_hash().as_bytes();
+                            batch_txids.insert(id);
+                            id
+                        })
+                        .collect();
+                    let stk: Vec<[u8; 32]> = block
+                        .stransactions
+                        .iter()
+                        .map(|tx| {
+                            let id = *tx.tx_hash().as_bytes();
+                            batch_txids.insert(id);
+                            id
+                        })
+                        .collect();
+                    block_txids.push((reg, stk));
+                }
+
+                let mut external_outpoints: Vec<([u8; 32], u32)> = Vec::new();
+                for &(height, block) in blocks {
+                    let treasury_active = self.network.is_treasury_active(height);
+                    for (tx_idx_usize, tx) in block.transactions.iter().enumerate() {
+                        let tx_index = tx_idx_usize as u32;
+                        let tx_kind = classify_tx(tx, 0, tx_index, treasury_active);
+                        let is_coinbase =
+                            tx_kind == TxKind::Coinbase || (height == 0 && tx_index == 0);
+                        if !is_coinbase {
+                            for inp in &tx.tx_in {
+                                let prev_txid = *inp.previous_out_point.hash.as_bytes();
+                                if !batch_txids.contains(&prev_txid) {
+                                    external_outpoints
+                                        .push((prev_txid, inp.previous_out_point.index));
+                                }
+                            }
+                        }
+                    }
+                    for (tx_idx_usize, tx) in block.stransactions.iter().enumerate() {
+                        let tx_index = tx_idx_usize as u32;
+                        let tx_kind = classify_tx(tx, 1, tx_index, treasury_active);
+                        if matches!(tx_kind, TxKind::TreasuryBase | TxKind::TreasurySpend) {
+                            continue;
+                        }
+                        for (vin_usize, inp) in tx.tx_in.iter().enumerate() {
+                            if tx_kind == TxKind::Vote && vin_usize == 0 {
+                                continue;
+                            }
                             let prev_txid = *inp.previous_out_point.hash.as_bytes();
                             if !batch_txids.contains(&prev_txid) {
                                 external_outpoints.push((prev_txid, inp.previous_out_point.index));
@@ -636,140 +727,118 @@ impl ChainStore {
                         }
                     }
                 }
-                for (tx_idx_usize, tx) in block.stransactions.iter().enumerate() {
-                    let tx_index = tx_idx_usize as u32;
-                    let tx_kind = classify_tx(tx, 1, tx_index, treasury_active);
-                    if matches!(tx_kind, TxKind::TreasuryBase | TxKind::TreasurySpend) {
-                        continue;
+                external_outpoints.sort_unstable();
+                external_outpoints.dedup();
+                overlay.prefetch_utxos(&utxos_tbl, &external_outpoints)?;
+
+                for (((height, block), blob_ptr), (reg_txids, stake_txids)) in
+                    blocks.iter().zip(blob_ptrs).zip(&block_txids)
+                {
+                    let expected = summary.indexed_height.map_or(0, |h| h + 1);
+                    if *height != expected {
+                        return Err(DbError::Invariant(format!(
+                            "non-contiguous block height {height} (expected {expected})"
+                        )));
                     }
-                    for (vin_usize, inp) in tx.tx_in.iter().enumerate() {
-                        if tx_kind == TxKind::Vote && vin_usize == 0 {
-                            continue;
-                        }
-                        let prev_txid = *inp.previous_out_point.hash.as_bytes();
-                        if !batch_txids.contains(&prev_txid) {
-                            external_outpoints.push((prev_txid, inp.previous_out_point.index));
-                        }
+
+                    let block_hash = block.block_hash();
+                    let block_hash_bytes = *block_hash.as_bytes();
+                    let prev_hash_bytes = *block.header.prev_block.as_bytes();
+                    if *height > 0 && prev_hash_bytes != summary.indexed_hash {
+                        return Err(DbError::Invariant(format!(
+                            "block {height} prev_hash does not match indexed tip"
+                        )));
                     }
-                }
-            }
-            external_outpoints.sort_unstable();
-            external_outpoints.dedup();
-            overlay.prefetch_utxos(&utxos_tbl, &external_outpoints)?;
 
-            for (((height, block), blob_ptr), (reg_txids, stake_txids)) in
-                blocks.iter().zip(blob_ptrs).zip(&block_txids)
-            {
-                let expected = summary.indexed_height.map_or(0, |h| h + 1);
-                if *height != expected {
-                    return Err(DbError::Invariant(format!(
-                        "non-contiguous block height {height} (expected {expected})"
-                    )));
-                }
+                    let approves_parent = (block.header.vote_bits & 0x0001) != 0;
+                    let disapproved_parent = *height > 1 && !approves_parent;
 
-                let block_hash = block.block_hash();
-                let block_hash_bytes = *block_hash.as_bytes();
-                let prev_hash_bytes = *block.header.prev_block.as_bytes();
-                if *height > 0 && prev_hash_bytes != summary.indexed_hash {
-                    return Err(DbError::Invariant(format!(
-                        "block {height} prev_hash does not match indexed tip"
-                    )));
-                }
-
-                let approves_parent = (block.header.vote_bits & 0x0001) != 0;
-                let disapproved_parent = *height > 1 && !approves_parent;
-
-                // 1. If block `height` (> 1) disapproves its parent's regular tree
-                //    (`vote_bits & 1 == 0`), reverse `height - 1`'s regular tree effects
-                //    while leaving `height - 1`'s stake tree intact.
-                if disapproved_parent {
-                    let parent_h = *height - 1;
-                    let parent_undo_opt = overlay
-                        .undo_log
-                        .get(parent_h, |h| {
-                            undo_tbl.get(h)?.map(|v| decode(v.value())).transpose()
-                        })?
-                        .cloned();
-                    if let Some(mut parent_undo) = parent_undo_opt {
-                        let reg_undo = std::mem::take(&mut parent_undo.regular_undo);
-                        undo_tree_changes(parent_h, &reg_undo, true, &tx_loc_tbl, &mut overlay)?;
-
-                        // Reverse parent's regular-tree contribution to daily charts & summary.
-                        let parent_daily_opt = overlay
-                            .chart_daily
-                            .get(parent_undo.day, |d| {
-                                chart_daily_tbl
-                                    .get(d)?
-                                    .map(|v| decode(v.value()))
-                                    .transpose()
+                    // 1. If block `height` (> 1) disapproves its parent's regular tree
+                    //    (`vote_bits & 1 == 0`), reverse `height - 1`'s regular tree effects
+                    //    while leaving `height - 1`'s stake tree intact.
+                    if disapproved_parent {
+                        let parent_h = *height - 1;
+                        let parent_undo_opt = overlay
+                            .undo_log
+                            .get(parent_h, |h| {
+                                undo_tbl.get(h)?.map(|v| decode(v.value())).transpose()
                             })?
-                            .copied();
-                        if let Some(mut parent_daily) = parent_daily_opt {
-                            parent_daily.tx_count = parent_daily
-                                .tx_count
-                                .saturating_sub(u64::from(reg_undo.tx_count));
-                            parent_daily.total_fees_atoms = parent_daily
-                                .total_fees_atoms
-                                .saturating_sub(reg_undo.total_fees_atoms);
-                            parent_daily.issued_atoms = parent_daily
-                                .issued_atoms
-                                .saturating_sub(reg_undo.issued_atoms);
-                            overlay
+                            .cloned();
+                        if let Some(mut parent_undo) = parent_undo_opt {
+                            let reg_undo = std::mem::take(&mut parent_undo.regular_undo);
+                            undo_tree_changes(
+                                parent_h,
+                                &reg_undo,
+                                true,
+                                &tx_loc_tbl,
+                                &mut overlay,
+                            )?;
+
+                            // Reverse parent's regular-tree contribution to daily charts & summary.
+                            let parent_daily_opt = overlay
                                 .chart_daily
-                                .insert_any(parent_undo.day, parent_daily);
+                                .get(parent_undo.day, |d| {
+                                    chart_daily_tbl
+                                        .get(d)?
+                                        .map(|v| decode(v.value()))
+                                        .transpose()
+                                })?
+                                .copied();
+                            if let Some(mut parent_daily) = parent_daily_opt {
+                                parent_daily.tx_count = parent_daily
+                                    .tx_count
+                                    .saturating_sub(u64::from(reg_undo.tx_count));
+                                parent_daily.total_fees_atoms = parent_daily
+                                    .total_fees_atoms
+                                    .saturating_sub(reg_undo.total_fees_atoms);
+                                parent_daily.issued_atoms = parent_daily
+                                    .issued_atoms
+                                    .saturating_sub(reg_undo.issued_atoms);
+                                overlay
+                                    .chart_daily
+                                    .insert_any(parent_undo.day, parent_daily);
+                            }
+                            summary.total_txs = summary
+                                .total_txs
+                                .saturating_sub(u64::from(reg_undo.tx_count));
+                            summary.total_issued_atoms = summary
+                                .total_issued_atoms
+                                .saturating_sub(reg_undo.issued_atoms);
+
+                            overlay.undo_log.insert_any(parent_h, parent_undo);
                         }
-                        summary.total_txs = summary
-                            .total_txs
-                            .saturating_sub(u64::from(reg_undo.tx_count));
-                        summary.total_issued_atoms = summary
-                            .total_issued_atoms
-                            .saturating_sub(reg_undo.issued_atoms);
 
-                        overlay.undo_log.insert_any(parent_h, parent_undo);
+                        let parent_meta_opt = overlay
+                            .blocks
+                            .get(parent_h, |h| {
+                                blocks_tbl.get(h)?.map(|v| decode(v.value())).transpose()
+                            })?
+                            .cloned();
+                        if let Some(mut parent_meta) = parent_meta_opt {
+                            parent_meta.regular_disapproved = true;
+                            overlay.blocks.insert_any(parent_h, parent_meta);
+                        }
                     }
 
-                    let parent_meta_opt = overlay
-                        .blocks
-                        .get(parent_h, |h| {
-                            blocks_tbl.get(h)?.map(|v| decode(v.value())).transpose()
-                        })?
-                        .cloned();
-                    if let Some(mut parent_meta) = parent_meta_opt {
-                        parent_meta.regular_disapproved = true;
-                        overlay.blocks.insert_any(parent_h, parent_meta);
-                    }
-                }
-
-                // 2. Index Stake tree (`tree = 1`) first, then Regular tree (`tree = 0`) second,
-                //    matching Decred consensus order so regular transactions can spend same-block
-                //    stake outputs (such as `SStxChange`). For the 7 grandfathered historical
-                //    SBSS blocks, pre-seed the exempted regular output 0 before connecting the
-                //    stake tree so the stake spend resolves cleanly.
-                let treasury_active = self.network.is_treasury_active(*height);
-                let preseeded_sbss = preseed_sbss_output(
-                    *height,
-                    block,
-                    reg_txids,
-                    treasury_active,
-                    self.network,
-                    &mut overlay,
-                );
-
-                let stake_res = connect_stake_tree(
-                    *height,
-                    block,
-                    stake_txids,
-                    treasury_active,
-                    self.network,
-                    &utxos_tbl,
-                    &mut overlay,
-                )?;
-
-                let (regular_undo, regular_out_atoms, regular_fees_atoms, pow_subsidy_atoms) =
-                    connect_regular_tree(
+                    // 2. Index Stake tree (`tree = 1`) first, then Regular tree (`tree = 0`) second,
+                    //    matching Decred consensus order so regular transactions can spend same-block
+                    //    stake outputs (such as `SStxChange`). For the 7 grandfathered historical
+                    //    SBSS blocks, pre-seed the exempted regular output 0 before connecting the
+                    //    stake tree so the stake spend resolves cleanly.
+                    let treasury_active = self.network.is_treasury_active(*height);
+                    let preseeded_sbss = preseed_sbss_output(
                         *height,
                         block,
                         reg_txids,
+                        treasury_active,
+                        self.network,
+                        &mut overlay,
+                    );
+
+                    let stake_res = connect_stake_tree(
+                        *height,
+                        block,
+                        stake_txids,
                         treasury_active,
                         self.network,
                         preseeded_sbss,
@@ -777,185 +846,209 @@ impl ChainStore {
                         &mut overlay,
                     )?;
 
-                let total_out_atoms = regular_out_atoms.saturating_add(stake_res.total_out_atoms);
-                let total_fees_atoms =
-                    regular_fees_atoms.saturating_add(stake_res.undo.total_fees_atoms);
-                let total_block_issued =
-                    pow_subsidy_atoms.saturating_add(stake_res.undo.issued_atoms);
+                    let (regular_undo, regular_out_atoms, regular_fees_atoms, pow_subsidy_atoms) =
+                        connect_regular_tree(
+                            *height,
+                            block,
+                            reg_txids,
+                            treasury_active,
+                            self.network,
+                            preseeded_sbss,
+                            &utxos_tbl,
+                            &mut overlay,
+                        )?;
 
-                // 3. Stage `BlockMeta` and `height_by_hash`.
-                let block_meta = BlockMeta {
-                    height: *height,
-                    hash: block_hash_bytes,
-                    prev_hash: prev_hash_bytes,
-                    merkle_root: *block.header.merkle_root.as_bytes(),
-                    stake_root: *block.header.stake_root.as_bytes(),
-                    version: block.header.version,
-                    time: block.header.timestamp,
-                    bits: block.header.bits,
-                    sbits: block.header.sbits,
-                    pool_size: block.header.pool_size,
-                    voters: block.header.voters,
-                    fresh_stake: block.header.fresh_stake,
-                    revocations: block.header.revocations,
-                    vote_bits: block.header.vote_bits,
-                    stake_version: block.header.stake_version,
-                    pow_era: PowEra::for_height(self.network, *height),
-                    nonce: block.header.nonce,
-                    size: blob_ptr.raw_len,
-                    regular_tx_count: block.transactions.len() as u32,
-                    stake_tx_count: block.stransactions.len() as u32,
-                    total_out_atoms,
-                    total_fees_atoms,
-                    pow_subsidy_atoms,
-                    pos_subsidy_atoms: stake_res.pos_subsidy_atoms,
-                    treasury_subsidy_atoms: stake_res.treasury_subsidy_atoms,
-                    approves_parent,
-                    regular_disapproved: false,
-                    blob: blob_ptr,
-                };
-                let block_tx_total = u64::from(block_meta.total_tx_count());
-                let block_size = block_meta.size;
-                overlay.blocks.insert_fresh(*height, block_meta);
-                overlay
-                    .height_by_hash
-                    .insert_fresh(block_hash_bytes, *height);
-                overlay
-                    .block_txids
-                    .insert_fresh(*height, pack_block_txids(reg_txids, stake_txids));
-                overlay
-                    .block_final_state
-                    .insert_fresh(*height, block.header.final_state);
+                    let total_out_atoms =
+                        regular_out_atoms.saturating_add(stake_res.total_out_atoms);
+                    let total_fees_atoms =
+                        regular_fees_atoms.saturating_add(stake_res.undo.total_fees_atoms);
+                    let total_block_issued =
+                        pow_subsidy_atoms.saturating_add(stake_res.undo.issued_atoms);
 
-                // 4. Update UTC daily chart aggregates.
-                let day = block.header.timestamp / 86_400;
-                let mut daily: DailyStats = overlay
-                    .chart_daily
-                    .get(day, |d| {
-                        chart_daily_tbl
-                            .get(d)?
-                            .map(|v| decode(v.value()))
-                            .transpose()
-                    })?
-                    .copied()
-                    .unwrap_or_default();
-                daily.block_count = daily.block_count.saturating_add(1);
-                daily.tx_count = daily.tx_count.saturating_add(block_tx_total);
-                daily.ticket_count = daily
-                    .ticket_count
-                    .saturating_add(u64::from(stake_res.tickets));
-                daily.vote_count = daily.vote_count.saturating_add(u64::from(stake_res.votes));
-                daily.revoke_count = daily
-                    .revoke_count
-                    .saturating_add(u64::from(stake_res.revocations));
-                daily.total_size_bytes =
-                    daily.total_size_bytes.saturating_add(u64::from(block_size));
-                daily.total_fees_atoms = daily.total_fees_atoms.saturating_add(total_fees_atoms);
-                daily.issued_atoms = daily.issued_atoms.saturating_add(total_block_issued);
-                daily.last_bits = block.header.bits;
-                daily.last_sbits = block.header.sbits.max(0) as u64;
-                daily.last_pool_size = block.header.pool_size;
-                overlay.chart_daily.insert_any(day, daily);
+                    // 3. Stage `BlockMeta` and `height_by_hash`.
+                    let block_meta = BlockMeta {
+                        height: *height,
+                        hash: block_hash_bytes,
+                        prev_hash: prev_hash_bytes,
+                        merkle_root: *block.header.merkle_root.as_bytes(),
+                        stake_root: *block.header.stake_root.as_bytes(),
+                        version: block.header.version,
+                        time: block.header.timestamp,
+                        bits: block.header.bits,
+                        sbits: block.header.sbits,
+                        pool_size: block.header.pool_size,
+                        voters: block.header.voters,
+                        fresh_stake: block.header.fresh_stake,
+                        revocations: block.header.revocations,
+                        vote_bits: block.header.vote_bits,
+                        stake_version: block.header.stake_version,
+                        pow_era: PowEra::for_height(self.network, *height),
+                        nonce: block.header.nonce,
+                        size: blob_ptr.raw_len,
+                        regular_tx_count: block.transactions.len() as u32,
+                        stake_tx_count: block.stransactions.len() as u32,
+                        total_out_atoms,
+                        total_fees_atoms,
+                        pow_subsidy_atoms,
+                        pos_subsidy_atoms: stake_res.pos_subsidy_atoms,
+                        treasury_subsidy_atoms: stake_res.treasury_subsidy_atoms,
+                        approves_parent,
+                        regular_disapproved: false,
+                        blob: blob_ptr,
+                    };
+                    let block_tx_total = u64::from(block_meta.total_tx_count());
+                    let block_size = block_meta.size;
+                    overlay.blocks.insert_fresh(*height, block_meta);
+                    overlay
+                        .height_by_hash
+                        .insert_fresh(block_hash_bytes, *height);
+                    overlay
+                        .block_txids
+                        .insert_fresh(*height, pack_block_txids(reg_txids, stake_txids));
+                    overlay
+                        .block_final_state
+                        .insert_fresh(*height, block.header.final_state);
 
-                // 5. Stage rolling undo record and prune entries beyond MAX_UNDO_DEPTH.
-                let undo = BlockUndo {
-                    block_hash: block_hash_bytes,
-                    day,
-                    size: block_size,
-                    disapproved_parent,
-                    regular_undo,
-                    stake_undo: stake_res.undo,
-                    votes_cast: stake_res.votes_cast,
-                    treasury_event_indices: stake_res.treasury_event_indices,
-                    treasury_delta: (
-                        stake_res.treasury_subsidy_atoms,
-                        stake_res.tadd_atoms,
-                        stake_res.tspend_debited_atoms,
-                        stake_res.tspend_payout_atoms,
-                        stake_res.tbase_count,
-                        stake_res.tadd_count,
-                        stake_res.tspend_count,
-                    ),
-                    stake_counts: (stake_res.tickets, stake_res.votes, stake_res.revocations),
-                };
-                overlay.undo_log.insert_fresh(*height, undo);
-                if let Some(prune_h) = height.checked_sub(MAX_UNDO_DEPTH) {
-                    overlay.undo_log.remove_blind(prune_h);
+                    // 4. Update UTC daily chart aggregates.
+                    let day = block.header.timestamp / 86_400;
+                    let mut daily: DailyStats = overlay
+                        .chart_daily
+                        .get(day, |d| {
+                            chart_daily_tbl
+                                .get(d)?
+                                .map(|v| decode(v.value()))
+                                .transpose()
+                        })?
+                        .copied()
+                        .unwrap_or_default();
+                    daily.block_count = daily.block_count.saturating_add(1);
+                    daily.tx_count = daily.tx_count.saturating_add(block_tx_total);
+                    daily.ticket_count = daily
+                        .ticket_count
+                        .saturating_add(u64::from(stake_res.tickets));
+                    daily.vote_count = daily.vote_count.saturating_add(u64::from(stake_res.votes));
+                    daily.revoke_count = daily
+                        .revoke_count
+                        .saturating_add(u64::from(stake_res.revocations));
+                    daily.total_size_bytes =
+                        daily.total_size_bytes.saturating_add(u64::from(block_size));
+                    daily.total_fees_atoms =
+                        daily.total_fees_atoms.saturating_add(total_fees_atoms);
+                    daily.issued_atoms = daily.issued_atoms.saturating_add(total_block_issued);
+                    daily.last_bits = block.header.bits;
+                    daily.last_sbits = block.header.sbits.max(0) as u64;
+                    daily.last_pool_size = block.header.pool_size;
+                    overlay.chart_daily.insert_any(day, daily);
+
+                    // 5. Stage rolling undo record and prune entries beyond MAX_UNDO_DEPTH.
+                    let undo = BlockUndo {
+                        block_hash: block_hash_bytes,
+                        day,
+                        size: block_size,
+                        disapproved_parent,
+                        regular_undo,
+                        stake_undo: stake_res.undo,
+                        votes_cast: stake_res.votes_cast,
+                        treasury_event_indices: stake_res.treasury_event_indices,
+                        treasury_delta: (
+                            stake_res.treasury_subsidy_atoms,
+                            stake_res.tadd_atoms,
+                            stake_res.tspend_debited_atoms,
+                            stake_res.tspend_payout_atoms,
+                            stake_res.tbase_count,
+                            stake_res.tadd_count,
+                            stake_res.tspend_count,
+                        ),
+                        stake_counts: (stake_res.tickets, stake_res.votes, stake_res.revocations),
+                    };
+                    overlay.undo_log.insert_fresh(*height, undo);
+                    if let Some(prune_h) = height.checked_sub(MAX_UNDO_DEPTH) {
+                        overlay.undo_log.remove_blind(prune_h);
+                    }
+
+                    // 6. Advance ChainSummary.
+                    summary.indexed_height = Some(*height);
+                    summary.indexed_hash = block_hash_bytes;
+                    summary.total_issued_atoms = summary
+                        .total_issued_atoms
+                        .saturating_add(total_block_issued);
+                    summary.total_txs = summary.total_txs.saturating_add(block_tx_total);
+                    summary.total_tickets = summary
+                        .total_tickets
+                        .saturating_add(u64::from(stake_res.tickets));
+                    summary.total_votes = summary
+                        .total_votes
+                        .saturating_add(u64::from(stake_res.votes));
+                    summary.total_revocations = summary
+                        .total_revocations
+                        .saturating_add(u64::from(stake_res.revocations));
+                    summary.current_sbits = block.header.sbits.max(0) as u64;
+                    summary.current_pool_size = block.header.pool_size;
+                    summary.current_stake_version = block.header.stake_version;
+                    summary.treasury_balance_atoms = summary
+                        .treasury_balance_atoms
+                        .saturating_add(stake_res.treasury_subsidy_atoms)
+                        .saturating_add(stake_res.tadd_atoms)
+                        .saturating_sub(stake_res.tspend_debited_atoms);
+                    summary.treasury_tbase_atoms = summary
+                        .treasury_tbase_atoms
+                        .saturating_add(stake_res.treasury_subsidy_atoms);
+                    summary.treasury_tadd_atoms = summary
+                        .treasury_tadd_atoms
+                        .saturating_add(stake_res.tadd_atoms);
+                    summary.treasury_tspend_atoms = summary
+                        .treasury_tspend_atoms
+                        .saturating_add(stake_res.tspend_payout_atoms);
+                    summary.treasury_tbase_count = summary
+                        .treasury_tbase_count
+                        .saturating_add(stake_res.tbase_count);
+                    summary.treasury_tadd_count = summary
+                        .treasury_tadd_count
+                        .saturating_add(stake_res.tadd_count);
+                    summary.treasury_tspend_count = summary
+                        .treasury_tspend_count
+                        .saturating_add(stake_res.tspend_count);
                 }
 
-                // 6. Advance ChainSummary.
-                summary.indexed_height = Some(*height);
-                summary.indexed_hash = block_hash_bytes;
-                summary.total_issued_atoms = summary
-                    .total_issued_atoms
-                    .saturating_add(total_block_issued);
-                summary.total_txs = summary.total_txs.saturating_add(block_tx_total);
-                summary.total_tickets = summary
-                    .total_tickets
-                    .saturating_add(u64::from(stake_res.tickets));
-                summary.total_votes = summary
-                    .total_votes
-                    .saturating_add(u64::from(stake_res.votes));
-                summary.total_revocations = summary
-                    .total_revocations
-                    .saturating_add(u64::from(stake_res.revocations));
-                summary.current_sbits = block.header.sbits.max(0) as u64;
-                summary.current_pool_size = block.header.pool_size;
-                summary.current_stake_version = block.header.stake_version;
-                summary.treasury_balance_atoms = summary
-                    .treasury_balance_atoms
-                    .saturating_add(stake_res.treasury_subsidy_atoms)
-                    .saturating_add(stake_res.tadd_atoms)
-                    .saturating_sub(stake_res.tspend_debited_atoms);
-                summary.treasury_tbase_atoms = summary
-                    .treasury_tbase_atoms
-                    .saturating_add(stake_res.treasury_subsidy_atoms);
-                summary.treasury_tadd_atoms = summary
-                    .treasury_tadd_atoms
-                    .saturating_add(stake_res.tadd_atoms);
-                summary.treasury_tspend_atoms = summary
-                    .treasury_tspend_atoms
-                    .saturating_add(stake_res.tspend_payout_atoms);
-                summary.treasury_tbase_count = summary
-                    .treasury_tbase_count
-                    .saturating_add(stake_res.tbase_count);
-                summary.treasury_tadd_count = summary
-                    .treasury_tadd_count
-                    .saturating_add(stake_res.tadd_count);
-                summary.treasury_tspend_count = summary
-                    .treasury_tspend_count
-                    .saturating_add(stake_res.tspend_count);
-            }
-
-            overlay.flush(
-                &mut blocks_tbl,
-                &mut hash_tbl,
-                &mut tx_loc_tbl,
-                &mut utxos_tbl,
-                &mut spent_by_tbl,
-                &mut addr_summary_tbl,
-                &mut addr_txs_tbl,
-                &mut addr_utxos_tbl,
-                &mut treasury_events_tbl,
-                &mut vote_tallies_tbl,
-                &mut chart_daily_tbl,
-                &mut undo_tbl,
-                &mut block_txids_tbl,
-                &mut block_final_state_tbl,
-            )?;
-            meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
-            let confirmed_txids = if collect_txids {
-                block_txids
-                    .into_iter()
-                    .flat_map(|(reg, stk)| reg.into_iter().chain(stk))
-                    .map(Hash)
-                    .collect()
-            } else {
-                Vec::new()
+                overlay.flush(
+                    &mut blocks_tbl,
+                    &mut hash_tbl,
+                    &mut tx_loc_tbl,
+                    &mut utxos_tbl,
+                    &mut spent_by_tbl,
+                    &mut addr_summary_tbl,
+                    &mut addr_txs_tbl,
+                    &mut addr_utxos_tbl,
+                    &mut treasury_events_tbl,
+                    &mut vote_tallies_tbl,
+                    &mut chart_daily_tbl,
+                    &mut undo_tbl,
+                    &mut block_txids_tbl,
+                    &mut block_final_state_tbl,
+                )?;
+                meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+                let confirmed_txids = if collect_txids {
+                    block_txids
+                        .into_iter()
+                        .flat_map(|(reg, stk)| reg.into_iter().chain(stk))
+                        .map(Hash)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (summary, confirmed_txids)
             };
-            (summary, confirmed_txids)
+            txn.commit()?;
+            Ok((final_summary, confirmed_txids))
+        })();
+
+        let (final_summary, confirmed_txids) = match commit_res {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let _ = self.blobs.truncate_to(prev_blob_file, prev_blob_offset);
+                return Err(e);
+            }
         };
-        txn.commit()?;
         self.append_spv_headers_batch(blocks);
         Ok((final_summary, confirmed_txids))
     }
@@ -994,6 +1087,7 @@ impl ChainStore {
             }
 
             let mut overlay = BatchOverlay::default();
+            let mut legacy_sbss_addrs: HashSet<AddrKey> = HashSet::new();
 
             for h in ((target_height + 1)..=current_tip).rev() {
                 let Some(undo) = overlay.undo_log.remove_returning(h, |k| {
@@ -1004,6 +1098,28 @@ impl ChainStore {
                         "missing undo_log entry at height {h} (rollback exceeds MAX_UNDO_DEPTH={MAX_UNDO_DEPTH})"
                     )));
                 };
+
+                if let Some(sbss_txid) = sbss_violation_txid(self.network, h) {
+                    let spent_sbss_addr =
+                        undo.stake_undo
+                            .spent_utxos
+                            .iter()
+                            .find_map(|(tid, vout, utxo)| {
+                                (*tid == sbss_txid && *vout == 0)
+                                    .then_some(utxo.addr_key)
+                                    .flatten()
+                            });
+                    let recorded_in_stake_created = undo
+                        .stake_undo
+                        .created_utxos
+                        .iter()
+                        .any(|&(tid, vout, _)| tid == sbss_txid && vout == 0);
+                    if let Some(ak) = spent_sbss_addr
+                        && !recorded_in_stake_created
+                    {
+                        legacy_sbss_addrs.insert(ak);
+                    }
+                }
 
                 overlay.blocks.remove_blind(h);
                 overlay.height_by_hash.remove_blind(undo.block_hash);
@@ -1209,6 +1325,51 @@ impl ChainStore {
                 &mut block_txids_tbl,
                 &mut block_final_state_tbl,
             )?;
+
+            for ak in legacy_sbss_addrs {
+                let ak_bytes = ak.as_bytes().as_slice();
+                let lo_hash = [0u8; 32];
+                let hi_hash = [0xffu8; 32];
+                let mut exact_balance = 0u64;
+                let mut exact_utxos = 0u64;
+                for item in addr_utxos_tbl.range(
+                    (ak_bytes, lo_hash.as_slice(), 0u32)..=(ak_bytes, hi_hash.as_slice(), u32::MAX),
+                )? {
+                    let (_, v) = item?;
+                    exact_balance = exact_balance.saturating_add(v.value());
+                    exact_utxos = exact_utxos.saturating_add(1);
+                }
+                let existing = addr_summary_tbl
+                    .get(ak_bytes)?
+                    .map(|v| decode::<AddrTotals>(v.value()))
+                    .transpose()?;
+                if let Some(mut totals) = existing {
+                    totals.balance_atoms = exact_balance;
+                    totals.utxo_count = exact_utxos;
+                    if totals.tx_count == 0 && totals.utxo_count == 0 {
+                        addr_summary_tbl.remove(ak_bytes)?;
+                    } else {
+                        addr_summary_tbl.insert(ak_bytes, encode(&totals)?.as_slice())?;
+                    }
+                } else if exact_utxos > 0 {
+                    let mut exact_txs = 0u64;
+                    for item in addr_txs_tbl.range(
+                        (ak_bytes, 0u32, 0u8, 0u32)..=(ak_bytes, u32::MAX, u8::MAX, u32::MAX),
+                    )? {
+                        let _ = item?;
+                        exact_txs = exact_txs.saturating_add(1);
+                    }
+                    let totals = AddrTotals {
+                        balance_atoms: exact_balance,
+                        received_atoms: exact_balance,
+                        spent_atoms: 0,
+                        tx_count: exact_txs,
+                        utxo_count: exact_utxos,
+                    };
+                    addr_summary_tbl.insert(ak_bytes, encode(&totals)?.as_slice())?;
+                }
+            }
+
             summary.indexed_height = Some(target_height);
             summary.indexed_hash = new_tip_meta.hash;
             summary.current_sbits = new_tip_meta.sbits.max(0) as u64;
@@ -1219,6 +1380,7 @@ impl ChainStore {
         };
         txn.commit()?;
         self.truncate_spv_headers_to(target_height);
+        let _ = self.reconcile_blob_tail();
         Ok(final_summary)
     }
 
@@ -1404,6 +1566,9 @@ impl ChainStore {
             for height in synced_count..=tip_height {
                 let raw_hdr = if let Some(raw_meta) = blocks_tbl.get(height)? {
                     let meta: BlockMeta = decode(raw_meta.value())?;
+                    if seg_files.len() >= 8 && !seg_files.contains_key(&meta.blob.file_id) {
+                        seg_files.clear();
+                    }
                     self.blobs
                         .read_raw_header_bytes_with_files(meta.blob, &mut seg_files)?
                 } else if height == 0 {
@@ -2751,7 +2916,7 @@ fn connect_regular_tree(
     txids: &[[u8; 32]],
     treasury_active: bool,
     network: DcrNetwork,
-    preseeded_sbss: Option<([u8; 32], u32)>,
+    preseeded_sbss: Option<PreseededSbss>,
     utxos_tbl: &Table<OutPointKey<'_>, &[u8]>,
     overlay: &mut BatchOverlay,
 ) -> Result<(TreeUndo, u64, u64, u64)> {
@@ -2864,22 +3029,28 @@ fn connect_regular_tree(
 
             if is_spendable {
                 created_utxos.push((txid_bytes, vout, addr_key));
-                if preseeded_sbss != Some((txid_bytes, vout)) {
-                    let utxo = UtxoEntry {
-                        value_atoms: val_atoms,
-                        height,
-                        tree: TREE,
-                        tx_kind,
-                        script_kind,
-                        addr_key,
-                    };
-                    overlay.utxos.insert_fresh((txid_bytes, vout), utxo);
+                let utxo = UtxoEntry {
+                    value_atoms: val_atoms,
+                    height,
+                    tree: TREE,
+                    tx_kind,
+                    script_kind,
+                    addr_key,
+                };
+                overlay.utxos.insert_fresh((txid_bytes, vout), utxo);
 
-                    if let Some(ak) = addr_key {
-                        overlay
-                            .addr_utxos
-                            .insert_fresh((ak, txid_bytes, vout), val_atoms);
-                    }
+                if let Some(ak) = addr_key {
+                    overlay
+                        .addr_utxos
+                        .insert_fresh((ak, txid_bytes, vout), val_atoms);
+                }
+
+                // In the 7 grandfathered historical SBSS blocks, `connect_stake_tree` spent the
+                // pre-seeded output 0 and recorded a `spent_by` link before `connect_regular_tree`
+                // re-adds output 0 as unspent (matching `dcrd` / `dcroxide`). Clear that stale
+                // `spent_by` entry while the resurrected UTXO is live again.
+                if preseeded_sbss.is_some_and(|s| s.txid == txid_bytes && s.vout == vout) {
+                    overlay.spent_by.remove_blind((txid_bytes, vout));
                 }
             }
 
@@ -2941,6 +3112,19 @@ fn connect_regular_tree(
         overlay.tx_loc.insert_fresh(txid_bytes, tx_loc);
     }
 
+    if let Some(sbss) = preseeded_sbss
+        && spent_utxos
+            .iter()
+            .any(|&(tid, vout, _)| tid == sbss.txid && vout == sbss.vout)
+    {
+        created_utxos.push((sbss.txid, sbss.vout, sbss.addr_key));
+        if let Some(ak) = sbss.addr_key {
+            let entry = addr_deltas.entry(ak).or_default();
+            entry.rec_atoms = entry.rec_atoms.saturating_add(sbss.value_atoms);
+            entry.created_utxos = entry.created_utxos.saturating_add(1);
+        }
+    }
+
     let undo_addr_deltas = record_addr_deltas(addr_deltas, overlay);
     let pow_subsidy_atoms = if height == 0 {
         0
@@ -2973,6 +3157,7 @@ fn connect_stake_tree(
     txids: &[[u8; 32]],
     treasury_active: bool,
     network: DcrNetwork,
+    preseeded_sbss: Option<PreseededSbss>,
     utxos_tbl: &Table<OutPointKey<'_>, &[u8]>,
     overlay: &mut BatchOverlay,
 ) -> Result<StakeConnectResult> {
@@ -3263,6 +3448,19 @@ fn connect_stake_tree(
         overlay.tx_loc.insert_fresh(txid_bytes, tx_loc);
     }
 
+    if let Some(sbss) = preseeded_sbss
+        && spent_utxos
+            .iter()
+            .any(|&(tid, vout, _)| tid == sbss.txid && vout == sbss.vout)
+    {
+        created_utxos.push((sbss.txid, sbss.vout, sbss.addr_key));
+        if let Some(ak) = sbss.addr_key {
+            let entry = addr_deltas.entry(ak).or_default();
+            entry.rec_atoms = entry.rec_atoms.saturating_add(sbss.value_atoms);
+            entry.created_utxos = entry.created_utxos.saturating_add(1);
+        }
+    }
+
     let undo_addr_deltas = record_addr_deltas(addr_deltas, overlay);
 
     let undo = TreeUndo {
@@ -3433,184 +3631,868 @@ mod sbss_tests {
     }
 
     #[test]
-    fn sbss_preseed_connect_and_rollback_leaves_zero_phantom_utxos() {
-        let dir = tempdir().unwrap();
-        let store = ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap();
-        let owner = [0x33u8; 20];
-        let mut p2pkh = vec![OP_DUP, OP_HASH160, OP_DATA_20];
-        p2pkh.extend_from_slice(&owner);
-        p2pkh.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
-
-        let mut sstx_pk = vec![OP_SSTX];
-        sstx_pk.extend_from_slice(&p2pkh);
-        let mut sstx_chg = vec![OP_SSTXCHANGE];
-        sstx_chg.extend_from_slice(&p2pkh);
-
-        // Regular tx whose output 0 is pre-seeded as an SBSS output.
-        let reg_tx = MsgTx {
-            ser_type: TxSerializeType::Full,
-            version: dcroxide_stake::TX_VERSION_TREASURY,
-            tx_in: vec![TxIn {
-                previous_out_point: OutPoint {
-                    hash: Hash::ZERO,
-                    index: u32::MAX,
-                    tree: TX_TREE_REGULAR,
-                },
-                sequence: u32::MAX,
-                value_in: 50_0000_0000,
-                block_height: NULL_BLOCK_HEIGHT,
-                block_index: NULL_BLOCK_INDEX,
-                signature_script: vec![1, 2, 3, 4],
-            }],
-            tx_out: vec![TxOut {
-                value: 50_0000_0000,
-                version: 0,
-                pk_script: p2pkh.clone(),
-            }],
-            lock_time: 0,
-            expiry: 0,
+    fn sbss_resurrection_chained_spends_and_rollback_preserve_utxos_and_addr_totals() {
+        let make_p2pkh = |hash: [u8; 20]| {
+            let mut s = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+            s.extend_from_slice(&hash);
+            s.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+            s
         };
-        let reg_txid = *reg_tx.tx_hash().as_bytes();
+        let make_ticket = |spend_txid: [u8; 32], height: u32, in_val: i64, owner: [u8; 20]| {
+            let p2pkh = make_p2pkh(owner);
+            let mut sstx_pk = vec![OP_SSTX];
+            sstx_pk.extend_from_slice(&p2pkh);
+            let mut sstx_chg = vec![OP_SSTXCHANGE];
+            sstx_chg.extend_from_slice(&p2pkh);
 
-        let mut commit_data = Vec::with_capacity(30);
-        commit_data.extend_from_slice(&owner);
-        commit_data.extend_from_slice(&20_0000_0000u64.to_le_bytes());
-        commit_data.extend_from_slice(&0u16.to_le_bytes());
-        let commit_script = ScriptBuilder::new()
-            .add_op(OP_RETURN)
-            .add_data(&commit_data)
-            .script()
-            .unwrap();
-
-        let stake_tx = MsgTx {
-            ser_type: TxSerializeType::Full,
-            version: 1,
-            tx_in: vec![TxIn {
-                previous_out_point: OutPoint {
-                    hash: Hash(reg_txid),
-                    index: 0,
-                    tree: TX_TREE_REGULAR,
-                },
-                sequence: u32::MAX,
-                value_in: 50_0000_0000,
-                block_height: 1_106_817,
-                block_index: 0,
-                signature_script: vec![OP_0],
-            }],
-            tx_out: vec![
-                TxOut {
-                    value: 20_0000_0000,
-                    version: 0,
-                    pk_script: sstx_pk,
-                },
-                TxOut {
-                    value: 0,
-                    version: 0,
-                    pk_script: commit_script,
-                },
-                TxOut {
-                    value: 29_9900_0000,
-                    version: 0,
-                    pk_script: sstx_chg,
-                },
-            ],
-            lock_time: 0,
-            expiry: 0,
-        };
-        let stake_txid = *stake_tx.tx_hash().as_bytes();
-
-        let mut header = DcrNetwork::Mainnet.params().genesis_block.header;
-        header.height = 1_106_817;
-        let blk = MsgBlock {
-            header,
-            transactions: vec![reg_tx],
-            stransactions: vec![stake_tx],
-        };
-
-        let txn = store.db.begin_write().unwrap();
-        {
-            let utxos_tbl = txn.open_table(UTXOS).unwrap();
-            let tx_loc_tbl = txn.open_table(TX_LOC).unwrap();
-            let mut overlay = BatchOverlay::default();
-
-            // Pre-seed (reg_txid, 0) as if it were the grandfathered SBSS output.
-            let (_, addr_key) = AddrKey::from_script(0, &p2pkh, DcrNetwork::Mainnet);
-            overlay.utxos.insert_fresh(
-                (reg_txid, 0),
-                UtxoEntry {
-                    value_atoms: 50_0000_0000,
-                    height: 1_106_817,
-                    tree: 0,
-                    tx_kind: TxKind::Coinbase,
-                    script_kind: crate::types::ScriptKind::P2pkhEcdsa,
-                    addr_key,
-                },
-            );
-            if let Some(ak) = addr_key {
-                overlay
-                    .addr_utxos
-                    .insert_fresh((ak, reg_txid, 0), 50_0000_0000);
-            }
-
-            let stake_res = connect_stake_tree(
-                1_106_817,
-                &blk,
-                &[stake_txid],
-                true,
-                DcrNetwork::Mainnet,
-                &utxos_tbl,
-                &mut overlay,
-            )
-            .unwrap();
-            let (reg_undo, _, _, _) = connect_regular_tree(
-                1_106_817,
-                &blk,
-                &[reg_txid],
-                true,
-                DcrNetwork::Mainnet,
-                Some((reg_txid, 0)),
-                &utxos_tbl,
-                &mut overlay,
-            )
-            .unwrap();
-
-            // Pre-seeded regular output must remain spent (not resurrected by connect_regular_tree).
-            assert!(
-                overlay
-                    .utxos
-                    .get((reg_txid, 0), |_| Ok(None))
-                    .unwrap()
-                    .is_none()
-            );
-
-            // Roll back regular first, then stake second: zero UTXOs should remain.
-            undo_tree_changes(1_106_817, &reg_undo, false, &tx_loc_tbl, &mut overlay).unwrap();
-            undo_tree_changes(1_106_817, &stake_res.undo, false, &tx_loc_tbl, &mut overlay)
+            let mut commit_data = Vec::with_capacity(30);
+            commit_data.extend_from_slice(&owner);
+            commit_data.extend_from_slice(&20_0000_0000u64.to_le_bytes());
+            commit_data.extend_from_slice(&0u16.to_le_bytes());
+            let commit_script = ScriptBuilder::new()
+                .add_op(OP_RETURN)
+                .add_data(&commit_data)
+                .script()
                 .unwrap();
 
+            MsgTx {
+                ser_type: TxSerializeType::Full,
+                version: 1,
+                tx_in: vec![TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash(spend_txid),
+                        index: 0,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: in_val,
+                    block_height: height,
+                    block_index: 0,
+                    signature_script: vec![OP_0],
+                }],
+                tx_out: vec![
+                    TxOut {
+                        value: 20_0000_0000,
+                        version: 0,
+                        pk_script: sstx_pk,
+                    },
+                    TxOut {
+                        value: 0,
+                        version: 0,
+                        pk_script: commit_script,
+                    },
+                    TxOut {
+                        value: in_val - 20_0100_0000,
+                        version: 0,
+                        pk_script: sstx_chg,
+                    },
+                ],
+                lock_time: 0,
+                expiry: 0,
+            }
+        };
+
+        for (prior_balance, prior_utxos, separate_batches) in [
+            (0u64, 0u64, false),
+            (10_0000_0000u64, 1u64, false),
+            (10_0000_0000u64, 1u64, true),
+        ] {
+            let dir = tempdir().unwrap();
+            let store = ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap();
+            let owner = [0x33u8; 20];
+            let stake_owner = [0x44u8; 20];
+            let owner_p2pkh = make_p2pkh(owner);
+            let (_, owner_ak_opt) = AddrKey::from_script(0, &owner_p2pkh, DcrNetwork::Mainnet);
+            let owner_ak = owner_ak_opt.unwrap();
+
+            let initial_totals = (prior_utxos > 0).then_some(AddrTotals {
+                balance_atoms: prior_balance,
+                received_atoms: prior_balance,
+                spent_atoms: 0,
+                tx_count: prior_utxos,
+                utxo_count: prior_utxos,
+            });
+            if let Some(totals) = initial_totals {
+                let txn = store.db.begin_write().unwrap();
+                {
+                    let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                    let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
+                    addr_summary_tbl
+                        .insert(
+                            owner_ak.as_bytes().as_slice(),
+                            encode(&totals).unwrap().as_slice(),
+                        )
+                        .unwrap();
+                    addr_utxos_tbl
+                        .insert(
+                            (owner_ak.as_bytes().as_slice(), [0x99u8; 32].as_slice(), 0),
+                            prior_balance,
+                        )
+                        .unwrap();
+                }
+                txn.commit().unwrap();
+            }
+
+            // Block A (modeled on 1,106,817): regular tx A creates output 0 (50 DCR to owner);
+            // same-block stake tx A spends (reg_tx_a, 0).
+            let reg_tx_a = MsgTx {
+                ser_type: TxSerializeType::Full,
+                version: dcroxide_stake::TX_VERSION_TREASURY,
+                tx_in: vec![TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash::ZERO,
+                        index: u32::MAX,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 50_0000_0000,
+                    block_height: NULL_BLOCK_HEIGHT,
+                    block_index: NULL_BLOCK_INDEX,
+                    signature_script: vec![1, 2, 3, 4],
+                }],
+                tx_out: vec![TxOut {
+                    value: 50_0000_0000,
+                    version: 0,
+                    pk_script: owner_p2pkh.clone(),
+                }],
+                lock_time: 0,
+                expiry: 0,
+            };
+            let reg_txid_a = *reg_tx_a.tx_hash().as_bytes();
+            let stake_tx_a = make_ticket(reg_txid_a, 1_106_817, 50_0000_0000, stake_owner);
+            let stake_txid_a = *stake_tx_a.tx_hash().as_bytes();
+            let mut hdr_a = DcrNetwork::Mainnet.params().genesis_block.header;
+            hdr_a.height = 1_106_817;
+            let blk_a = MsgBlock {
+                header: hdr_a,
+                transactions: vec![reg_tx_a],
+                stransactions: vec![stake_tx_a],
+            };
+
+            // Block B (modeled on 1,106,831): coinbase + regular tx B spending Block A's
+            // resurrected SBSS output (reg_txid_a, 0) and paying 49.99 DCR to owner; same-block
+            // stake tx B spends (reg_txid_b, 0).
+            let cb_b = MsgTx {
+                ser_type: TxSerializeType::Full,
+                version: dcroxide_stake::TX_VERSION_TREASURY,
+                tx_in: vec![TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash::ZERO,
+                        index: u32::MAX,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 100_0000,
+                    block_height: NULL_BLOCK_HEIGHT,
+                    block_index: NULL_BLOCK_INDEX,
+                    signature_script: vec![5, 6, 7, 8],
+                }],
+                tx_out: vec![TxOut {
+                    value: 100_0000,
+                    version: 0,
+                    pk_script: make_p2pkh(stake_owner),
+                }],
+                lock_time: 0,
+                expiry: 0,
+            };
+            let reg_tx_b = MsgTx {
+                ser_type: TxSerializeType::Full,
+                version: 1,
+                tx_in: vec![TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash(reg_txid_a),
+                        index: 0,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 50_0000_0000,
+                    block_height: 1_106_817,
+                    block_index: 0,
+                    signature_script: vec![OP_0],
+                }],
+                tx_out: vec![TxOut {
+                    value: 49_9900_0000,
+                    version: 0,
+                    pk_script: owner_p2pkh.clone(),
+                }],
+                lock_time: 0,
+                expiry: 0,
+            };
+            let cb_txid_b = *cb_b.tx_hash().as_bytes();
+            let reg_txid_b = *reg_tx_b.tx_hash().as_bytes();
+            let stake_tx_b = make_ticket(reg_txid_b, 1_106_831, 49_9900_0000, stake_owner);
+            let stake_txid_b = *stake_tx_b.tx_hash().as_bytes();
+            let mut hdr_b = hdr_a;
+            hdr_b.height = 1_106_831;
+            let blk_b = MsgBlock {
+                header: hdr_b,
+                transactions: vec![cb_b, reg_tx_b],
+                stransactions: vec![stake_tx_b],
+            };
+
+            let (stake_undo_a, reg_undo_a, stake_undo_b, reg_undo_b) = if separate_batches {
+                let (su_a, ru_a) = {
+                    let txn = store.db.begin_write().unwrap();
+                    let out = {
+                        let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT).unwrap();
+                        let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH).unwrap();
+                        let mut tx_loc_tbl = txn.open_table(TX_LOC).unwrap();
+                        let mut utxos_tbl = txn.open_table(UTXOS).unwrap();
+                        let mut spent_by_tbl = txn.open_table(SPENT_BY).unwrap();
+                        let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                        let mut addr_txs_tbl = txn.open_table(ADDR_TXS).unwrap();
+                        let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
+                        let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS).unwrap();
+                        let mut vote_tallies_tbl = txn.open_table(VOTE_TALLIES).unwrap();
+                        let mut chart_daily_tbl = txn.open_table(CHART_DAILY).unwrap();
+                        let mut undo_tbl = txn.open_table(UNDO_LOG).unwrap();
+                        let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS).unwrap();
+                        let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE).unwrap();
+                        let mut overlay = BatchOverlay::default();
+
+                        let pre_a = preseed_sbss_output_for_txid(
+                            1_106_817,
+                            reg_txid_a,
+                            &blk_a,
+                            &[reg_txid_a],
+                            true,
+                            DcrNetwork::Mainnet,
+                            &mut overlay,
+                        );
+                        let stake_a = connect_stake_tree(
+                            1_106_817,
+                            &blk_a,
+                            &[stake_txid_a],
+                            true,
+                            DcrNetwork::Mainnet,
+                            pre_a,
+                            &utxos_tbl,
+                            &mut overlay,
+                        )
+                        .unwrap();
+                        let (reg_a, _, _, _) = connect_regular_tree(
+                            1_106_817,
+                            &blk_a,
+                            &[reg_txid_a],
+                            true,
+                            DcrNetwork::Mainnet,
+                            pre_a,
+                            &utxos_tbl,
+                            &mut overlay,
+                        )
+                        .unwrap();
+                        overlay
+                            .flush(
+                                &mut blocks_tbl,
+                                &mut hash_tbl,
+                                &mut tx_loc_tbl,
+                                &mut utxos_tbl,
+                                &mut spent_by_tbl,
+                                &mut addr_summary_tbl,
+                                &mut addr_txs_tbl,
+                                &mut addr_utxos_tbl,
+                                &mut treasury_events_tbl,
+                                &mut vote_tallies_tbl,
+                                &mut chart_daily_tbl,
+                                &mut undo_tbl,
+                                &mut block_txids_tbl,
+                                &mut block_final_state_tbl,
+                            )
+                            .unwrap();
+                        (stake_a.undo, reg_a)
+                    };
+                    txn.commit().unwrap();
+                    out
+                };
+
+                // After Block A is flushed to redb: output 0 MUST be live & unspent, spent_by None.
+                assert!(store.get_utxo(&Hash(reg_txid_a), 0).unwrap().is_some());
+                assert!(store.get_spent_by(&Hash(reg_txid_a), 0).unwrap().is_none());
+                let mid_tot = store.get_addr_summary(&owner_ak).unwrap().unwrap();
+                assert_eq!(mid_tot.balance_atoms, prior_balance + 50_0000_0000);
+                assert_eq!(mid_tot.utxo_count, prior_utxos + 1);
+
+                // Connect Block B in a second redb transaction.
+                let (su_b, ru_b) = {
+                    let txn = store.db.begin_write().unwrap();
+                    let out = {
+                        let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT).unwrap();
+                        let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH).unwrap();
+                        let mut tx_loc_tbl = txn.open_table(TX_LOC).unwrap();
+                        let mut utxos_tbl = txn.open_table(UTXOS).unwrap();
+                        let mut spent_by_tbl = txn.open_table(SPENT_BY).unwrap();
+                        let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                        let mut addr_txs_tbl = txn.open_table(ADDR_TXS).unwrap();
+                        let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
+                        let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS).unwrap();
+                        let mut vote_tallies_tbl = txn.open_table(VOTE_TALLIES).unwrap();
+                        let mut chart_daily_tbl = txn.open_table(CHART_DAILY).unwrap();
+                        let mut undo_tbl = txn.open_table(UNDO_LOG).unwrap();
+                        let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS).unwrap();
+                        let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE).unwrap();
+                        let mut overlay = BatchOverlay::default();
+
+                        let pre_b = preseed_sbss_output_for_txid(
+                            1_106_831,
+                            reg_txid_b,
+                            &blk_b,
+                            &[cb_txid_b, reg_txid_b],
+                            true,
+                            DcrNetwork::Mainnet,
+                            &mut overlay,
+                        );
+                        let stake_b = connect_stake_tree(
+                            1_106_831,
+                            &blk_b,
+                            &[stake_txid_b],
+                            true,
+                            DcrNetwork::Mainnet,
+                            pre_b,
+                            &utxos_tbl,
+                            &mut overlay,
+                        )
+                        .unwrap();
+                        let (reg_b, _, _, _) = connect_regular_tree(
+                            1_106_831,
+                            &blk_b,
+                            &[cb_txid_b, reg_txid_b],
+                            true,
+                            DcrNetwork::Mainnet,
+                            pre_b,
+                            &utxos_tbl,
+                            &mut overlay,
+                        )
+                        .unwrap();
+                        overlay
+                            .flush(
+                                &mut blocks_tbl,
+                                &mut hash_tbl,
+                                &mut tx_loc_tbl,
+                                &mut utxos_tbl,
+                                &mut spent_by_tbl,
+                                &mut addr_summary_tbl,
+                                &mut addr_txs_tbl,
+                                &mut addr_utxos_tbl,
+                                &mut treasury_events_tbl,
+                                &mut vote_tallies_tbl,
+                                &mut chart_daily_tbl,
+                                &mut undo_tbl,
+                                &mut block_txids_tbl,
+                                &mut block_final_state_tbl,
+                            )
+                            .unwrap();
+                        (stake_b.undo, reg_b)
+                    };
+                    txn.commit().unwrap();
+                    out
+                };
+                (su_a, ru_a, su_b, ru_b)
+            } else {
+                // Single multi-block batch covering both Block A and Block B in one overlay.
+                let txn = store.db.begin_write().unwrap();
+                let out = {
+                    let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT).unwrap();
+                    let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH).unwrap();
+                    let mut tx_loc_tbl = txn.open_table(TX_LOC).unwrap();
+                    let mut utxos_tbl = txn.open_table(UTXOS).unwrap();
+                    let mut spent_by_tbl = txn.open_table(SPENT_BY).unwrap();
+                    let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                    let mut addr_txs_tbl = txn.open_table(ADDR_TXS).unwrap();
+                    let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
+                    let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS).unwrap();
+                    let mut vote_tallies_tbl = txn.open_table(VOTE_TALLIES).unwrap();
+                    let mut chart_daily_tbl = txn.open_table(CHART_DAILY).unwrap();
+                    let mut undo_tbl = txn.open_table(UNDO_LOG).unwrap();
+                    let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS).unwrap();
+                    let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE).unwrap();
+                    let mut overlay = BatchOverlay::default();
+
+                    let pre_a = preseed_sbss_output_for_txid(
+                        1_106_817,
+                        reg_txid_a,
+                        &blk_a,
+                        &[reg_txid_a],
+                        true,
+                        DcrNetwork::Mainnet,
+                        &mut overlay,
+                    );
+                    let stake_a = connect_stake_tree(
+                        1_106_817,
+                        &blk_a,
+                        &[stake_txid_a],
+                        true,
+                        DcrNetwork::Mainnet,
+                        pre_a,
+                        &utxos_tbl,
+                        &mut overlay,
+                    )
+                    .unwrap();
+                    let (reg_a, _, _, _) = connect_regular_tree(
+                        1_106_817,
+                        &blk_a,
+                        &[reg_txid_a],
+                        true,
+                        DcrNetwork::Mainnet,
+                        pre_a,
+                        &utxos_tbl,
+                        &mut overlay,
+                    )
+                    .unwrap();
+                    assert!(
+                        overlay
+                            .utxos
+                            .get((reg_txid_a, 0), |_| Ok(None))
+                            .unwrap()
+                            .is_some(),
+                        "regular tree must resurrect SBSS output 0 as unspent"
+                    );
+                    assert!(
+                        overlay
+                            .spent_by
+                            .get((reg_txid_a, 0), |_| Ok(None))
+                            .unwrap()
+                            .is_none(),
+                        "resurrected SBSS output 0 must not keep stale spent_by while live"
+                    );
+
+                    let pre_b = preseed_sbss_output_for_txid(
+                        1_106_831,
+                        reg_txid_b,
+                        &blk_b,
+                        &[cb_txid_b, reg_txid_b],
+                        true,
+                        DcrNetwork::Mainnet,
+                        &mut overlay,
+                    );
+                    let stake_b = connect_stake_tree(
+                        1_106_831,
+                        &blk_b,
+                        &[stake_txid_b],
+                        true,
+                        DcrNetwork::Mainnet,
+                        pre_b,
+                        &utxos_tbl,
+                        &mut overlay,
+                    )
+                    .unwrap();
+                    let (reg_b, _, _, _) = connect_regular_tree(
+                        1_106_831,
+                        &blk_b,
+                        &[cb_txid_b, reg_txid_b],
+                        true,
+                        DcrNetwork::Mainnet,
+                        pre_b,
+                        &utxos_tbl,
+                        &mut overlay,
+                    )
+                    .unwrap();
+
+                    overlay
+                        .flush(
+                            &mut blocks_tbl,
+                            &mut hash_tbl,
+                            &mut tx_loc_tbl,
+                            &mut utxos_tbl,
+                            &mut spent_by_tbl,
+                            &mut addr_summary_tbl,
+                            &mut addr_txs_tbl,
+                            &mut addr_utxos_tbl,
+                            &mut treasury_events_tbl,
+                            &mut vote_tallies_tbl,
+                            &mut chart_daily_tbl,
+                            &mut undo_tbl,
+                            &mut block_txids_tbl,
+                            &mut block_final_state_tbl,
+                        )
+                        .unwrap();
+                    (stake_a.undo, reg_a, stake_b.undo, reg_b)
+                };
+                txn.commit().unwrap();
+                out
+            };
+
+            // After Block B: (reg_txid_a, 0) was spent by reg_tx_b, while (reg_txid_b, 0) is live.
+            assert!(store.get_utxo(&Hash(reg_txid_a), 0).unwrap().is_none());
+            assert_eq!(
+                store.get_spent_by(&Hash(reg_txid_a), 0).unwrap(),
+                Some((Hash(reg_txid_b), 0))
+            );
+            assert!(store.get_utxo(&Hash(reg_txid_b), 0).unwrap().is_some());
+            assert!(store.get_spent_by(&Hash(reg_txid_b), 0).unwrap().is_none());
+            let after_b_tot = store.get_addr_summary(&owner_ak).unwrap().unwrap();
+            assert_eq!(after_b_tot.balance_atoms, prior_balance + 49_9900_0000);
+            assert_eq!(after_b_tot.utxo_count, prior_utxos + 1);
+            assert_eq!(
+                after_b_tot.received_atoms - after_b_tot.spent_atoms,
+                after_b_tot.balance_atoms
+            );
+
+            // Roll back Block B (regular first, stake second) -> restores exact post-Block-A state.
+            {
+                let txn = store.db.begin_write().unwrap();
+                {
+                    let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT).unwrap();
+                    let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH).unwrap();
+                    let mut tx_loc_tbl = txn.open_table(TX_LOC).unwrap();
+                    let mut utxos_tbl = txn.open_table(UTXOS).unwrap();
+                    let mut spent_by_tbl = txn.open_table(SPENT_BY).unwrap();
+                    let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                    let mut addr_txs_tbl = txn.open_table(ADDR_TXS).unwrap();
+                    let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
+                    let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS).unwrap();
+                    let mut vote_tallies_tbl = txn.open_table(VOTE_TALLIES).unwrap();
+                    let mut chart_daily_tbl = txn.open_table(CHART_DAILY).unwrap();
+                    let mut undo_tbl = txn.open_table(UNDO_LOG).unwrap();
+                    let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS).unwrap();
+                    let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE).unwrap();
+                    let mut overlay = BatchOverlay::default();
+
+                    undo_tree_changes(1_106_831, &reg_undo_b, false, &tx_loc_tbl, &mut overlay)
+                        .unwrap();
+                    undo_tree_changes(1_106_831, &stake_undo_b, false, &tx_loc_tbl, &mut overlay)
+                        .unwrap();
+                    overlay
+                        .flush(
+                            &mut blocks_tbl,
+                            &mut hash_tbl,
+                            &mut tx_loc_tbl,
+                            &mut utxos_tbl,
+                            &mut spent_by_tbl,
+                            &mut addr_summary_tbl,
+                            &mut addr_txs_tbl,
+                            &mut addr_utxos_tbl,
+                            &mut treasury_events_tbl,
+                            &mut vote_tallies_tbl,
+                            &mut chart_daily_tbl,
+                            &mut undo_tbl,
+                            &mut block_txids_tbl,
+                            &mut block_final_state_tbl,
+                        )
+                        .unwrap();
+                }
+                txn.commit().unwrap();
+            }
+            assert!(store.get_utxo(&Hash(reg_txid_a), 0).unwrap().is_some());
+            assert!(store.get_spent_by(&Hash(reg_txid_a), 0).unwrap().is_none());
+            assert!(store.get_utxo(&Hash(reg_txid_b), 0).unwrap().is_none());
+            let after_rb_b = store.get_addr_summary(&owner_ak).unwrap().unwrap();
+            assert_eq!(after_rb_b.balance_atoms, prior_balance + 50_0000_0000);
+            assert_eq!(after_rb_b.utxo_count, prior_utxos + 1);
+
+            // Roll back Block A -> zero phantom UTXOs and exact pre-Block-A AddrTotals.
+            {
+                let txn = store.db.begin_write().unwrap();
+                {
+                    let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT).unwrap();
+                    let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH).unwrap();
+                    let mut tx_loc_tbl = txn.open_table(TX_LOC).unwrap();
+                    let mut utxos_tbl = txn.open_table(UTXOS).unwrap();
+                    let mut spent_by_tbl = txn.open_table(SPENT_BY).unwrap();
+                    let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                    let mut addr_txs_tbl = txn.open_table(ADDR_TXS).unwrap();
+                    let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
+                    let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS).unwrap();
+                    let mut vote_tallies_tbl = txn.open_table(VOTE_TALLIES).unwrap();
+                    let mut chart_daily_tbl = txn.open_table(CHART_DAILY).unwrap();
+                    let mut undo_tbl = txn.open_table(UNDO_LOG).unwrap();
+                    let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS).unwrap();
+                    let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE).unwrap();
+                    let mut overlay = BatchOverlay::default();
+
+                    undo_tree_changes(1_106_817, &reg_undo_a, false, &tx_loc_tbl, &mut overlay)
+                        .unwrap();
+                    undo_tree_changes(1_106_817, &stake_undo_a, false, &tx_loc_tbl, &mut overlay)
+                        .unwrap();
+                    overlay
+                        .flush(
+                            &mut blocks_tbl,
+                            &mut hash_tbl,
+                            &mut tx_loc_tbl,
+                            &mut utxos_tbl,
+                            &mut spent_by_tbl,
+                            &mut addr_summary_tbl,
+                            &mut addr_txs_tbl,
+                            &mut addr_utxos_tbl,
+                            &mut treasury_events_tbl,
+                            &mut vote_tallies_tbl,
+                            &mut chart_daily_tbl,
+                            &mut undo_tbl,
+                            &mut block_txids_tbl,
+                            &mut block_final_state_tbl,
+                        )
+                        .unwrap();
+                }
+                txn.commit().unwrap();
+            }
             assert!(
-                overlay
-                    .utxos
-                    .get((reg_txid, 0), |_| Ok(None))
-                    .unwrap()
-                    .is_none(),
+                store.get_utxo(&Hash(reg_txid_a), 0).unwrap().is_none(),
                 "SBSS rollback must not leave phantom regular output"
             );
-            assert!(
-                overlay
-                    .utxos
-                    .get((stake_txid, 0), |_| Ok(None))
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                overlay
-                    .utxos
-                    .get((stake_txid, 2), |_| Ok(None))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(store.get_utxo(&Hash(stake_txid_a), 0).unwrap().is_none());
+            assert!(store.get_utxo(&Hash(stake_txid_a), 2).unwrap().is_none());
+            assert_eq!(store.get_addr_summary(&owner_ak).unwrap(), initial_totals);
         }
+    }
+
+    #[test]
+    fn rollback_reconciles_legacy_prefix_sbss_undo_addr_totals() {
+        let sbss_height = SBSS_VIOLATIONS_MAINNET[0].0;
+        let sbss_txid = SBSS_VIOLATIONS_MAINNET[0].1;
+        let sbss_val = 50_0000_0000u64;
+
+        for (prior_balance, prior_utxos) in [(0u64, 0u64), (10_0000_0000u64, 1u64)] {
+            let dir = tempdir().unwrap();
+            let store = ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap();
+
+            let owner = [0x61u8; 20];
+            let mut p2pkh = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+            p2pkh.extend_from_slice(&owner);
+            p2pkh.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+            let (_, ak_opt) = AddrKey::from_script(0, &p2pkh, DcrNetwork::Mainnet);
+            let ak = ak_opt.unwrap();
+
+            let base_blob = store.blobs.append_raw_bytes(b"parent-blk").unwrap();
+            let sbss_blob = store.blobs.append_raw_bytes(b"sbss-blk").unwrap();
+            let parent_meta = BlockMeta {
+                height: sbss_height - 1,
+                hash: [0x11u8; 32],
+                prev_hash: [0x10u8; 32],
+                merkle_root: [0u8; 32],
+                stake_root: [0u8; 32],
+                version: 1,
+                time: 1_700_000_000,
+                bits: 0x1b01_ffff,
+                sbits: 100_0000_0000,
+                pool_size: 40_960,
+                voters: 5,
+                fresh_stake: 0,
+                revocations: 0,
+                vote_bits: 1,
+                stake_version: 11,
+                pow_era: PowEra::Blake3,
+                nonce: 1,
+                size: base_blob.raw_len,
+                regular_tx_count: 1,
+                stake_tx_count: 0,
+                total_out_atoms: 0,
+                total_fees_atoms: 0,
+                pow_subsidy_atoms: 0,
+                pos_subsidy_atoms: 0,
+                treasury_subsidy_atoms: 0,
+                approves_parent: true,
+                regular_disapproved: false,
+                blob: base_blob,
+            };
+            let sbss_meta = BlockMeta {
+                height: sbss_height,
+                hash: [0x22u8; 32],
+                prev_hash: parent_meta.hash,
+                blob: sbss_blob,
+                ..parent_meta.clone()
+            };
+
+            // Simulate state written by the pre-fix binary at 1,106,817:
+            // - stake_undo spent (sbss_txid, 0) without recording it in stake_undo.created_utxos,
+            //   clamping balance/utxo_count if prior < sbss_val
+            // - regular_undo created (sbss_txid, 0) in created_utxos and addr_deltas without
+            //   inserting it into utxos/addr_utxos
+            let legacy_totals = AddrTotals {
+                balance_atoms: prior_balance
+                    .saturating_sub(sbss_val)
+                    .saturating_add(sbss_val),
+                received_atoms: prior_balance + sbss_val,
+                spent_atoms: sbss_val,
+                tx_count: prior_utxos + 2,
+                utxo_count: prior_utxos.saturating_sub(1).saturating_add(1),
+            };
+            let legacy_undo = BlockUndo {
+                block_hash: sbss_meta.hash,
+                day: sbss_meta.time / 86_400,
+                size: sbss_meta.size,
+                disapproved_parent: false,
+                regular_undo: TreeUndo {
+                    tx_count: 1,
+                    total_fees_atoms: 0,
+                    issued_atoms: 0,
+                    created_txids: vec![sbss_txid],
+                    created_utxos: vec![(sbss_txid, 0, Some(ak))],
+                    spent_utxos: Vec::new(),
+                    addr_deltas: vec![(ak, sbss_val, 0, vec![(0, 0)])],
+                },
+                stake_undo: TreeUndo {
+                    tx_count: 1,
+                    total_fees_atoms: 0,
+                    issued_atoms: 0,
+                    created_txids: vec![[0xaa; 32]],
+                    created_utxos: Vec::new(),
+                    spent_utxos: vec![(
+                        sbss_txid,
+                        0,
+                        UtxoEntry {
+                            value_atoms: sbss_val,
+                            height: sbss_height,
+                            tree: 0,
+                            tx_kind: TxKind::Regular,
+                            script_kind: crate::types::ScriptKind::P2pkhEcdsa,
+                            addr_key: Some(ak),
+                        },
+                    )],
+                    addr_deltas: vec![(ak, 0, sbss_val, vec![(1, 0)])],
+                },
+                votes_cast: Vec::new(),
+                treasury_event_indices: Vec::new(),
+                treasury_delta: (0, 0, 0, 0, 0, 0, 0),
+                stake_counts: (1, 0, 0),
+            };
+
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut meta_tbl = txn.open_table(META).unwrap();
+                let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT).unwrap();
+                let mut undo_tbl = txn.open_table(UNDO_LOG).unwrap();
+                let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
+
+                blocks_tbl
+                    .insert(sbss_height - 1, encode(&parent_meta).unwrap().as_slice())
+                    .unwrap();
+                blocks_tbl
+                    .insert(sbss_height, encode(&sbss_meta).unwrap().as_slice())
+                    .unwrap();
+                undo_tbl
+                    .insert(sbss_height, encode(&legacy_undo).unwrap().as_slice())
+                    .unwrap();
+                addr_summary_tbl
+                    .insert(
+                        ak.as_bytes().as_slice(),
+                        encode(&legacy_totals).unwrap().as_slice(),
+                    )
+                    .unwrap();
+                if prior_utxos > 0 {
+                    addr_utxos_tbl
+                        .insert(
+                            (ak.as_bytes().as_slice(), [0x77u8; 32].as_slice(), 0),
+                            prior_balance,
+                        )
+                        .unwrap();
+                }
+                let summary = ChainSummary {
+                    indexed_height: Some(sbss_height),
+                    indexed_hash: sbss_meta.hash,
+                    ..ChainSummary::default()
+                };
+                meta_tbl
+                    .insert(META_KEY_SUMMARY, encode(&summary).unwrap().as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+
+            let rolled = store.rollback_to_height(sbss_height - 1).unwrap();
+            assert_eq!(rolled.indexed_height, Some(sbss_height - 1));
+            if prior_utxos == 0 {
+                assert_eq!(
+                    store.get_addr_summary(&ak).unwrap(),
+                    None,
+                    "rolling back legacy pre-fix SBSS block must not leave phantom address row"
+                );
+            } else {
+                let reconciled = store.get_addr_summary(&ak).unwrap().unwrap();
+                assert_eq!(reconciled.balance_atoms, prior_balance);
+                assert_eq!(reconciled.utxo_count, prior_utxos);
+                assert_eq!(reconciled.received_atoms, prior_balance);
+                assert_eq!(reconciled.spent_atoms, 0);
+                assert_eq!(reconciled.tx_count, prior_utxos);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_batch_rewinds_blob_store_and_reopen_reclaims_orphaned_tail() {
+        let dir = tempdir().unwrap();
+        let genesis = DcrNetwork::Mainnet.params().genesis_block.clone();
+        let mut blk1 = MsgBlock {
+            header: genesis.header,
+            transactions: Vec::new(),
+            stransactions: Vec::new(),
+        };
+        blk1.header.version = 1;
+        blk1.header.prev_block = genesis.block_hash();
+        blk1.header.height = 1;
+        blk1.header.timestamp = genesis.header.timestamp + 300;
+        blk1.header.vote_bits = 1;
+
+        let committed_len = {
+            let store = ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap();
+            store
+                .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+                .unwrap();
+
+            let seg0 = dir.path().join("blocks").join("blk00000.dat");
+            let len_before = fs::metadata(&seg0).unwrap().len();
+
+            // Block 2 spending a missing UTXO must abort the redb batch AND rewind blk00000.dat.
+            let bad_tx = MsgTx {
+                ser_type: TxSerializeType::Full,
+                version: 1,
+                tx_in: vec![TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash([0xde; 32]),
+                        index: 0,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 1_0000_0000,
+                    block_height: 1,
+                    block_index: 0,
+                    signature_script: vec![OP_0],
+                }],
+                tx_out: vec![TxOut {
+                    value: 9999_0000,
+                    version: 0,
+                    pk_script: vec![0x51],
+                }],
+                lock_time: 0,
+                expiry: 0,
+            };
+            let mut blk2 = blk1.clone();
+            blk2.header.prev_block = blk1.block_hash();
+            blk2.header.height = 2;
+            blk2.header.timestamp = blk1.header.timestamp + 300;
+            blk2.transactions = vec![bad_tx.clone(), bad_tx];
+
+            let err = store.connect_blocks_batch(&[(2, &blk2)]).unwrap_err();
+            assert!(matches!(err, DbError::Invariant(_)));
+            assert_eq!(
+                fs::metadata(&seg0).unwrap().len(),
+                len_before,
+                "failed connect_blocks_batch must rewind BlockBlobStore to pre-batch length"
+            );
+            len_before
+        };
+
+        // Simulate orphaned tail bytes + orphaned blk00001.dat left behind by an earlier retry loop.
+        let seg0 = dir.path().join("blocks").join("blk00000.dat");
+        let seg1 = dir.path().join("blocks").join("blk00001.dat");
+        {
+            let mut f = OpenOptions::new().append(true).open(&seg0).unwrap();
+            f.write_all(b"orphaned retry tail bytes").unwrap();
+        }
+        fs::write(&seg1, b"orphaned retry segment file").unwrap();
+
+        let reopened = ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap();
+        assert!(
+            !seg1.exists(),
+            "ChainStore::open must remove unreferenced higher block segments"
+        );
+        assert_eq!(
+            fs::metadata(&seg0).unwrap().len(),
+            committed_len,
+            "ChainStore::open must truncate orphaned trailing bytes in active block segment"
+        );
+        assert_eq!(
+            reopened.read_block(1).unwrap().unwrap().block_hash(),
+            blk1.block_hash()
+        );
     }
 
     #[test]

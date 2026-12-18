@@ -43,7 +43,7 @@ Every consensus block and transaction across both the **Regular** and **Stake / 
 | `crates/dcrdata-sync` | Async `dcroxide-wire` P2P client, HTTPS seeder/DNS discovery, header & parallel block sync, live mempool & broadcaster |
 | `crates/dcrdata-crawler` | Multi-pass clearnet + embedded Arti Tor `.onion` crawler, geolocation, atomic `NetworkSnapshot` builder |
 | `crates/dcrdata-web` | Axum router, Askama templates, embedded `public/` assets, tiered rate limiter, `/api/v1/*`, `/ws` |
-| `src/main.rs` | Single `dcrdata` CLI (`serve`, `sync`, `crawl`, `status`) |
+| `src/main.rs` | Single `dcrdata` CLI (`serve`, `sync`, `crawl`, `status`, `rollback`) |
 
 ## Quick Start (Local)
 
@@ -63,6 +63,8 @@ cargo build --release --locked
 # Or run a single network-map crawl pass
 ./target/release/dcrdata --data-dir ./dcrdata-state crawl --once
 ```
+
+`dcrdata` automatically raises its soft open-file limit (`RLIMIT_NOFILE`) toward `65535` on Unix startup; if your shell or container caps the hard limit at `1024`, raise it first (`ulimit -n 65535` / `LimitNOFILE=65535`) to avoid `Too many open files (os error 24)` during sync and crawling.
 
 ## Production Deployment
 

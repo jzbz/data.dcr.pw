@@ -102,9 +102,20 @@ curl -sS http://127.0.0.1:8888/api/v1/status
 # Inspect chain.redb offline (only when dcrdata.service is stopped; redb holds an exclusive lock while running)
 sudo -u dcrdata /usr/local/bin/dcrdata --data-dir /var/lib/dcrdata status
 
+# Roll back indexed blocks in chain.redb offline (up to 200 blocks; only when dcrdata.service is stopped)
+sudo -u dcrdata /usr/local/bin/dcrdata --data-dir /var/lib/dcrdata rollback --to-height <height>
+
 # Restart service cleanly (flushes redb & closes P2P sockets gracefully on SIGINT)
 sudo systemctl restart dcrdata
 ```
+
+## Running Outside `deploy.sh` (File Descriptor Limit)
+
+`deploy.sh` configures `LimitNOFILE=65535` in `dcrdata.service`, and `dcrdata` best-effort raises its own soft `RLIMIT_NOFILE` up to `65535` on Unix startup. If you run `dcrdata` via a custom systemd unit, container, or shell whose **hard** `nofile` limit is capped at `1024`, concurrent P2P block syncing, embedded Arti Tor circuits, and 256-way clearnet crawling can hit `Too many open files (os error 24)`. Raise the limit explicitly:
+
+- **systemd:** set `LimitNOFILE=65535` under `[Service]`
+- **Shell / supervisor:** run `ulimit -n 65535` before starting `dcrdata`
+- **Docker / Podman:** pass `--ulimit nofile=65535:65535`
 
 ## Optional Runtime Flags
 

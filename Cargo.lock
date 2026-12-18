@@ -1133,6 +1133,7 @@ dependencies = [
  "dcrdata-web",
  "dcroxide-chainhash",
  "mimalloc",
+ "rustix",
  "tokio",
  "tracing",
  "tracing-subscriber",

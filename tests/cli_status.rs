@@ -79,3 +79,106 @@ fn status_subcommand_does_not_create_databases_on_missing_or_sync_only_dir() {
         "status must not create crawler.redb when absent"
     );
 }
+
+#[test]
+fn rollback_subcommand_handles_missing_dir_noop_and_valid_rollback() {
+    let bin = env!("CARGO_BIN_EXE_dcrdata");
+    let guard = TempDirGuard::new("rollback");
+
+    // 1. Missing directory: `dcrdata rollback` must fail without creating directories or `.redb`.
+    let missing = guard.0.join("nonexistent-rollback-dir");
+    let out_missing = Command::new(bin)
+        .args([
+            "--data-dir",
+            missing.to_str().unwrap(),
+            "rollback",
+            "--to-height",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_missing.status.success(),
+        "rollback on missing --data-dir must exit non-zero"
+    );
+    assert!(
+        !missing.exists(),
+        "rollback on missing --data-dir must not create {}",
+        missing.display()
+    );
+
+    // 2. Initialized Simnet store with genesis + height 1 -> roll back to height 0.
+    let db_dir = guard.0.join("sim-rollback");
+    {
+        let store = ChainStore::open(&db_dir, DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+        let mut blk1 = genesis.clone();
+        blk1.header.prev_block = genesis.block_hash();
+        blk1.header.height = 1;
+        blk1.header.timestamp = genesis.header.timestamp + 60;
+        blk1.header.vote_bits = 1;
+        blk1.transactions.clear();
+        blk1.stransactions.clear();
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+    }
+
+    let out_rb = Command::new(bin)
+        .args([
+            "--network",
+            "sim",
+            "--data-dir",
+            db_dir.to_str().unwrap(),
+            "rollback",
+            "--to-height",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_rb.status.success(),
+        "rollback to height 0 failed: {}",
+        String::from_utf8_lossy(&out_rb.stderr)
+    );
+    assert!(
+        !db_dir.join("crawler.redb").exists(),
+        "rollback must not create crawler.redb"
+    );
+
+    let out_status = Command::new(bin)
+        .args([
+            "--network",
+            "sim",
+            "--data-dir",
+            db_dir.to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_status.status.success());
+    let stdout = String::from_utf8_lossy(&out_status.stdout);
+    assert!(
+        stdout.contains("indexed:        0 ("),
+        "expected indexed height 0 after rollback, got:\n{stdout}"
+    );
+
+    // 3. Target height >= current tip is a clean no-op.
+    let out_noop = Command::new(bin)
+        .args([
+            "--network",
+            "sim",
+            "--data-dir",
+            db_dir.to_str().unwrap(),
+            "rollback",
+            "--to-height",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_noop.status.success(),
+        "no-op rollback failed: {}",
+        String::from_utf8_lossy(&out_noop.stderr)
+    );
+}
