@@ -1,4 +1,4 @@
-//! REST JSON API (`/api/v1/*`) and live WebSocket (`/ws`) for `data.dcr.pw`.
+//! REST JSON API (`/api/v1/*`) and live WebSocket (`/ws`) for `dcrdata-rs`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -47,7 +47,7 @@ fn json_ref<T: Serialize>(val: &T) -> Response {
 /// `GET /api/v1` — machine-readable index of available API endpoints.
 pub async fn api_index(State(state): State<AppState>) -> Response {
     Json(json!({
-        "service": "data.dcr.pw",
+        "service": "dcrdata-rs",
         "network": state.network.id(),
         "version": env!("CARGO_PKG_VERSION"),
         "docs": "/api",

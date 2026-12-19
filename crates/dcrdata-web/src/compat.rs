@@ -1,5 +1,5 @@
 //! Go `decred/dcrdata` (`/api/*`) and BitPay Insight (`/insight/api/*`) drop-in
-//! compatibility endpoints plus API CORS middleware for `data.dcr.pw`.
+//! compatibility endpoints plus API CORS middleware for `dcrdata-rs`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;

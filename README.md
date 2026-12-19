@@ -1,6 +1,6 @@
-# data.dcr.pw (`dcrdata`)
+# dcrdata-rs
 
-Pure-Rust Decred block explorer, hybrid PoW/PoS staking tracker, decentralized treasury & consensus governance explorer, and global P2P network map — shipped as a single binary with **zero `dcrd`, zero PostgreSQL, and zero Node.js dependencies**.
+Pure-Rust Decred block explorer, hybrid PoW/PoS staking tracker, decentralized treasury & consensus governance explorer, and global P2P network map — shipped as a single `dcrdata` binary (live at [data.dcr.pw](https://data.dcr.pw)) with **zero `dcrd`, zero PostgreSQL, and zero Node.js dependencies**.
 
 ## Highlights
 

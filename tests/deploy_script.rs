@@ -63,23 +63,38 @@ fn deploy_sh_validates_cache_mb_and_preserves_hand_edited_env_file() {
     let env_file = guard.0.join("dcrdata.env");
     let harness = format!(
         r#"set -euo pipefail
-source "{}"
+source "{script}"
 NETWORK="main"
 DATA_DIR="/var/lib/dcrdata"
 CACHE_MB="1024"
 LISTEN="127.0.0.1:8888"
 NETWORK_SET=0; DATA_DIR_SET=0; CACHE_MB_SET=0; LISTEN_SET=0
-write_dcrdata_env_file "{}" "0"
-grep -q '^# Managed by data.dcr.pw deploy.sh$' "{}"
-grep -q '^MIMALLOC_ALLOW_THP=0$' "{}"
+write_dcrdata_env_file "{env}" "0"
+grep -q '^# Managed by dcrdata-rs deploy.sh$' "{env}"
+grep -q '^MIMALLOC_ALLOW_THP=0$' "{env}"
 
 # Managed file updates cleanly on upgrade
 CACHE_MB="2048"
-write_dcrdata_env_file "{}" "0"
-grep -q '^DCRDATA_CACHE_MB=2048$' "{}"
+write_dcrdata_env_file "{env}" "0"
+grep -q '^DCRDATA_CACHE_MB=2048$' "{env}"
+
+# Pre-rename managed marker (`# Managed by data.dcr.pw deploy.sh`) upgrades cleanly
+cat >"{env}" <<'PRE_RENAME'
+# Managed by data.dcr.pw deploy.sh
+DCRDATA_NETWORK=main
+DCRDATA_DATA_DIR=/var/lib/dcrdata
+DCRDATA_CACHE_MB=1024
+DCRDATA_LISTEN=127.0.0.1:8888
+DCRDATA_TRUST_PROXY=true
+RUST_LOG=info
+PRE_RENAME
+CACHE_MB="1536"
+write_dcrdata_env_file "{env}" "0"
+grep -q '^# Managed by dcrdata-rs deploy.sh$' "{env}"
+grep -q '^DCRDATA_CACHE_MB=1536$' "{env}"
 
 # Operator removes managed marker and adds DCRDATA_NO_TOR=true
-cat >"{}" <<'CUSTOM'
+cat >"{env}" <<'CUSTOM'
 DCRDATA_NETWORK=main
 DCRDATA_DATA_DIR=/var/lib/dcrdata
 DCRDATA_CACHE_MB=2048
@@ -90,20 +105,12 @@ RUST_LOG=info
 CUSTOM
 
 CACHE_MB="1024"
-write_dcrdata_env_file "{}" "0"
-grep -q '^DCRDATA_NO_TOR=true$' "{}"
-grep -q '^DCRDATA_CACHE_MB=2048$' "{}"
+write_dcrdata_env_file "{env}" "0"
+grep -q '^DCRDATA_NO_TOR=true$' "{env}"
+grep -q '^DCRDATA_CACHE_MB=2048$' "{env}"
 "#,
-        script.display(),
-        env_file.display(),
-        env_file.display(),
-        env_file.display(),
-        env_file.display(),
-        env_file.display(),
-        env_file.display(),
-        env_file.display(),
-        env_file.display(),
-        env_file.display()
+        script = script.display(),
+        env = env_file.display(),
     );
     let out = Command::new("bash")
         .args(["-c", &harness])

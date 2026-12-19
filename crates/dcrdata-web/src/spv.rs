@@ -50,7 +50,7 @@ fn proxy_http_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(8))
-            .user_agent(concat!("data.dcr.pw/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("dcrdata/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("valid reqwest TLS client")
     })

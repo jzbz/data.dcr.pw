@@ -1,4 +1,4 @@
-//! Unified Axum web server for `data.dcr.pw` (Block Explorer + Network Map + API + WS).
+//! Unified Axum web server for `dcrdata-rs` (Block Explorer + Network Map + API + WS).
 
 pub mod api;
 pub mod assets;
@@ -17,13 +17,13 @@ use tower_http::set_header::SetResponseHeaderLayer;
 pub use ratelimit::{RateLimitConfig, RateLimiter};
 pub use state::{AppState, Chrome};
 
-/// Builds the complete `data.dcr.pw` Axum [`Router`] with default rate limiting,
+/// Builds the complete `dcrdata-rs` Axum [`Router`] with default rate limiting,
 /// CSP/security headers, and gzip compression.
 pub fn build_router(state: AppState) -> Router {
     build_router_with_config(state, RateLimitConfig::default())
 }
 
-/// Builds the complete `data.dcr.pw` Axum [`Router`] with explicit [`RateLimitConfig`].
+/// Builds the complete `dcrdata-rs` Axum [`Router`] with explicit [`RateLimitConfig`].
 pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) -> Router {
     let limiter = RateLimiter::new(rate_limit);
     let ws_limiter = api::WsLimiter::new(rate_limit.max_ws_connections, rate_limit.ws_send_timeout)
@@ -283,6 +283,11 @@ mod tests {
         assert!(html.contains(r#"name="twitter:card" content="summary_large_image""#));
         assert!(html.contains(r#"href="https://docs.dcr.pw/""#));
         assert!(html.contains(r#"href="https://dcr.pw/""#));
+        assert!(html.contains(r#"<div class="row"><span>dcrdata-rs</span><span class="v">v"#));
+        assert!(html.contains(r#"<a href="/api">api</a>"#));
+        assert!(!html.contains(r#"<a href="/api">API</a>"#));
+        assert!(html.contains(r#"href="https://github.com/jzbz/dcrdata-rs""#));
+        assert!(!html.contains(r#"href="https://github.com/jzbz/data.dcr.pw""#));
 
         // Verify rounded logo styling is embedded in main.css.
         let css_resp = app

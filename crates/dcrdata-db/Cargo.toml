@@ -1,6 +1,6 @@
 [package]
 name = "dcrdata-db"
-description = "Embedded redb and LZ4 block storage for data.dcr.pw"
+description = "Embedded redb and LZ4 block storage for dcrdata-rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

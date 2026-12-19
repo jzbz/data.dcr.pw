@@ -1,4 +1,4 @@
-//! Shared web server state and formatting/SVG helpers for `data.dcr.pw`.
+//! Shared web server state and formatting/SVG helpers for `dcrdata-rs`.
 
 use std::fmt::Write as _;
 use std::sync::Arc;

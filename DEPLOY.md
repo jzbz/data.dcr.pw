@@ -1,4 +1,4 @@
-# Deploying `data.dcr.pw` on a VPS
+# Deploying `dcrdata-rs` on a VPS
 
 Turnkey production deployment guide for Debian / Ubuntu Linux VPS hosts (`amd64` or `arm64`). Because `dcrdata` is a single pure-Rust binary with embedded `redb` storage and built-in Decred P2P sync, **no `dcrd`, PostgreSQL, or Node.js installation is required**.
 
@@ -29,7 +29,7 @@ Internet ──────► Caddy ─────────────► 
 Point your domain's DNS `A`/`AAAA` records at the VPS, then run:
 
 ```sh
-f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/jzbz/data.dcr.pw/master/deploy.sh -o "$f" && sudo bash "$f" --domain data.dcr.pw; rm -f "$f"
+f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/jzbz/dcrdata-rs/master/deploy.sh -o "$f" && sudo bash "$f" --domain data.dcr.pw; rm -f "$f"
 ```
 
 One line handles both initial installs and upgrades:
@@ -47,7 +47,7 @@ One line handles both initial installs and upgrades:
 | `--http` | Serve plain HTTP on `:80` (no domain needed) — handy for quick testing. |
 | `--testnet` | Index Decred testnet3 instead of mainnet. |
 | `--network <net>` | Decred network: `main`, `test`, `sim`, or `reg` (default: `main`). |
-| `--repo <url>` | Git repository to deploy (default: `https://github.com/jzbz/data.dcr.pw`). |
+| `--repo <url>` | Git repository to deploy (default: `https://github.com/jzbz/dcrdata-rs`). |
 | `--branch <name>` | Git branch to deploy (default: `master`). |
 | `--listen <ip:port>` | Internal bind address (default: `127.0.0.1:8888`). |
 | `--data-dir <path>` | Persistent state directory (default: `/var/lib/dcrdata`). |
@@ -58,11 +58,11 @@ One line handles both initial installs and upgrades:
 
 ## Cloudflare (Optional DDoS Protection)
 
-To sit `data.dcr.pw` behind Cloudflare:
+To sit your explorer (for example `data.dcr.pw`) behind Cloudflare:
 
 1. Point your Cloudflare `A`/`AAAA` record at the VPS (**DNS-only** first so Caddy can issue its Let's Encrypt cert, then flip to **Proxied**, or use a Cloudflare Origin Certificate).
 2. Set SSL/TLS mode to **Full (strict)**.
-3. Remove the `# Managed by data.dcr.pw deploy.sh` first line from `/etc/caddy/Caddyfile` (so future upgrades preserve your edit) and forward `Cf-Connecting-Ip` as `X-Real-IP`:
+3. Remove the `# Managed by dcrdata-rs deploy.sh` first line from `/etc/caddy/Caddyfile` (so future upgrades preserve your edit) and forward `Cf-Connecting-Ip` as `X-Real-IP`:
 
 ```caddyfile
 data.dcr.pw {

@@ -1,4 +1,4 @@
-// data.dcr.pw — Zero-bundler native ES module enhancements:
+// dcrdata-rs — Zero-bundler native ES module enhancements:
 // theme toggle, live /ws indicator, map mount, live mempool refresh, and tools forms.
 
 // 1. Dark / light theme toggle

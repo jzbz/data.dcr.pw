@@ -1,4 +1,4 @@
-//! Embedded `redb` + LZ4 block storage and blockchain index for `data.dcr.pw`.
+//! Embedded `redb` + LZ4 block storage and blockchain index for `dcrdata-rs`.
 
 pub mod blobs;
 pub mod chain;

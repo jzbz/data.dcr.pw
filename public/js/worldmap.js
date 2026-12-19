@@ -1,4 +1,4 @@
-// data.dcr.pw — Zero-dependency dotted-continent equirectangular world map
+// dcrdata-rs — Zero-dependency dotted-continent equirectangular world map
 // Decred turquoise (full nodes), blue (IPv4 peers), and violet (IPv6 peers)
 // with wheel zoom, drag pan, hover tooltips, and layer filter toggles.
 (function () {
