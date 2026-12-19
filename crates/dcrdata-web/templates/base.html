@@ -36,7 +36,7 @@
       <img class="mark" src="{{ chrome.logo_url }}" alt="Decred" width="38" height="38">
       <div>
         <span class="name">data.dcr.pw</span>
-        <span class="sub">Decred {{ chrome.net_name }}</span>
+        <span class="sub">Explorer &amp; Network Map</span>
       </div>
     </a>
 
@@ -109,7 +109,7 @@
     <div class="node-status">
       <div class="head">
         <span class="dot {% if chrome.syncing %}syncing{% endif %}" data-sync-dot></span>
-        <span data-sync-label>{% if chrome.syncing %}Syncing P2P{% else %}Synced{% endif %}</span>
+        {{ chrome.net_name }} · <span data-sync-label>{% if chrome.syncing %}Syncing P2P{% else %}Synced{% endif %}</span>
       </div>
       <div class="row"><span>Indexed</span><span class="v" data-indexed-height>{{ chrome.tip_height }}</span></div>
       <div class="row"><span>Headers</span><span class="v" data-header-height>{{ chrome.header_height }}</span></div>

@@ -283,6 +283,7 @@ mod tests {
         assert!(html.contains(r#"name="twitter:card" content="summary_large_image""#));
         assert!(html.contains(r#"href="https://docs.dcr.pw/""#));
         assert!(html.contains(r#"href="https://dcr.pw/""#));
+        assert!(html.contains(r#"<span class="sub">Explorer &amp; Network Map</span>"#));
         assert!(html.contains(r#"<div class="row"><span>dcrdata-rs</span><span class="v">v"#));
         assert!(html.contains(r#"<a href="/api">api</a>"#));
         assert!(!html.contains(r#"<a href="/api">API</a>"#));
